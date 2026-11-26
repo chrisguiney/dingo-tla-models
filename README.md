@@ -26,6 +26,13 @@ make models      # check every config, Bug ones expected to fail
 - [Tx-submission client](specs/txsubmission-client/README.md): what Dingo's
   mempool wait answers when its own node stops.
 
+### Storage
+
+- [Chunked apply](specs/badgerutxo-chunked-apply/README.md): a ledger batch
+  too big for one Badger transaction, under crash and replay.
+- [Split point](specs/badgerutxo-split-point/README.md): one block too big
+  for one Badger transaction, applied and rolled back in parts.
+
 ## Tracking
 
 - [DRIFT.md](DRIFT.md): differences between Dingo and the reference, each
