@@ -15,3 +15,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/indexer-wal-long-reader` | `sqlite-wal-reset` | `WalReset*` |
 | (unpublished) | `fix/bark-blocked-send-flake` | `bark-blocked-send-wait` | `BlockedSendWait*` |
 | (unpublished) | `fix/connection-teardown-client-state` `322b032e1` | `connmanager-lifecycle` | `ConnLifecycle*` |
+| (unpublished) | `fix/chainsync-client-owner-takeover` `256515478` | `connmanager-lifecycle` | `ConnLifecycleTakeover*`, `ConnLifecycleReplaceBug`, `ConnLifecycle*Owner*` |
