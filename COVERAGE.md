@@ -19,3 +19,4 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Protocols, ledger, consensus as implemented by gOuroboros | upstream | gouroboros-tla-models |
 | IndexerDB fact copy order (`internal/indexer/facts.go`, `writer.go`) for a segment that registers and credits an account | modelled | `indexer-fact-copy-order` |
 | IndexerDB SQLite WAL reset (`database/plugin/metadata/sqlite/shared_sqlstore.go` `checkpointWALWith`, `database/plugin/metadata/sqlstore/store.go` `runCheckpoint`) against the catch-up writer and a planner-statistics pass | modelled | `sqlite-wal-reset` |
+| Event Service stream shutdown wait in tests (`bark/event.go` `sendGuard`, `bark/event_test.go` `waitActive`) under scheduler starvation | modelled | `bark-blocked-send-wait` |

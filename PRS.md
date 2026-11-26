@@ -13,3 +13,4 @@ Local only. Never referenced from anything published.
 | dingo #6806 | `fix/badgerutxo-slotless-reward-txn` `e98d005da` | `badgerutxo-chunked-apply` | `ChunkedApplyWipe*` |
 | dingo #6806 | `fix/badgerutxo-slotless-reward-txn` | `badgerutxo-chunked-apply` | `ChunkedApplyPrune*` (the crash's real batch: the epoch rollover nonce prune) |
 | (unpublished) | `fix/indexer-wal-long-reader` | `sqlite-wal-reset` | `WalReset*` |
+| (unpublished) | `fix/bark-blocked-send-flake` | `bark-blocked-send-wait` | `BlockedSendWait*` |

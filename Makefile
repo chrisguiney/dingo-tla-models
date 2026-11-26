@@ -5,7 +5,7 @@ SHELL := bash
 # is expected to FAIL (a mutation, a known bug, or a reachability probe).
 CONFIGS := $(filter-out %Bug.cfg,$(wildcard specs/*/*.cfg))
 
-.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply indexer-fact-copy-order sqlite-wal-reset models check clean
+.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait models check clean
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-20s %s\n", $$1, $$2}'
@@ -36,6 +36,9 @@ indexer-fact-copy-order: ## Check the IndexerDB fact copy of a segment that regi
 
 sqlite-wal-reset: ## Check the SQLite WAL reset under a saturated writer and a long write-connection holder
 	@scripts/run-model.sh specs/sqlite-wal-reset
+
+bark-blocked-send-wait: ## Check a fixed wait on the Event Service stream shutdown under scheduler starvation
+	@scripts/run-model.sh specs/bark-blocked-send-wait
 
 models: ## Check every config of every model, Bug ones expected to fail
 	@set -e; for d in specs/*/; do scripts/run-model.sh "$${d%/}"; done
