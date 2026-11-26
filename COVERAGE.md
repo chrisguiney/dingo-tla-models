@@ -15,7 +15,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Block-fetch client | gap | |
 | Mempool | gap | |
 | Chain selection (`chainselection/`) | gap | |
-| Connection manager add, replace and remove, close cleanup against a running chain-sync server callback, server client state ownership across a reused ConnectionId (`chainsync/chainsync.go` `AddClient`, `connmanager/connection_manager.go`, `node.go` `handleConnManagerClosedOwner`, `ouroboros/chainsync.go`) | modelled | `connmanager-lifecycle` |
+| Connection manager add, replace and remove, close cleanup against a running chain-sync server callback, server client state ownership when two connections share a ConnectionId (Windows named pipes) (`chainsync/chainsync.go` `AddClient`, `connmanager/connection_manager.go`, `node.go` `handleConnManagerClosedOwner`, `ouroboros/chainsync.go`) | modelled | `connmanager-lifecycle` |
 | Node lifecycle and shutdown order (`node.go`) | gap | |
 | DMQ node-to-node (`dmq/`) | gap | |
 | Protocols, ledger, consensus as implemented by gOuroboros | upstream | gouroboros-tla-models |
