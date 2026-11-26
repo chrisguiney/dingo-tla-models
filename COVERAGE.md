@@ -10,6 +10,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Metadata migration lock (`database/plugin/metadata/sqlstore/migrations/lock_file_unix.go`) | modelled | `metadata-migration-lock` |
 | Transaction size measure (`internal/txsize/txsize.go` `FromCBOR`), Shelley-family framing | modelled | `txsize-framing` |
 | Live UTxO store chunked batch apply, reward epoch wipe and failure-mark rewind (`database/ledgerdb/badgerutxo/chunk.go` `applyChunked`, `reward.go` `wipeRewardEpochLimited`, `recovery.go` `PointBefore`) | modelled | `badgerutxo-chunked-apply` |
+| Live UTxO store, one block too big for a Badger transaction: split apply and the pending rollback over it (`database/ledgerdb/badgerutxo/chunk.go` `splitUnit`, `journal.go` `rollback`, `recovery.go` `JournalPoints`) | modelled | `badgerutxo-split-point` |
 | Chain-sync client and jumping, the rest (`ouroboros/chainsync.go`, `chainsync/`) | gap | |
 | Block-fetch client | gap | |
 | Mempool | gap | |
