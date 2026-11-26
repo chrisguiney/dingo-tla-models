@@ -25,3 +25,8 @@ snapshot would instead leave PASSIVE short of the log (`ReaderBug`).
 Mutation check: removing the queue priority (the writer and the statistics
 pass may take the connection ahead of a queued tick) makes `WalResetFixed`
 fail `WalBounded`.
+
+Idealisation: the model grants the write connection to a queued tick before
+any new writer (`waiting`). Go's `database/sql` hands a released connection to
+a randomly chosen waiter, so the real guarantee is that the tick is granted
+after a few transactions with probability 1, not after one.
