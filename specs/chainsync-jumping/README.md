@@ -14,7 +14,10 @@ The reference has no such exemption. A peer that has sent no header is left to t
 | `CsjDynamoStallDeliveredOnlyBug.cfg` | a hold excuses silence only after a verified delivery | parks its first header | | **fails** `BusyDynamoKept` |
 | `CsjDynamoStallFixed.cfg` | a hold excuses silence only after the dynamo sent a header | silent | 10 | passes |
 | `CsjDynamoStallFixedHonest.cfg` | same | delivers or parks | 558 | passes |
-| `CsjDynamoStallReference.cfg` | reference | silent | 10 | passes |
+| `CsjDynamoStallParkedAtElectionBug.cfg` | a hold excuses silence only after the dynamo sent a header since its election | elected while its header is parked | | **fails** `BusyDynamoKept` |
+| `CsjDynamoStallBusy.cfg` | a hold excuses silence after the dynamo sent a header since its election, or while a header it sent is in flight | silent, elected with or without a parked header | 284 | passes |
+| `CsjDynamoStallBusyHonest.cfg` | same | delivers or parks, elected with or without a parked header | 565 | passes |
+| `CsjDynamoStallReference.cfg` | reference | silent, elected with or without a parked header | 284 | passes |
 
 The shortest `DingoBug` trace: the selector holds the stream of the newly elected dynamo, and every later stall check restarts the clock while the dynamo stays silent past the timeout.
 
@@ -32,3 +35,17 @@ wait could run 60 s. The fix sets the flag on receipt
 any wait). `NodeWait` bounds a parked header; `BusyDynamoKept` says a dynamo
 is not recycled while the node waits on its header. Dingo test:
 `TestChainsyncJumpingDynamoStallCheck/a_held_dynamo_whose_first_header_is_parked_is_kept`.
+
+`ParkedAtElectionBug` is the second fix: the flag was set only for a header
+sent while the peer was the dynamo and cleared on election
+(`setDynamoLocked`), so a streamer whose header was parked when it was
+elected (`csjPromoteStreamer`, no protocol transition) was recycled at
+`DynamoStallTimeout` while the node still waited on that header. The
+reference pauses the Limit on Patience for the header, whatever the peer's
+role. The fix counts headers in flight per connection
+(`headersInFlight`, from `csjObserveHeaderSent` until the callback returns)
+and excuses a hold while the dynamo has one. With `ParkedAtElection` false a
+parked header was always sent since the election, so the `parked` clause of
+`SilentDynamoReplaced` and of the fixed rule adds nothing to the earlier
+configs. Dingo test:
+`TestChainsyncJumpingDynamoStallCheck/a_streamer_elected_while_its_header_is_parked_is_kept`.

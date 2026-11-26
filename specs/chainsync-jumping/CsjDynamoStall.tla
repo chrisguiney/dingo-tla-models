@@ -38,6 +38,14 @@
 (* wait is bounded by the node's own limit (ouroboros/ouroboros.go, the    *)
 (* catch-up band wait, twice DynamoStallTimeout), the constant NodeWait.   *)
 (*                                                                         *)
+(* A streamer is elected dynamo without a protocol transition, so a header *)
+(* it sent as a streamer can still be parked when it is elected            *)
+(* (ParkedAtElection). The flag that excuses a hold (dynamoSentHeader) is  *)
+(* set only for a header sent while the peer is the dynamo and is cleared  *)
+(* on election (setDynamoLocked), so it misses that header. The reference  *)
+(* ties the pause to the header, not to the peer's role: a peer whose      *)
+(* header the node holds is busy whatever its role [R2].                   *)
+(*                                                                         *)
 (* One dynamo is followed from its election. Time is counted in ticks of   *)
 (* the stall check; one tick is one check.                                 *)
 (*                                                                         *)
@@ -46,8 +54,12 @@
 EXTENDS Naturals
 
 CONSTANTS
-    Rule,     \* "dingo" (main), "deliveredOnly" (first fix), "fixed" or "reference"
-    Silent,   \* TRUE: the dynamo never delivers a header (a broken or slow peer)
+    Rule,     \* "dingo" (main), "deliveredOnly" (first fix), "fixed" (second
+              \* fix, flag per dynamo), "busy" (flag or header in flight on
+              \* the connection) or "reference"
+    Silent,   \* TRUE: the dynamo never sends a new header (a broken or slow peer)
+    ParkedAtElection, \* TRUE: the dynamo may be elected while a header it
+                      \* sent as a streamer is parked
     Timeout,  \* DynamoStallTimeout, in ticks
     NodeWait, \* the node's own bound on a parked header's wait, in ticks
     MaxTicks  \* bound on the ticks explored
@@ -76,13 +88,17 @@ TypeOK ==
     /\ held \in BOOLEAN /\ recycled \in BOOLEAN
     /\ parkedFor \in Nat /\ idle \in Nat /\ silentFor \in Nat /\ ticks \in Nat
 
-\* In English: "The dynamo has just been elected: it has sent nothing,
-\* nothing holds it, and its clocks are at zero."
-\* Literally: "Init is defined as: delivered, sent, parked and held are
-\*   FALSE, and parkedFor, idle, silentFor and ticks equal 0, and recycled
+\* In English: "The dynamo has just been elected: it has sent nothing since,
+\* and its clocks are at zero. A header it sent as a streamer may still be
+\* parked, and then its stream is held."
+\* Literally: "Init is defined as: delivered and sent are FALSE, and parked
+\*   is FALSE or, if ParkedAtElection, either boolean, and held equals
+\*   parked, and parkedFor, idle, silentFor and ticks equal 0, and recycled
 \*   is FALSE."
 Init ==
-    /\ delivered = FALSE /\ sent = FALSE /\ parked = FALSE /\ held = FALSE
+    /\ delivered = FALSE /\ sent = FALSE
+    /\ parked \in (IF ParkedAtElection THEN BOOLEAN ELSE {FALSE})
+    /\ held = parked
     /\ parkedFor = 0
     /\ idle = 0 /\ silentFor = 0 /\ ticks = 0
     /\ recycled = FALSE
@@ -90,16 +106,21 @@ Init ==
 \* In English: "Does the rule excuse the dynamo's silence on this check?
 \* Dingo main excuses it whenever the stream is held. The first fix excused
 \* it only when the stream is held after a verified delivery, which misses
-\* a header parked before verification. The reference, and the fix, excuse
-\* it when the stream is held after the dynamo sent a header, the only time
-\* the node can be busy with one [R2]."
+\* a header parked before verification. The second fix excused it when the
+\* stream is held after the dynamo sent a header since its election, which
+\* misses a header parked before the election. The reference, and the fix,
+\* excuse it when the stream is held after the dynamo sent a header since
+\* its election or while a header it sent is parked, whatever its role was
+\* when it sent it: the only times the node can be busy with one [R2]."
 \* Literally: "Excused is defined as: if Rule equals "dingo" then held,
-\*   else if Rule equals "deliveredOnly" then held and delivered, else held
-\*   and sent."
+\*   else if Rule equals "deliveredOnly" then held and delivered, else if
+\*   Rule equals "fixed" then held and sent, else held and (sent or
+\*   parked)."
 Excused ==
     CASE Rule = "dingo"         -> held               \* held restarts the clock
       [] Rule = "deliveredOnly" -> held /\ delivered   \* csjObserveDelivery only
-      [] OTHER                  -> held /\ sent        \* [R1][R2]
+      [] Rule = "fixed"         -> held /\ sent        \* flag cleared on election
+      [] OTHER                  -> held /\ (sent \/ parked) \* [R1][R2]
 
 \* In English: "The dynamo delivers a header that is verified at once,
 \* unless it is silent or its stream is held. Both clocks restart."
@@ -133,12 +154,14 @@ SendParks ==
 \* Literally: "Unpark is defined as: parked is TRUE, and recycled is
 \*   FALSE, and parked and held in the next state are FALSE, and delivered
 \*   in the next state is TRUE, and parkedFor, idle and silentFor in the
-\*   next state are 0, and sent, recycled and ticks are unchanged."
+\*   next state are 0, and sent in the next state is TRUE (a delivery sets
+\*   the flag, csjObserveDelivery), and recycled and ticks are unchanged."
 Unpark ==
     /\ parked /\ ~recycled
     /\ parked' = FALSE /\ held' = FALSE /\ delivered' = TRUE
+    /\ sent' = TRUE
     /\ parkedFor' = 0 /\ idle' = 0 /\ silentFor' = 0
-    /\ UNCHANGED <<sent, recycled, ticks>>
+    /\ UNCHANGED <<recycled, ticks>>
 
 \* In English: "The selector starts or stops holding the stream. In Dingo
 \* this can happen before the dynamo has delivered anything (the run it
@@ -193,12 +216,15 @@ Next == Deliver \/ SendParks \/ Unpark \/ Hold \/ Tick \/ Finished
 \*   every step is a Next step or leaves vars unchanged."
 Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
-\* In English: "A dynamo that has sent nothing since its election is
-\* recycled within one check after the timeout [R1]."
+\* In English: "A dynamo that has sent nothing since its election, and
+\* whose earlier header the node is not holding, is recycled within one
+\* check after the timeout [R1]." Without ParkedAtElection a parked header
+\* was always sent since the election, so the parked clause adds nothing.
 \* Literally: "SilentDynamoReplaced is defined as: if sent is FALSE and
-\*   recycled is FALSE, then silentFor is at most Timeout plus 1."
+\*   parked is FALSE and recycled is FALSE, then silentFor is at most
+\*   Timeout plus 1."
 SilentDynamoReplaced ==
-    (~sent /\ ~recycled) => silentFor <= Timeout + 1
+    (~sent /\ ~parked /\ ~recycled) => silentFor <= Timeout + 1
 
 \* In English: "A dynamo is never recycled while the node itself is still
 \* waiting on a header it sent: the peer is not responsible for that
