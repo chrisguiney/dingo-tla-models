@@ -51,9 +51,29 @@
 (* Either the cleanup runs after the registration and removes it, or the   *)
 (* callback's check runs after doneChan closed and removes it itself.      *)
 (*                                                                         *)
+(* Client state ownership, constant AddMode (chainsync/chainsync.go):     *)
+(*   "takeover"  Dingo main: AddClient returns the existing state for the  *)
+(*               ConnectionId and records the caller's Server as its       *)
+(*               owner, whichever connection created it;                   *)
+(*   "owner"     the fix: a caller whose ConnectionDoneChan is closed is   *)
+(*               refused; state another Server owns is replaced by fresh   *)
+(*               state if that owner's connection is done, and refused     *)
+(*               otherwise;                                                *)
+(*   "replace"   a mutation: a different owner always gets fresh state,    *)
+(*               dropping the other's.                                     *)
+(* Constant SocketReuse: the second connection opens only after the first  *)
+(* was added and its doneChan closed. A ConnectionId is the socket's local *)
+(* and remote address: the kernel accepts a TCP 4-tuple again, and hands a *)
+(* unix socket's fd number ("unix@<fd>", connmanager/unix.go) to a new     *)
+(* accept, only once the old socket is closed, and gOuroboros v0.220.4     *)
+(* closes it in the muxer's shutdown, after doneChan closed and without    *)
+(* waiting for running callbacks.                                          *)
+(*                                                                         *)
 (* No Cardano reference: this is Dingo's own bookkeeping. UNSOURCED: no  *)
 (* reference rule was read for it; NoStaleClientState asks that no         *)
-(* per-connection state outlive the connection's cleanup.                  *)
+(* per-connection state outlive the connection's cleanup, NoForeignState   *)
+(* that no connection is served state another created, and                 *)
+(* NoLiveStateDropped that no connection removes a live one's state.       *)
 (*                                                                         *)
 (* Symbols are explained in gouroboros-tla-models                          *)
 (* specs/keepalive/KeepAlive.tla's header.                                 *)
@@ -65,7 +85,9 @@ CONSTANTS
     JoinedClose,    \* gOuroboros shutdown waits for running callbacks
     WatcherCloses,  \* the fix: the watcher Closes before RemoveConnection
     Recheck,        \* the fix: a callback rechecks ConnectionDoneChan
-    IdentityCheck   \* RemoveConnection deletes only its own entry (FALSE: a mutation)
+    IdentityCheck,  \* RemoveConnection deletes only its own entry (FALSE: a mutation)
+    AddMode,        \* AddClient on another owner's state: "takeover", "owner", "replace"
+    SocketReuse     \* the second connection opens only after the first is done
 
 \* Literally: "Conns is defined as the set containing 1 and 2."
 Conns == {1, 2}
@@ -82,16 +104,24 @@ VARIABLES
                \* "closeWait", "remove", "notify", "done"
     notified,  \* per connection: how many times the cleanup ran for it
     table,     \* which connection the manager holds for the ConnectionId
-    state      \* which connection's chain-sync Server owns the client state
+    state,     \* which connection's chain-sync Server owns the client state
+    creator,   \* which connection's callback created that state (its cursor
+               \* and chain iterator)
+    dropped    \* TRUE once a connection removed or replaced state created by
+               \* another connection whose doneChan was still open
 
-\* Literally: "vars is defined as the tuple of all eight variables."
-vars == <<phase, errQ, cb, cbUsed, watcher, notified, table, state>>
+\* Literally: "cstate is defined as the tuple of state, creator and dropped."
+cstate == <<state, creator, dropped>>
+
+\* Literally: "vars is defined as the tuple of all ten variables."
+vars == <<phase, errQ, cb, cbUsed, watcher, notified, table, cstate>>
 
 \* In English: "Both connections are set up and running; neither is added to
 \* the manager; no client state exists."
 \* Literally: "Init is defined as: phase maps every connection to "live",
 \*   errQ to FALSE, cb to "idle", cbUsed to FALSE, watcher to "none" and
-\*   notified to 0; and table equals None and state equals None."
+\*   notified to 0; and table, state and creator equal None, and dropped
+\*   equals FALSE."
 Init ==
     /\ phase = [c \in Conns |-> "live"]
     /\ errQ = [c \in Conns |-> FALSE]
@@ -101,17 +131,32 @@ Init ==
     /\ notified = [c \in Conns |-> 0]
     /\ table = None
     /\ state = None
-
-\* In English: "RemoveClientOwner(connId, c's Server): delete the client
-\* state if c's Server owns it."
-\* Literally: "Cleanup(c) is defined as: state in the next state equals (None
-\*   if state equals c, else state)."
-Cleanup(c) == state' = IF state = c THEN None ELSE state
+    /\ creator = None
+    /\ dropped = FALSE
 
 \* In English: "doneChan of c is closed."
 \* Literally: "Done(c) is defined as: phase[c] is a member of the set
 \*   containing "closing" and "shut"."
 Done(c) == phase[c] \in {"closing", "shut"}
+
+\* In English: "RemoveClientOwner(connId, c's Server): delete the client
+\* state if c's Server owns it. If c had taken over state another, still
+\* open, connection created, that connection's state is gone."
+\* Literally: "Cleanup(c) is defined as: if state equals c then state and
+\*   creator in the next state equal None, and dropped in the next state
+\*   equals (dropped, or creator does not equal c and not Done(creator));
+\*   else state, creator and dropped are unchanged."
+Cleanup(c) ==
+    IF state = c
+        THEN /\ state' = None /\ creator' = None
+             /\ dropped' = (dropped \/ (creator /= c /\ ~Done(creator)))
+        ELSE UNCHANGED cstate
+
+\* In English: "Under SocketReuse the second connection exists only once the
+\* first was added and its doneChan closed (its socket is then closed)."
+\* Literally: "Opened(c) is defined as: if SocketReuse and c equals 2 then
+\*   watcher[1] does not equal "none" and Done(1)."
+Opened(c) == (SocketReuse /\ c = 2) => (watcher[1] /= "none" /\ Done(1))
 
 -----------------------------------------------------------------------------
 (* gOuroboros *)
@@ -124,7 +169,7 @@ Done(c) == phase[c] \in {"closing", "shut"}
 QuietClose(c) ==
     /\ phase[c] = "live"
     /\ phase' = [phase EXCEPT ![c] = "closing"]
-    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, state>>
+    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, cstate>>
 
 \* In English: "c fails with an error (a peer EOF while a reply is owed, a
 \* protocol violation). With DoneFirst, doneChan closes and the error is
@@ -137,7 +182,7 @@ ErrorClose(c) ==
     /\ phase[c] = "live"
     /\ errQ' = [errQ EXCEPT ![c] = TRUE]
     /\ phase' = [phase EXCEPT ![c] = IF DoneFirst THEN "closing" ELSE "erring"]
-    /\ UNCHANGED <<cb, cbUsed, watcher, notified, table, state>>
+    /\ UNCHANGED <<cb, cbUsed, watcher, notified, table, cstate>>
 
 \* In English: "Without DoneFirst: the forwarder's requestClose after it
 \* sent the error."
@@ -147,7 +192,7 @@ ErrorClose(c) ==
 ErrorDone(c) ==
     /\ phase[c] = "erring"
     /\ phase' = [phase EXCEPT ![c] = "closing"]
-    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, state>>
+    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, cstate>>
 
 \* In English: "Shutdown finishes, and the owned ErrorChan closes; with
 \* JoinedClose only once c's callback has returned."
@@ -158,28 +203,56 @@ Shutdown(c) ==
     /\ phase[c] = "closing"
     /\ JoinedClose => cb[c] = "idle"
     /\ phase' = [phase EXCEPT ![c] = "shut"]
-    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, state>>
+    /\ UNCHANGED <<errQ, cb, cbUsed, watcher, notified, table, cstate>>
 
 \* In English: "A chain-sync server callback of c starts, while c runs."
-\* Literally: "CbStart(c) is defined as: phase[c] equals "live", and cbUsed[c]
-\*   is not true, and cb in the next state is cb with c mapped to "running",
+\* Literally: "CbStart(c) is defined as: Opened(c), and phase[c] equals
+\*   "live", and cbUsed[c] is not true, and cb in the next state is cb with c mapped to "running",
 \*   and cbUsed in the next state is cbUsed with c mapped to TRUE, and the
 \*   other variables are unchanged."
 CbStart(c) ==
-    /\ phase[c] = "live" /\ ~cbUsed[c]
+    /\ Opened(c) /\ phase[c] = "live" /\ ~cbUsed[c]
     /\ cb' = [cb EXCEPT ![c] = "running"]
     /\ cbUsed' = [cbUsed EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<phase, errQ, watcher, notified, table, state>>
+    /\ UNCHANGED <<phase, errQ, watcher, notified, table, cstate>>
 
-\* In English: "The callback calls AddClient: the client state for the
-\* ConnectionId now belongs to c's Server, whoever held it."
-\* Literally: "CbAdd(c) is defined as: cb[c] equals "running", and state in
-\*   the next state equals c, and cb in the next state is cb with c mapped to
-\*   "added", and the other variables are unchanged."
+\* In English: "c's callback creates fresh client state: its own cursor and
+\* chain iterator, owned by c's Server."
+\* Literally: "Fresh(c) is defined as: state and creator in the next state
+\*   equal c."
+Fresh(c) == state' = c /\ creator' = c
+
+\* In English: "The callback calls AddClient. With no state it creates
+\* fresh state; its own state is returned. State another Server owns is,
+\* by AddMode: taken over as it is ("takeover", Dingo main); replaced by
+\* fresh state ("replace", and "owner" when that owner's connection is
+\* done). Under "owner" a caller whose doneChan is closed, or that meets a
+\* live owner's state, is refused: the callback returns an error and
+\* registers nothing."
+\* Literally: "CbAdd(c) is defined as: cb[c] equals "running", and if
+\*   AddMode equals "owner" and (Done(c) or (state is neither None nor c and
+\*   not Done(state))) then cb in the next state maps c to "idle" and
+\*   cstate is unchanged; else cb in the next state maps c to "added", and
+\*   if state equals None then Fresh(c) and dropped is unchanged, else if
+\*   state equals c then cstate is unchanged, else if AddMode equals
+\*   "takeover" then state in the next state equals c and creator and
+\*   dropped are unchanged, else Fresh(c) and dropped in the next state
+\*   equals (dropped or not Done(creator)); and the other variables are
+\*   unchanged."
 CbAdd(c) ==
     /\ cb[c] = "running"
-    /\ state' = c
-    /\ cb' = [cb EXCEPT ![c] = "added"]
+    /\ IF AddMode = "owner"
+          /\ (Done(c) \/ (state /= None /\ state /= c /\ ~Done(state)))
+           THEN /\ cb' = [cb EXCEPT ![c] = "idle"]
+                /\ UNCHANGED cstate
+           ELSE /\ cb' = [cb EXCEPT ![c] = "added"]
+                /\ IF state = None
+                       THEN Fresh(c) /\ UNCHANGED dropped
+                   ELSE IF state = c
+                       THEN UNCHANGED cstate
+                   ELSE IF AddMode = "takeover"
+                       THEN state' = c /\ UNCHANGED <<creator, dropped>>
+                   ELSE Fresh(c) /\ dropped' = (dropped \/ ~Done(creator))
     /\ UNCHANGED <<phase, errQ, cbUsed, watcher, notified, table>>
 
 \* In English: "The callback returns. With Recheck, a callback that
@@ -193,8 +266,8 @@ CbAdd(c) ==
 \*   variables are unchanged."
 CbEnd(c) ==
     /\ \/ cb[c] = "added"
-          /\ IF Recheck /\ Done(c) THEN Cleanup(c) ELSE UNCHANGED state
-       \/ cb[c] = "running" /\ phase[c] /= "live" /\ UNCHANGED state
+          /\ IF Recheck /\ Done(c) THEN Cleanup(c) ELSE UNCHANGED cstate
+       \/ cb[c] = "running" /\ phase[c] /= "live" /\ UNCHANGED cstate
     /\ cb' = [cb EXCEPT ![c] = "idle"]
     /\ UNCHANGED <<phase, errQ, cbUsed, watcher, notified, table>>
 
@@ -205,7 +278,8 @@ CbEnd(c) ==
 \* for the ConnectionId, it deletes e's entry, Closes e (which returns once
 \* e's shutdown is done, and with JoinedClose once e's callback returned)
 \* and runs the cleanup for e. Then it stores c and starts c's watcher."
-\* Literally: "Add(c) is defined as: watcher[c] equals "none", and if table
+\* Literally: "Add(c) is defined as: watcher[c] equals "none" and Opened(c),
+\*   and if table
 \*   equals None then phase, notified and state are unchanged, else, with e
 \*   defined as table: (JoinedClose implies cb[e] equals "idle"), and phase
 \*   in the next state is phase with e mapped to "shut", and notified in the
@@ -214,9 +288,9 @@ CbEnd(c) ==
 \*   watcher with c mapped to "wait", and errQ, cb and cbUsed are
 \*   unchanged.""
 Add(c) ==
-    /\ watcher[c] = "none"
+    /\ watcher[c] = "none" /\ Opened(c)
     /\ IF table = None
-           THEN UNCHANGED <<phase, notified, state>>
+           THEN UNCHANGED <<phase, notified, cstate>>
            ELSE LET e == table IN
                 /\ JoinedClose => cb[e] = "idle"
                 /\ phase' = [phase EXCEPT ![e] = "shut"]
@@ -236,7 +310,7 @@ Watch(c) ==
     /\ watcher[c] = "wait"
     /\ errQ[c] \/ phase[c] = "shut"
     /\ watcher' = [watcher EXCEPT ![c] = IF WatcherCloses THEN "close" ELSE "remove"]
-    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, table, state>>
+    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, table, cstate>>
 
 \* In English: "The fix: the watcher calls Close, which closes doneChan."
 \* Literally: "WatchClose(c) is defined as: watcher[c] equals "close", and
@@ -249,7 +323,7 @@ WatchClose(c) ==
     /\ phase' = [phase EXCEPT ![c] =
                     IF @ \in {"live", "erring"} THEN "closing" ELSE @]
     /\ watcher' = [watcher EXCEPT ![c] = "closeWait"]
-    /\ UNCHANGED <<errQ, cb, cbUsed, notified, table, state>>
+    /\ UNCHANGED <<errQ, cb, cbUsed, notified, table, cstate>>
 
 \* In English: "Close returns once shutdown is done."
 \* Literally: "WatchCloseWait(c) is defined as: watcher[c] equals
@@ -259,7 +333,7 @@ WatchClose(c) ==
 WatchCloseWait(c) ==
     /\ watcher[c] = "closeWait" /\ phase[c] = "shut"
     /\ watcher' = [watcher EXCEPT ![c] = "remove"]
-    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, table, state>>
+    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, table, cstate>>
 
 \* In English: "RemoveConnection: delete the entry if it still holds c (or,
 \* under the mutation, whatever it holds); the cleanup follows only if an
@@ -275,7 +349,7 @@ Remove(c) ==
     /\ IF (IdentityCheck /\ table = c) \/ (~IdentityCheck /\ table /= None)
            THEN table' = None /\ watcher' = [watcher EXCEPT ![c] = "notify"]
            ELSE UNCHANGED table /\ watcher' = [watcher EXCEPT ![c] = "done"]
-    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, state>>
+    /\ UNCHANGED <<phase, errQ, cb, cbUsed, notified, cstate>>
 
 \* In English: "ConnClosedOwnerFunc for c: the cleanup."
 \* Literally: "Notify(c) is defined as: watcher[c] equals "notify", and
@@ -344,6 +418,17 @@ NoStaleClientState ==
 \* Literally: "NoCleanedEntry is defined as: table equals None or
 \*   notified[table] equals 0."
 NoCleanedEntry == table = None \/ notified[table] = 0
+
+\* In English: "Client state is owned by the connection whose callback
+\* created it: no connection is served another's cursor and iterator."
+\* Literally: "NoForeignState is defined as: if state does not equal None
+\*   then creator equals state."
+NoForeignState == state /= None => creator = state
+
+\* In English: "No connection removes or replaces the client state of
+\* another connection that is still open."
+\* Literally: "NoLiveStateDropped is defined as: dropped is not true."
+NoLiveStateDropped == ~dropped
 
 \* In English: "Every connection added is eventually cleaned up, exactly
 \* once (the eviction counts)."
