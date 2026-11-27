@@ -22,3 +22,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/chainsync-reintersect-peer-silence` `b431ca676` | `chainsync-reintersect-watchdog` | `ReintersectWatchdog*` |
 | (unpublished) | `fix/blockfetch-shadow-busy-peer` (`2c39f650a`) | `blockfetch-client` | `BlockfetchClient*` |
 | (unpublished) | `test/dingo-node-lifecycle` | `node-lifecycle` | `NodeLifecycle*` |
+| (unpublished) | `test/dingo-mempool` | `mempool-relay` | `MempoolRelay*`, `MempoolLockOrder*` |

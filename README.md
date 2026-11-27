@@ -31,6 +31,9 @@ make models      # check every config, Bug ones expected to fail
 - [Chain-sync server tip](specs/chainsync-server-tip/README.md): the tip
   the server reports while its ledger lags its chain, against a pipelining
   client.
+- [Mempool relay](specs/mempool-relay/README.md): the relay consumer's
+  cursor against every change to the pool, its wait for a new transaction,
+  and the order of the mempool's locks.
 - [Chain-sync re-intersect watchdog](specs/chainsync-reintersect-watchdog/README.md):
   what the watchdog on an in-place re-intersect bounds while the client
   drains the replies it already requested.
