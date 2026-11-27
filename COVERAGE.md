@@ -13,7 +13,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Live UTxO store, one block too big for a Badger transaction: split apply and the pending rollback over it (`database/ledgerdb/badgerutxo/chunk.go` `splitUnit`, `journal.go` `rollback`, `recovery.go` `JournalPoints`) | modelled | `badgerutxo-split-point` |
 | Chain-sync client and jumping, the rest (`ouroboros/chainsync.go`, `chainsync/`) | gap | |
 | Block-fetch client | gap | |
-| Mempool | gap | |
+| Mempool relay consumer cursor against removal, eviction and revalidation, its wait for an admission against cancel and stop, and the lock order of the mempool paths and the ledger commit lock (`mempool/consumer.go`, `mempool/mempool.go`). Ledger validity, byte budgets, the body cache slot wait and DAG order: gap | modelled | `mempool-relay` |
 | Chain selection (`chainselection/`) | gap | |
 | Connection manager add, replace and remove, close cleanup against a running chain-sync server callback, server client state ownership when two connections share a ConnectionId (Windows named pipes) (`chainsync/chainsync.go` `AddClient`, `connmanager/connection_manager.go`, `node.go` `handleConnManagerClosedOwner`, `ouroboros/chainsync.go`) | modelled | `connmanager-lifecycle` |
 | Chain-sync server re-intersection on one connection, `MsgFindIntersect` again or after `MsgDone` (`ouroboros/chainsync.go` `chainsyncServerFindIntersect`, `chainsync/chainsync.go` `AddClient`) | modelled | `chainsync-server-intersect` |

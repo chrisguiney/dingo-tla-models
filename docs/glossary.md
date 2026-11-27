@@ -148,6 +148,17 @@ Plain-language definitions, with a Go comparison where one helps.
   `Head(s)` is the first element, `Tail(s)` is the rest, `Len(s)` the length,
   `<<>>` the empty one. Also used for tuples. Needs `EXTENDS Sequences`.
   `s \o t` joins two sequences, like `append(s, t...)` in Go.
+  `SelectSeq(s, Test)` keeps, in order, the elements for which `Test` is
+  TRUE, like a filter loop in Go; `LAMBDA e : ...` writes `Test` inline.
+
+**`SUBSET S`**
+: The set of all subsets of S. `\E D \in SUBSET S : A(D)` tries `A` with
+  every subset, which is how a model lets the environment pick any set.
+
+**Writer preference** (Go term)
+: Once a goroutine has called `Lock` on a `sync.RWMutex`, new `RLock` calls
+  wait until that writer has had its turn. Two goroutines that each hold a
+  read lock can then deadlock through a third one's pending `Lock`.
 
 **Spec / specification**
 : A TLA+ description of a system. Also the name we give the top-level formula,
