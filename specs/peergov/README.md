@@ -77,33 +77,54 @@ Dingo origin/main `a64a9c245`: `peergov/peers.go` `AddPeer`,
 `peergov/connections.go` `startOutboundConnections`,
 `peergov/reconcile.go` `enforceStateLimit`. Reference: ouroboros-network
 `5f356486ab3e` `Governor/EstablishedPeers.hs` 241-330 and 644-720,
-`Governor/KnownPeers.hs` 482-553. One topology peer, two others; no network
-closes, so a second dial of an address can only follow a removal by the
-limit.
+`Governor/KnownPeers.hs` 482-553. One topology peer, two others. Up to
+`MaxLosses` established connections go away and stay cold (the close
+handler's own reconnect is taken to fail); a topology peer is reconnected.
+A dial checks the gate and connects in one step, which stands for Dingo
+counting dials in flight.
 
 | Constant | Meaning |
 | --- | --- |
 | `DialGate` | the fix: a non-topology peer is dialled only while established peers are below `Target` (Dingo: dialled when discovered or at `Start`, at any count) |
 | `DemoteKeepsKnown` | the fix: the limit makes an excess peer cold and keeps its entry (Dingo: removes it, no deny entry) |
+| `Fill` | the review fix (`a9261a915`): reconcile dials known cold gossip and ledger peers while established peers are below `Target` (`193d0c670`: nothing does) |
+| `FillOvershoot` | mutation: the fill dials one peer past the target, as it would without counting dials in flight |
+| `MaxLosses` | how many established connections may go away |
+
+`NoRedial` allows one non-topology redial per lost connection: a peer is
+dialled again only to replace a connection that went away. `Refills`: below
+the target with a cold non-topology peer known, the governor reaches the
+target or dials every such peer. `HeldDialled`: the same for a peer the gate
+held back.
 
 | Config | Result |
 | --- | --- |
 | `PeerGovEstablishedDingoBug.cfg` | main: **fails** `NoRedial`: the peer dialled at `Start` is removed by the limit, discovery offers it again and it is dialled a second time |
 | `PeerGovEstablishedGateOnlyBug.cfg` | gate only: **fails** `KnownKept`: a topology dial pushes established peers over the target and the limit forgets a peer |
 | `PeerGovEstablishedDemoteOnlyBug.cfg` | demotion only: **fails** `NoDialAtTarget`: discovery and `Start` still dial past the target |
-| `PeerGovEstablishedFixed.cfg` | both fixes: passes `NoRedial`, `NoDialAtTarget`, `KnownKept` |
+| `PeerGovEstablishedNoFillBug.cfg` | `193d0c670` (gate and demotion, no fill), target 2: **fails** `HeldDialled`: `t` and `g1` established, `g2` discovered and held back, two connections go away, `t` reconnects; established stays at 1 and `g2` is never dialled (`Refills` fails the same way for the peers that went away) |
+| `PeerGovEstablishedFixed.cfg` | `a9261a915`, target 1, two losses: passes `NoRedial`, `NoDialAtTarget`, `KnownKept`, `Refills`, `HeldDialled` |
+| `PeerGovEstablishedFixedTarget2.cfg` | `a9261a915`, target 2, two losses: passes the same |
+| `PeerGovEstablishedFillOvershootBug.cfg` | mutation: **fails** `NoRedial` with no loss: the fill dials `g2` at the target, the limit demotes `g1`, the fill dials `g1` again; the fill and the limit cycle a peer |
 
 Fixed on Dingo `fix/peergov-demote-excess-warm`: non-topology peers are dialled
 on discovery and at `Start` only below the target (established peers plus
-dials in flight), and the warm limit demotes to cold and keeps the peer.
+dials in flight), and the warm limit demotes to cold and keeps the peer
+(`193d0c670`); reconcile fills an established deficit from known cold
+gossip and ledger peers (`a9261a915`, `fillEstablishedDeficitLocked`, at the
+end of `redialDisconnectedPeersLocked`). The fill keeps `NoRedial` only
+because its deficit counts dials in flight (`FillOvershootBug`).
 Tests `TestAddPeer_DialsOnlyBelowEstablishedTarget`,
 `TestAddLedgerPeer_DialsOnlyBelowEstablishedTarget`,
-`TestStartOutboundConnections_DialsOnlyBelowEstablishedTarget` (`DialGate`)
-and `TestEnforcePeerLimits_DemotesExcessWarmAndKeepsPeerKnown`
-(`DemoteKeepsKnown`, `NoRedial`). Not modelled: the emergency redial of cold
-gossip and ledger peers (`redialCandidatesLocked`), the hot limit (still
-removes excess hot peers), and the warm limit counting only warm peers where
-the reference counts warm and hot.
+`TestStartOutboundConnections_DialsOnlyBelowEstablishedTarget` (`DialGate`),
+`TestEnforcePeerLimits_DemotesExcessWarmAndKeepsPeerKnown`
+(`DemoteKeepsKnown`, `NoRedial`) and
+`TestReconcile_DialsKnownColdPeerBelowEstablishedTarget` (`Fill`,
+`HeldDialled`). Not modelled: the emergency redial of cold gossip and ledger
+peers (`redialCandidatesLocked`), the close handler's reconnect of gossip
+peers, the fill's skips (denied, chainsync-demoted, below-threshold peers)
+and ranking, the hot limit (still removes excess hot peers), and the warm
+limit counting only warm peers where the reference counts warm and hot.
 
 ## Result
 
@@ -139,4 +160,7 @@ Defects in Dingo main, fixed on Dingo `fix/peergov-dial-and-close-events`
 
 - D34: discovery and `Start` dial every peer at once and the established
   limit forgets its excess (`EstablishedDingoBug`, `EstablishedGateOnlyBug`,
-  `EstablishedDemoteOnlyBug`). Fixed on Dingo `fix/peergov-demote-excess-warm`.
+  `EstablishedDemoteOnlyBug`); with the gate alone a held-back peer is never
+  dialled once established peers fall below the target
+  (`EstablishedNoFillBug`). Fixed on Dingo `fix/peergov-demote-excess-warm`
+  (`193d0c670`, `a9261a915`).
