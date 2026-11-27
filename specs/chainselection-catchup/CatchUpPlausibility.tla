@@ -1,7 +1,7 @@
 ------------------------ MODULE CatchUpPlausibility ------------------------
 (***************************************************************************)
 (* Dingo's peer-tip plausibility bound while the node catches up: one     *)
-(* honest connection delivers the honest chain, the node's header chain   *)
+(* honest connection delivers the honest chain, the node's stored chain   *)
 (* runs ahead of its applied ledger tip, and the connection may be        *)
 (* re-intersected at the node's own chain. Does the bound ever refuse a   *)
 (* header of the honest chain?                                            *)
@@ -37,9 +37,11 @@
 (*        outside the peer's retained K + 1 delivered headers keeps the   *)
 (*        point with block number 0, which is then the reference.        *)
 (*   [D5] ledger/state.go IntersectPoints: a re-intersect offers the      *)
-(*        primary chain from its header tip, which chain/chain.go         *)
-(*        MaxQueuedHeaders lets run max(2K, 10000) headers ahead of the   *)
-(*        applied tip.                                                    *)
+(*        primary chain from its stored block tip (chain/chain.go         *)
+(*        Chain.IntersectPoints, currentTip), which may lead the applied  *)
+(*        tip by any distance (primaryChainTipAtOrAheadOfLedgerTip).      *)
+(*        chainTip models that tip; QueueMax bounds its lead only to keep *)
+(*        the state space finite.                                         *)
 (*                                                                         *)
 (* Not modelled: other peers (Case 2 references, corroboration by another *)
 (* connection), the advertised-tip bound before the first applied block, *)
@@ -49,8 +51,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     K,            \* the security parameter, in blocks
-    QueueMax,     \* how far the node's header chain may lead its applied
-                  \* tip [D5]; above 2K in Dingo
+    QueueMax,     \* how far the node's stored chain may lead its applied
+                  \* tip [D5]; unbounded in Dingo, above 2K here
     MaxH,         \* the honest chain's length (its tip block number)
     MaxRollbacks, \* re-intersects in total
     RecoverHeight,\* FALSE: Dingo [D4]; TRUE: the fix, a rollback point on
@@ -60,7 +62,7 @@ CONSTANTS
 
 VARIABLES
     local,     \* the applied ledger tip's block number
-    chainTip,  \* the node's header chain tip's block number
+    chainTip,  \* the node's stored chain tip's block number
     cursor,    \* the last header the connection delivered, or its
                \* intersection after a rollback
     ref,       \* the connection's recorded reference (0 when unknown)
@@ -102,7 +104,7 @@ Init ==
     /\ rollbacks = 0
     /\ refused = FALSE
 
-\* In English: "The ledger applies the next block, if the header chain
+\* In English: "The ledger applies the next block, if the stored chain
 \* holds one."
 \* Literally: "local is below chainTip; local goes up by one."
 ApplyBlock ==
@@ -110,7 +112,7 @@ ApplyBlock ==
     /\ local' = local + 1
     /\ UNCHANGED <<chainTip, cursor, ref, hist, run, rollbacks, refused>>
 
-\* In English: "Another peer extends the node's header chain, at most
+\* In English: "Another peer extends the node's stored chain, at most
 \* QueueMax ahead of the applied tip [D5]."
 \* Literally: "chainTip is below MaxH and below local plus QueueMax;
 \*   chainTip goes up by one."
@@ -181,7 +183,7 @@ Deliver ==
               /\ UNCHANGED <<local, chainTip, ref, hist, run>>
 
 \* In English: "The connection is re-intersected at the node's own chain
-\* [D5]: at its header tip, or at the applied tip. The peer rolls back
+\* [D5]: at its stored tip, or at the applied tip. The peer rolls back
 \* there [D4]. A point in the retained history restores its block number;
 \* otherwise Dingo keeps 0 and the fix keeps the point's block number on
 \* the node's chain."
@@ -215,7 +217,7 @@ Spec == Init /\ [][Next]_vars
 \* Literally: "refused is FALSE."
 HonestNotRefused == ~refused
 
-\* In English: "Probe: the header chain leads the applied tip by more
+\* In English: "Probe: the stored chain leads the applied tip by more
 \* than the catch-up ceiling allows (expected to be reachable)."
 \* Literally: "chainTip is at most local + 2K."
 ProbeLeadWithinCeiling == chainTip <= Ceiling
