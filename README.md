@@ -48,7 +48,9 @@ make models      # check every config, Bug ones expected to fail
   drains the replies it already requested.
 - [Block-fetch client](specs/blockfetch-client/README.md): which request's
   blocks and BatchDone the ledger accepts into a batch, with a near-tip
-  shadow peer, abandoned batches and closes.
+  shadow peer, abandoned batches and closes; and the deep catch-up
+  pipeline: the pre-queued request, its promotion, the discard latch, the
+  fork restart and two goroutines that start batches.
 
 ### Node lifecycle
 

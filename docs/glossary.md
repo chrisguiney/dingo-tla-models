@@ -39,6 +39,11 @@ Plain-language definitions, with a Go comparison where one helps.
   interval with probability equal to its stake share. See
   [model `consensus-tachys`](../specs/consensus-tachys/README.md).
 
+**Discard latch** (Dingo term)
+: A connection and a count of abandoned block-fetch requests on it. While
+  set, the ledger drops that connection's blocks, and each BatchDone counts
+  it down, so late answers to a torn-down batch are not taken for the next.
+
 **Distinct states**
 : How many different states TLC found. A measure of model size, and of how
   many situations a test suite should think about.
@@ -49,7 +54,9 @@ Plain-language definitions, with a Go comparison where one helps.
 
 **`[f EXCEPT ![k] = v]`**
 : A copy of function `f` with key `k` changed to `v`. Inside, `@` means the
-  old value of `f[k]`. Like copying a Go map and setting one key.
+  old value of `f[k]`. Like copying a Go map and setting one key. For a
+  record, `[r EXCEPT !.f = v]` changes field `f`, and `!.f[k]` one key of
+  a function-valued field.
 
 **Epoch nonce** (Cardano term)
 : The random value every VRF check in an epoch uses. Each block folds its VRF
@@ -117,6 +124,11 @@ Plain-language definitions, with a Go comparison where one helps.
 : Sending further requests before the replies to earlier ones arrive, up to
   a limit, so one round trip carries several. The chain-sync client decides
   how many from its own tip and the tip the server reports.
+
+**Prefetch** (Dingo term)
+: Deep in catch-up, a second block-fetch range request sent on the active
+  batch's connection before that batch finishes, so the peer always has the
+  next range; promoted to the active batch when the current one completes.
 
 **Primed variable (`x'`)**
 : The value of `x` in the **next** state. `x' = x + 1` means "after this step,
