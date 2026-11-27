@@ -80,3 +80,11 @@ primary's request tracked but unowned. Fixed on Dingo
 tracks a request. `TestShadowBlockfetchSkipsPeerWithTrackedRequest` binds
 `EventsAttributed` and `RequestsDrain`; `TestShadowBlockfetchCandidates`
 binds the shadow choice in `Dispatch`.
+
+Review of `2c39f650a`: a same-connection fork restart
+(`restartQueuedBlockfetchAfterForkLocked`) leaves the shadow's request in
+the same state, tracked with no batch field pointing at it, because it
+restarts without `blockfetchRequestRangeCleanup`. The fix covers it too: the
+shadow check reads the tracked set, not the path that filled it. The model
+leaves the fork restart out, so this member is checked on the code only.
+Review commit `484f63a6a` rewrites test comments and cannot affect the model.
