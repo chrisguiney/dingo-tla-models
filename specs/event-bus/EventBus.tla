@@ -47,6 +47,11 @@
 (*        is lossless and says the event "is not replayed".                *)
 (*   [D8] sync.RWMutex writer preference: once Lock has been called, a new *)
 (*        RLock waits until that writer has had its turn.                  *)
+(*   [D10] ledger/pending_publish.go: a chainsyncMutex holder queues its   *)
+(*        events and publishes them only after the unlock, and no holder   *)
+(*        waits on the connection manager's close publisher or the node's  *)
+(*        translator. Modelled as a lock holder that may or may not        *)
+(*        publish into the stream whose handler needs the lock.            *)
 (*                                                                         *)
 (* One event type. Each publisher publishes events 1..N in order through   *)
 (* Path. Each subscriber is a SubscribeFunc with a buffer of B. A handler  *)
@@ -84,9 +89,13 @@ CONSTANTS
                       \* FALSE is a mutation
     WaitJoins,        \* Dingo [D4]: UnsubscribeAndWait waits for done;
                       \* FALSE is a mutation
-    Required          \* subscribers whose owner has no replay for a
+    Required,         \* subscribers whose owner has no replay for a
                       \* missed event, such as the ledger's
                       \* connection-closed stream [D9]
+    LockSubs,         \* subscribers whose handler takes a lock that one
+                      \* outside holder may hold [D10]; {} for no holder
+    HolderPublishes   \* the holder publishes one event while holding the
+                      \* lock; Dingo [D10] is FALSE, TRUE is a mutation
 
 \* In English: "The goroutines that run Publish: each publisher itself on
 \* the sync path, else the lane's one worker or the two shared workers;
@@ -106,10 +115,12 @@ Workers ==
       [] OTHER            -> {}
 PubDel(p) == <<"pub", p>>
 HDel(s) == <<"h", s>>
+LDel == <<"lk", "1">>
 Deliverers ==
     Workers
       \cup (IF Path = "sync" THEN {PubDel(p) : p \in Pubs} ELSE {})
       \cup {HDel(s) : s \in HandlerPublishes}
+      \cup (IF HolderPublishes /\ LockSubs # {} THEN {LDel} ELSE {})
 
 \* In English: "The subscribers, numbered by subscriber id."
 \* Literally: "Subs is defined as the set of numbers from 1 to NS."
@@ -148,13 +159,15 @@ VARIABLES
     stopCh,     \* the bus stop channel is closed
     stopped,    \* the bus is marked stopped under stopMu
     terminal,   \* terminalClosing: Close has begun
-    sAcc        \* total accepted events when stopMu was taken for write
+    sAcc,       \* total accepted events when stopMu was taken for write
+    lpc         \* lock holder: "idle", "held", "pub" (publishing while
+                \* holding) or "done" (released)
 
 \* Literally: "vars is defined as the tuple of all the variables."
 vars == <<pubPc, pubNext, started, queue, dpc, devt, dtodo, dcur,
           subscribed, closeReq, cause, closed, buf, handled, acc, hpc,
           hFirst, upc, uAcc, uHandled, spc, stopCh, stopped, terminal,
-          sAcc>>
+          sAcc, lpc>>
 
 \* In English: "The publishing side and the subscriber side, for UNCHANGED."
 \* Literally: "pubVars is the tuple of the publisher variables; delVars of
@@ -234,6 +247,7 @@ TypeOK ==
     /\ hpc \in [Subs -> {"loop", "pub", "unsub", "ulock", "done"}]
     /\ upc \in {"idle", "lock", "wait", "done"}
     /\ spc \in {"idle", "lock", "joinW", "subs", "joinS", "done"}
+    /\ lpc \in {"idle", "held", "pub", "done"}
 
 \* In English: "Nothing has been published; every subscriber is
 \* subscribed with an empty buffer; the workers wait on their queue."
@@ -265,6 +279,7 @@ Init ==
     /\ stopped = FALSE
     /\ terminal = FALSE
     /\ sAcc = 0
+    /\ lpc = IF LockSubs = {} THEN "done" ELSE "idle"
 
 -----------------------------------------------------------------------------
 (* Publishers                                                              *)
@@ -370,6 +385,9 @@ Finish(d) ==
             /\ dpc' = [dpc EXCEPT ![d] = "off"]
             /\ hpc' = [hpc EXCEPT ![d[2]] = "loop"]
             /\ UNCHANGED <<pubPc, pubNext>>
+      [] d = LDel ->
+            /\ dpc' = [dpc EXCEPT ![d] = "off"]
+            /\ UNCHANGED <<pubPc, pubNext, hpc>>
       [] OTHER ->
             /\ dpc' = [dpc EXCEPT ![d] = "off"]
             /\ Advance(d[2])
@@ -544,6 +562,7 @@ Receive(s) ==
     LET e == Head(buf[s])
         first == ~hFirst[s] IN
     /\ hpc[s] = "loop" /\ buf[s] # <<>>
+    /\ (s \in LockSubs /\ ~terminal) => lpc \notin {"held", "pub"}
     /\ buf' = [buf EXCEPT ![s] = Tail(@)]
     /\ IF terminal
          THEN /\ hpc' = [hpc EXCEPT ![s] = "done"]
@@ -714,6 +733,44 @@ SJoinSubs ==
 
 -----------------------------------------------------------------------------
 
+(* Lock holder [D10]                                                       *)
+
+\* In English: "The outside goroutine takes the lock, so a handler in
+\* LockSubs cannot run its next event until it is released."
+\* Literally: "LTake is defined as: lpc is "idle"; it becomes "held"."
+LTake ==
+    /\ lpc = "idle"
+    /\ lpc' = "held"
+    /\ UNCHANGED <<pubVars, delVars, subVars, uVars, stopVars>>
+
+\* In English: "Holding the lock, the holder either releases it or, as the
+\* mutation, publishes one event into the stream with Publish first."
+\* Literally: "LStep is defined as: lpc is "held"; if HolderPublishes
+\*   then the holder's deliverer enters "call" with event <<0, 1>> and lpc
+\*   becomes "pub", else lpc becomes "done"."
+LStep ==
+    /\ lpc = "held"
+    /\ IF HolderPublishes
+         THEN /\ lpc' = "pub"
+              /\ dpc' = [dpc EXCEPT ![LDel] = "call"]
+              /\ devt' = [devt EXCEPT ![LDel] = Evt(0, 1)]
+              /\ started' = started \cup {Evt(0, 1)}
+         ELSE /\ lpc' = "done"
+              /\ UNCHANGED <<dpc, devt, started>>
+    /\ UNCHANGED <<pubPc, pubNext, queue, dtodo, dcur>>
+    /\ UNCHANGED <<subVars, uVars, stopVars>>
+
+\* In English: "The holder's Publish has returned, so it releases the
+\* lock."
+\* Literally: "LRelease is defined as: lpc is "pub" and the holder's
+\*   deliverer is "off"; lpc becomes "done"."
+LRelease ==
+    /\ lpc = "pub" /\ dpc[LDel] = "off"
+    /\ lpc' = "done"
+    /\ UNCHANGED <<pubVars, delVars, subVars, uVars, stopVars>>
+
+-----------------------------------------------------------------------------
+
 \* In English: "Everyone has finished or is legitimately parked: every
 \* publisher is done, no Publish is running, the queue is empty (or
 \* abandoned by a stop: a worker drops what it had not published), every
@@ -732,6 +789,7 @@ Quiescent ==
          hpc[s] = "done" \/ (hpc[s] = "loop" /\ buf[s] = <<>> /\ ~closed[s])
     /\ upc = "done"
     /\ spc = "done"
+    /\ lpc = "done"
 
 \* In English: "Once quiescent, the system may stay as it is; any other
 \* state with no step is a deadlock."
@@ -739,15 +797,19 @@ Quiescent ==
 Terminated == Quiescent /\ UNCHANGED vars
 
 Next ==
-    \/ \E p \in Pubs : Begin(p) \/ EnqCall(p) \/ Enqueue(p)
-    \/ \E w \in Workers : WorkerStop(w) \/ WorkerTake(w) \/ WorkerPublish(w)
-    \/ \E d \in Deliverers :
-         \/ Call(d) \/ PublishDone(d) \/ Deliver(d) \/ WaitRoom(d)
-         \/ WaitReleased(d) \/ WaitTimeout(d) \/ PubUnsub(d) \/ PubClose(d)
-    \/ \E s \in Subs : Receive(s) \/ HExit(s) \/ HUnsub(s) \/ HClose(s)
-    \/ UStart \/ ULock \/ UWait
-    \/ (StopMode # "none" /\ (SBegin \/ SLock \/ SJoinWorkers
-                              \/ SCloseSubs \/ SJoinSubs))
+    \/ /\ \/ \E p \in Pubs : Begin(p) \/ EnqCall(p) \/ Enqueue(p)
+          \/ \E w \in Workers :
+               WorkerStop(w) \/ WorkerTake(w) \/ WorkerPublish(w)
+          \/ \E d \in Deliverers :
+               \/ Call(d) \/ PublishDone(d) \/ Deliver(d) \/ WaitRoom(d)
+               \/ WaitReleased(d) \/ WaitTimeout(d) \/ PubUnsub(d)
+               \/ PubClose(d)
+          \/ \E s \in Subs : Receive(s) \/ HExit(s) \/ HUnsub(s) \/ HClose(s)
+          \/ UStart \/ ULock \/ UWait
+          \/ (StopMode # "none" /\ (SBegin \/ SLock \/ SJoinWorkers
+                                    \/ SCloseSubs \/ SJoinSubs))
+       /\ UNCHANGED lpc
+    \/ LTake \/ LStep \/ LRelease
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars

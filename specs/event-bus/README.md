@@ -41,7 +41,10 @@ type to one worker; `PublishAsync` feeds a shared FIFO to four workers.
 through `Path`; each subscriber is a `SubscribeFunc` with a buffer of `B`.
 A handler may publish one event of the same type from inside itself, or
 unsubscribe itself, on its first event. An outside caller may unsubscribe
-`Target`, and another may `Stop` or `Close` the bus. `sync.RWMutex` writer
+`Target`, and another may `Stop` or `Close` the bus. A handler in `LockSubs`
+runs only while an outside lock holder (standing for a `chainsyncMutex`
+holder) is not holding its lock; the holder takes the lock once and, as a
+mutation, may publish into the stream before releasing it. `sync.RWMutex` writer
 preference is modelled for both `stopMu` and the subscriber's `mu`. Time is
 not: a parked Detach delivery may time out at any point.
 
@@ -52,6 +55,7 @@ not: a parked Detach delivery may time out at any point.
 | `HandlerPublishes`, `HandlerUnsubs` | handlers that publish their own type, or unsubscribe themselves |
 | `UnsubMode`, `StopMode` | the outside unsubscribe (`"plain"`, `"wait"`) and stop (`"stop"`, `"close"`) |
 | `Required` | subscribers whose owner cannot replay a missed event |
+| `LockSubs`, `HolderPublishes` | handlers that wait on the holder's lock; whether the holder publishes while holding it (Dingo: no, `ledger/pending_publish.go`) |
 | `SignalFirst`, `CloseReqFirst`, `UnsubCloses`, `WaitJoins` | Dingo's ordering; FALSE is a mutation |
 
 | Property | Meaning |
@@ -81,8 +85,9 @@ not: a parked Detach delivery may time out at any point.
 | `EventBusUnsubNoCloseBug.cfg` | mutation: unsubscribe does not close | **fails** `NoAcceptAfterUnsubscribe` |
 | `EventBusNoJoinBug.cfg` | mutation: `UnsubscribeAndWait` does not wait | **fails** `NoHandlerAfterWait` |
 | `EventBusLedgerConnClosedBug.cfg` | main: the ledger's connection-closed stream is Detach | **fails** `RequiredNeverDetached` |
-| `EventBusLedgerConnClosedFixed.cfg` | fix: Block | passes, 27 distinct states |
-| `EventBusLedgerConnClosedFixedStop.cfg` | fix, with `UnsubscribeAndWait` and `Close` | passes, 1,079 distinct states |
+| `EventBusLedgerConnClosedFixed.cfg` | fix: Block, handler waiting on a lock whose holder does not publish | passes, 81 distinct states |
+| `EventBusLedgerConnClosedFixedStop.cfg` | the same, with `UnsubscribeAndWait` and `Close` | passes, 3,237 distinct states |
+| `EventBusLedgerConnClosedHolderPublishesBug.cfg` | mutation: the lock holder publishes into the stream | **fails** by deadlock: Block waits where Detach would only have lost the stream |
 
 Not modelled: the restart after `Stop`, `PublishBlocking` (no `stopMu` held
 across delivery), remote subscribers (none exist; `RegisterSubscriber` has
@@ -106,9 +111,15 @@ tests `TestHandlerSelfUnsubscribeReleasesParkedPublisher`
 One consumer defect: the ledger's connection-closed subscription was Detach,
 though the close is never replayed and is the only release of the
 connection's tracked blockfetch requests (DC13). Fixed on Dingo
-`test/dingo-event-bus` (`d1e2891d3`);
+`fix/ledger-connclosed-subscription` (`d1e2891d3`);
 `TestConnectionClosedSubscriptionRemainsLosslessPastDeliveryTimeout` fails
-before (detached at the shortened bound) and passes after.
+before (detached at the shortened bound) and passes after. Block is safe only
+while no `chainsyncMutex` holder publishes into, or waits on, the chain that
+feeds the stream (connection manager close publisher, node translator,
+ledger handler): `HolderPublishesBug` shows the deadlock otherwise. Read from
+the code, the holders publish through `pendingPublishes` after the unlock,
+and their callbacks into the node (`withLiveChainsyncState` takes its lock
+with `TryLock`) do not wait on either publisher.
 
 ## What other models and consumers assume
 
