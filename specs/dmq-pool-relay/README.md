@@ -69,10 +69,15 @@ counter is one a held message carried).
 | `DmqIngressOrderReferenceFull.cfg` | reference, room for one | 61 | passes |
 | `DmqIngressOrderDingoDupBug.cfg` | Dingo, room for both | | **fails** `DuplicateNeverInvalid` |
 | `DmqIngressOrderDingoRecordBug.cfg` | Dingo, room for one | | **fails** `RecordOnlyAdmitted` |
+| `DmqIngressOrderDingoDupFixed.cfg` | Dingo with the duplicate fix, room for both | 452 | passes |
+| `DmqIngressOrderDingoDupFixedRecordBug.cfg` | Dingo with the duplicate fix, room for one | | **fails** `RecordOnlyAdmitted` |
 
-Both are drift, recorded and not fixed (`DRIFT.md` D28, D29): a held message
-resubmitted after its pool's counter moved on is refused as invalid (a local
-client gets the wrong reason; a peer whose `Has` ran before the message
-arrived is cut off), and a counter recorded for a message a full pool then
-refused makes an older certificate's messages invalid although none of the
-newer one's was kept.
+Both are drift (`DRIFT.md` D28, D29). D28: a held message resubmitted after
+its pool's counter moved on was refused as invalid (a local client got the
+wrong reason; a peer whose `Has` ran before the message arrived was cut off).
+Branch `fix/dmq-feeder-cursor` (`9d82f2ef4`) fixes it: a local submission
+tests `Has` before `VerifyMessage`, and a failed authentication tests `Has`
+again and drops a held message as a duplicate (`Mode = "fixed"`). D29 is not
+fixed: a counter recorded for a message a full pool then refused makes an
+older certificate's messages invalid although none of the newer one's was
+kept.
