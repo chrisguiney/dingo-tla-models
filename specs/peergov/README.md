@@ -65,6 +65,8 @@ with `p.mu` released.
 | `PeerGovCloseLaneFixed.cfg` | blocking subscription, v0.220.4: passes, no deadlock |
 | `PeerGovCloseLaneJoinedBug.cfg` | blocking subscription, 7cd17437: **deadlock**: churn calls `Close` under `p.mu`, `Close` waits for the connection's callback, the callback waits for `p.mu` |
 | `PeerGovCloseLaneFixedJoined.cfg` | both fixes, 7cd17437: passes |
+| `PeerGovCloseLaneJoinedDetachBug.cfg` | main's detaching subscription, 7cd17437: **deadlock**: the lock-order deadlock does not depend on the subscription policy |
+| `PeerGovCloseLaneUnlockedDetach.cfg` | the close-outside-lock fix alone, detaching subscription, 7cd17437: no deadlock (`HeldIsLive` not checked: the detach still loses closes) |
 
 ## Result
 
@@ -82,11 +84,16 @@ Defects in Dingo main, fixed on Dingo `test/dingo-peergov` (`257f5fbec`,
 - DC12: the close subscription detaches under backpressure (`CloseLane
   DingoBug`). Fixed in `Start`; test
   `TestConnectionClosedEventsSurviveGovernorLockBacklog` (`HeldIsLive`).
-- Latent (D36): connections closed under `p.mu` deadlock once gOuroboros
-  `Close` joins callbacks (`CloseLaneJoinedBug`). Not fixed: Dingo is on
-  v0.220.4. A gOuroboros upgrade to joined callbacks needs the closes in
+- D36 / DC15: connections closed under `p.mu` deadlock once gOuroboros
+  `Close` joins callbacks (`CloseLaneJoinedBug`, `CloseLaneJoinedDetachBug`).
+  Fixed on Dingo `fix/peergov-close-outside-lock` (`8daa4e4ae`):
   `gossipChurn`, `reconcile`, `enforceStateLimit` and `LoadTopologyConfig`
-  moved out of `p.mu` first.
+  queue the connections under `p.mu` and close them after unlocking
+  (`CloseLaneFixedJoined`, `CloseLaneUnlockedDetach`). Test
+  `TestGovernorPassesCloseConnectionsOutsideLock` (no deadlock; `Close` not
+  entered with `p.mu` held). The model releases `p.mu` per close and
+  re-takes it; the code closes the whole batch after the pass, which holds
+  the lock for less.
 
 Drift D34 (dial on discovery; the established limit forgets peers instead
 of demoting them) is documented in `DRIFT.md`, not modelled.
