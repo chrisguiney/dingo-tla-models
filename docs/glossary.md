@@ -127,6 +127,15 @@ Plain-language definitions, with a Go comparison where one helps.
   replacing Praos's private VRF lottery. See
   [model `consensus-tachys`](../specs/consensus-tachys/README.md).
 
+**Quiet state**
+: A state in which no goroutine is part-way through its work and no event
+  is waiting to be handled. Some properties are only asked of quiet states,
+  because in between the system is allowed to be inconsistent for a moment.
+
+**`[1..n -> S]`**
+: The set of all functions from 1..n to S, which in TLA+ are the sequences
+  of length n over S.
+
 **`RECURSIVE F(_)`**
 : Declares an operator that calls itself, like a recursive Go function.
   Model `consensus-tachys`'s `Sum` adds up a set this way.
