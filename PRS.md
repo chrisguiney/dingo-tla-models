@@ -31,3 +31,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `test/dingo-event-bus` `0b2d6aa6a`, `d1e2891d3` | `event-bus` | `EventBus*` |
 | (unpublished) | `test/dingo-peergov` (`257f5fbec`, `afabcf8bf`) | `peergov` | `PeerGovDial*`, `PeerGovCloseLane*` |
 | (unpublished) | `fix/peergov-close-outside-lock` `8daa4e4ae` | `peergov` | `PeerGovCloseLaneJoined*`, `PeerGovCloseLaneUnlockedDetach` |
+| (unpublished) | `fix/chainselection-catchup-ceiling` `2317e902a` | `chainselection-catchup` | `CatchUpPlausibility*` |
