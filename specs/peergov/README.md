@@ -1,0 +1,92 @@
+# Peer governor in Dingo
+
+How Dingo's peer governor (`peergov/`) dials, records and drops connections
+to its peers, and how close events reach it. Connection add, replace and
+remove inside the connection manager are the
+[connection manager model](../connmanager-lifecycle/README.md)'s; this model
+starts where the manager hands a connection or a close to the governor.
+
+Dingo source (origin/main `f4e9f6fb8`, gOuroboros v0.220.4):
+`peergov/connections.go` (`spawnOutboundConnectionLocked`,
+`createOutboundConnection`, `handleConnectionClosedEvent`,
+`handleInboundConnectionEvent`), `peergov/reconcile.go` (`reconcile`,
+`enforceStateLimit`), `peergov/churn.go` (`gossipChurn`),
+`peergov/recovery.go` (`redialDisconnectedPeersLocked`),
+`peergov/peergov.go` (`Start`), `event/event.go` (subscriber policies),
+`connmanager/connection_manager.go` (the watcher's remove and publish).
+
+Reference: ouroboros-network `5f356486ab3e`,
+`ouroboros-network/lib/Ouroboros/Network/PeerSelection/Governor/Types.hs`
+1358-1433 (`assertPeerSelectionState`: `inProgressPromoteCold` is a subset
+of the cold peers, the in-progress sets are disjoint),
+`Governor/EstablishedPeers.hs` 241-330 (`belowTargetOther`: a peer in
+`inProgressPromoteCold` is not picked again; cold peers are promoted only
+while established peers are below target), `Governor/KnownPeers.hs` 482-553
+(`aboveTarget`: never forgets an established peer or one being promoted).
+
+## `PeerGovDial.tla`: one address, its entry and its dial workers
+
+The entry is a `*Peer`; removing and re-adding the address makes a new one
+(a new generation). A worker reserves an entry with `Reconnecting` and dials
+with `p.mu` released.
+
+| Constant | Meaning |
+| --- | --- |
+| `ForgetInFlight` | an entry whose worker runs may be forgotten (Dingo TRUE, reference FALSE) |
+| `WorkerIdentity` | the fix: a worker stops once the entry at its address is not the one it reserved, closing what it dialled |
+| `AttachKeepsClient` | the fix: a dial never overwrites a connection the entry already holds |
+| `AttachChecksLive` | the fix: the attach records only a connection the manager still holds, and dials again otherwise |
+| `Inbound` | the remote may open a duplex connection, which replaces the held one |
+| `CloseMakesCold` | the close handler makes the entry cold (FALSE is a mutation) |
+
+| Config | Result |
+| --- | --- |
+| `PeerGovDialDeadAttachBug.cfg` | main: **fails** `HeldIsLive`: the connection closes after the dial and before the attach takes `p.mu`; its close event finds no entry and is dropped; the attach records the dead connection |
+| `PeerGovDialDingoBug.cfg` | main, live check on: **fails** `NoOrphanConn`: an entry forgotten mid-dial is re-added with its own worker; the old worker follows the new entry, both attach, one connection is left open with no entry |
+| `PeerGovDialStaleWorkerBug.cfg` | main: **fails** `OneWorker` |
+| `PeerGovDialFixed.cfg` | the three fixes, Dingo still forgetting in flight: passes `HotHasConn`, `HeldIsLive`, `NoOrphanConn` |
+| `PeerGovDialFixedForgetBug.cfg` | the fixes: **fails** `OneWorker`: a worker already dialling when its entry is forgotten overlaps the new worker until its attach discards the result (drift D35, kept) |
+| `PeerGovDialReference.cfg` | reference forgetting rule plus the live check: passes every invariant including `OneWorker` |
+| `PeerGovDialInboundBug.cfg` | the fixes with duplex inbound: **fails** `NoOrphanConn`: a duplex inbound replaces the held outbound, which stays open untracked (drift D35, kept) |
+| `PeerGovDialFixedInbound.cfg` | the fixes with duplex inbound: passes `HotHasConn`, `HeldIsLive` |
+| `PeerGovDialKeepStateBug.cfg` | mutation: **fails** `HotHasConn` |
+
+## `PeerGovCloseLane.tla`: close events and the governor lock
+
+| Constant | Meaning |
+| --- | --- |
+| `Policy` | `"detach"`: the subscription Dingo main uses; `"block"`: the fix |
+| `JoinedClose` | gOuroboros `Close` waits for running callbacks (7cd17437; FALSE for v0.220.4) |
+| `CloseUnlocked` | a governor pass closes connections with `p.mu` released |
+
+| Config | Result |
+| --- | --- |
+| `PeerGovCloseLaneDingoBug.cfg` | main: **fails** `HeldIsLive`: closes pile up while a pass holds `p.mu`, the publisher gives up and the governor is unsubscribed for good |
+| `PeerGovCloseLaneFixed.cfg` | blocking subscription, v0.220.4: passes, no deadlock |
+| `PeerGovCloseLaneJoinedBug.cfg` | blocking subscription, 7cd17437: **deadlock**: churn calls `Close` under `p.mu`, `Close` waits for the connection's callback, the callback waits for `p.mu` |
+| `PeerGovCloseLaneFixedJoined.cfg` | both fixes, 7cd17437: passes |
+
+## Result
+
+Defects in Dingo main, fixed on Dingo `test/dingo-peergov` (`257f5fbec`,
+`afabcf8bf`):
+
+- DC11: the outbound attach records a connection that already closed
+  (`DeadAttachBug`); and a dial worker follows a replacement entry and
+  overwrites its connection (`DingoBug`, `StaleWorkerBug`). Fixed in
+  `createOutboundConnection`; tests
+  `TestCreateOutboundConnection_DoesNotRecordConnectionClosedBeforeAttach`
+  (`HeldIsLive`) and
+  `TestCreateOutboundConnection_StaleWorkerDoesNotReplaceNewEntry`
+  (`NoOrphanConn`).
+- DC12: the close subscription detaches under backpressure (`CloseLane
+  DingoBug`). Fixed in `Start`; test
+  `TestConnectionClosedEventsSurviveGovernorLockBacklog` (`HeldIsLive`).
+- Latent (D36): connections closed under `p.mu` deadlock once gOuroboros
+  `Close` joins callbacks (`CloseLaneJoinedBug`). Not fixed: Dingo is on
+  v0.220.4. A gOuroboros upgrade to joined callbacks needs the closes in
+  `gossipChurn`, `reconcile`, `enforceStateLimit` and `LoadTopologyConfig`
+  moved out of `p.mu` first.
+
+Drift D34 (dial on discovery; the established limit forgets peers instead
+of demoting them) is documented in `DRIFT.md`, not modelled.

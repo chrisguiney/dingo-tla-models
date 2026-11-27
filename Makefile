@@ -5,7 +5,7 @@ SHELL := bash
 # is expected to FAIL (a mutation, a known bug, or a reachability probe).
 CONFIGS := $(filter-out %Bug.cfg,$(wildcard specs/*/*.cfg))
 
-.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client node-lifecycle mempool-relay dmq-local-feeder dmq-pool-relay chainselection event-bus models check clean
+.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client node-lifecycle mempool-relay dmq-local-feeder dmq-pool-relay chainselection event-bus peergov models check clean
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-20s %s\n", $$1, $$2}'
@@ -75,6 +75,9 @@ chainselection: ## Check which peer Dingo's chain selector follows as peers deli
 
 event-bus: ## Check Dingo's event bus delivery order, unsubscribe, stop and backpressure
 	@scripts/run-model.sh specs/event-bus
+
+peergov: ## Check the peer governor's dial workers, attach, close events and lock
+	@scripts/run-model.sh specs/peergov
 
 models: ## Check every config of every model, Bug ones expected to fail
 	@set -e; for d in specs/*/; do scripts/run-model.sh "$${d%/}"; done

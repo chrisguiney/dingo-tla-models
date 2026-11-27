@@ -29,3 +29,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/blockfetch-prefetch-latch` `b2491694d` | `blockfetch-client` | `BlockfetchPipelineLatch*`, `BlockfetchPipelineFixed` |
 | (unpublished) | `fix/blockfetch-dispatch-recheck` `0ec0692ae` | `blockfetch-client` | `BlockfetchPipelineOverwriteBug`, `BlockfetchPipelineFixed` |
 | (unpublished) | `test/dingo-event-bus` `0b2d6aa6a`, `d1e2891d3` | `event-bus` | `EventBus*` |
+| (unpublished) | `test/dingo-peergov` (`257f5fbec`, `afabcf8bf`) | `peergov` | `PeerGovDial*`, `PeerGovCloseLane*` |
