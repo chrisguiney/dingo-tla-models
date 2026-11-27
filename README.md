@@ -34,6 +34,12 @@ make models      # check every config, Bug ones expected to fail
 - [Mempool relay](specs/mempool-relay/README.md): the relay consumer's
   cursor against every change to the pool, its wait for a new transaction,
   and the order of the mempool's locks.
+- [DMQ local notification feeder](specs/dmq-local-feeder/README.md): the
+  pool cursor each local connection's feeder reads, across a reused socket
+  descriptor.
+- [DMQ pool and relay](specs/dmq-pool-relay/README.md): admission, expiry,
+  the peer's cursor and announcements, and the order of the duplicate test,
+  the certificate counter record and the insert.
 - [Chain-sync re-intersect watchdog](specs/chainsync-reintersect-watchdog/README.md):
   what the watchdog on an in-place re-intersect bounds while the client
   drains the replies it already requested.

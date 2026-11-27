@@ -5,7 +5,7 @@ SHELL := bash
 # is expected to FAIL (a mutation, a known bug, or a reachability probe).
 CONFIGS := $(filter-out %Bug.cfg,$(wildcard specs/*/*.cfg))
 
-.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client node-lifecycle mempool-relay models check clean
+.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client node-lifecycle mempool-relay dmq-local-feeder dmq-pool-relay models check clean
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-20s %s\n", $$1, $$2}'
@@ -63,6 +63,12 @@ node-lifecycle: ## Check node startup rollback and shutdown when Stop races Run
 
 mempool-relay: ## Check the mempool relay cursor, its wait, and the mempool lock order
 	@scripts/run-model.sh specs/mempool-relay
+
+dmq-local-feeder: ## Check the DMQ notification feeder's cursor name across reused descriptors
+	@scripts/run-model.sh specs/dmq-local-feeder
+
+dmq-pool-relay: ## Check DMQ pool admission, expiry, the peer cursor and the counter record order
+	@scripts/run-model.sh specs/dmq-pool-relay
 
 models: ## Check every config of every model, Bug ones expected to fail
 	@set -e; for d in specs/*/; do scripts/run-model.sh "$${d%/}"; done

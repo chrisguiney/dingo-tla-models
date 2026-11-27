@@ -23,3 +23,5 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/blockfetch-shadow-busy-peer` (`2c39f650a`) | `blockfetch-client` | `BlockfetchClient*` |
 | (unpublished) | `test/dingo-node-lifecycle` | `node-lifecycle` | `NodeLifecycle*` |
 | (unpublished) | `test/dingo-mempool` | `mempool-relay` | `MempoolRelay*`, `MempoolLockOrder*` |
+| (unpublished) | `fix/dmq-feeder-cursor` (`64ea5e19d`) | `dmq-local-feeder` | `DmqLocalFeeder*` |
+| (unpublished) | `test/dingo-dmq` (`7b8c0c975`) | `dmq-pool-relay` | `DmqPoolRelay*`, `DmqIngressOrder*` |

@@ -21,7 +21,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Chain-sync server reported tip while the ledger lags the primary chain, against a pipelining client (`ouroboros/chainsync.go` `refreshTip`, `chainsyncServerAheadOfLedger`, `chainsyncServerFindIntersect`) | modelled | `chainsync-server-tip` |
 | Chain-sync client in-place re-intersect watchdog over the drain of outstanding replies (`ouroboros/chainsync.go` `reintersectWithWatchdog`, `startChainsyncReintersect`) | modelled | `chainsync-reintersect-watchdog` |
 | Node lifecycle: startup rollback, shutdown gate and `Stop` racing `Run` (`node.go` `Run`, `cleanupFailedStartup`, `node_shutdown.go` `Stop`, `shutdown`, `connmanager` `Start`); shutdown deadlines, drain confirmation and live Restore/Truncate not modelled | modelled | `node-lifecycle` |
-| DMQ node-to-node (`dmq/`) | gap | |
+| DMQ pool admission and expiry, the peer cursor, announcement and serving filters, the certificate counter record order (`dmq/mempool.go`, `dmq/peer_sync.go`, `dmq/stack.go`); the local notification feeder's cursor (`dmq/stack.go`). Pacing, byte bounds, peer manager, dialing and topology: gap | modelled | `dmq-pool-relay`, `dmq-local-feeder` |
 | Protocols, ledger, consensus as implemented by gOuroboros | upstream | gouroboros-tla-models |
 | IndexerDB fact copy order (`internal/indexer/facts.go`, `writer.go`) for a segment that registers and credits an account | modelled | `indexer-fact-copy-order` |
 | IndexerDB SQLite WAL reset (`database/plugin/metadata/sqlite/shared_sqlstore.go` `checkpointWALWith`, `database/plugin/metadata/sqlstore/store.go` `runCheckpoint`) against the catch-up writer and a planner-statistics pass | modelled | `sqlite-wal-reset` |
