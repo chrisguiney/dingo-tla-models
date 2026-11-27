@@ -66,7 +66,9 @@ make models      # check every config, Bug ones expected to fail
   and which consumers rely on what it does not promise.
 
 - [Node lifecycle](specs/node-lifecycle/README.md): what a failed startup
-  leaves running, and what `Stop` racing `Run` leaves behind.
+  leaves running, what `Stop` racing `Run` leaves behind, and what
+  `networkingCoreMu` does to callbacks while the Genesis disconnect hooks or a
+  live Restore close connections.
 
 ### Storage
 

@@ -56,3 +56,41 @@ connection manager's stop before `Start`; `Run` sets `n.cancel` under
 `shutdownMu` and returns `errNodeStopped` if `Stop` has begun, and `shutdown`
 reads `n.cancel` under that lock (the unsynchronised read was also a data
 race the race detector reports).
+
+## networkingCoreMu and connection callbacks
+
+`NetworkingCoreClose.tla` checks what `networkingCoreMu` does to a
+connection's callbacks while Dingo closes connections. The Genesis disconnect
+hooks (`onGenesisDensityDisconnect`, `onHistoricityDisconnect`) run on a
+chain-sync callback: AwaitReply calls `SetPeerIdling`, which runs
+`EvaluateAndSwitch` and reports historic and sparser peers synchronously. On
+main each hook takes `networkingCoreMu` and closes the reported connection
+under it; `Restore` and `Truncate` hold the lock while stopping the connection
+manager. `JoinedClose` is TRUE when `Close` waits for the connection's running
+callbacks (gOuroboros 7cd17437).
+
+| Constant | Meaning |
+| --- | --- |
+| `Mode` | `"locked"` (main), `"unlocked"` (close after releasing the lock, on the callback), `"handoff"` (the fix: the hook queues for a node-owned worker) |
+| `JoinedClose` | `Close` waits for running callbacks |
+| `WithRestore` | a Restore or Truncate runs; FALSE isolates the hooks |
+
+| Config | Dingo | Result |
+| --- | --- | --- |
+| `NetworkingCoreCloseDingo.cfg` | main on v0.220.4 | passes: the deadlock is latent |
+| `NetworkingCoreCloseJoinedBug.cfg` | main on 7cd17437 | **fails** by deadlock: `Restore` holds the lock while `Stop` waits for a callback blocked on it |
+| `NetworkingCoreCloseJoinedHooksBug.cfg` | main on 7cd17437, no Restore | **fails** by deadlock: a hook closing its own connection waits for itself |
+| `NetworkingCoreCloseUnlockedBug.cfg` | close after unlock | **fails** by deadlock: the Restore cycle remains |
+| `NetworkingCoreCloseUnlockedHooksBug.cfg` | close after unlock, no Restore | **fails** by deadlock: the self-close remains |
+| `NetworkingCoreCloseFixed.cfg` | the fix on 7cd17437 | passes: every run ends |
+| `NetworkingCoreCloseFixedUnjoined.cfg` | the fix on v0.220.4 | passes |
+
+The deadlock check is the property: every run ends with no callback running
+and nothing queued. Not modelled: the deny list and lookup themselves, the
+5 s bound on the integration branch's close, which turns each deadlock into a
+stall of the callback (and of `networkingCoreMu`) for that long.
+
+The fix, on Dingo `fix/node-close-outside-lock`: the hooks queue the
+disconnect, keyed by kind and connection, for one node-owned worker and
+return; the worker takes `networkingCoreMu`, denies and looks the connection
+up, releases the lock and closes.
