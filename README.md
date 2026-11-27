@@ -54,6 +54,10 @@ make models      # check every config, Bug ones expected to fail
 
 ### Node lifecycle
 
+- [Event bus](specs/event-bus/README.md): what a subscriber receives and in
+  what order, after Unsubscribe and after Stop or Close, under backpressure,
+  and which consumers rely on what it does not promise.
+
 - [Node lifecycle](specs/node-lifecycle/README.md): what a failed startup
   leaves running, and what `Stop` racing `Run` leaves behind.
 

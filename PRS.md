@@ -28,3 +28,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/chainselection-closed-peer-entry` `ce24c9626` | `chainselection` | `ChainSelector*` |
 | (unpublished) | `fix/blockfetch-prefetch-latch` `b2491694d` | `blockfetch-client` | `BlockfetchPipelineLatch*`, `BlockfetchPipelineFixed` |
 | (unpublished) | `fix/blockfetch-dispatch-recheck` `0ec0692ae` | `blockfetch-client` | `BlockfetchPipelineOverwriteBug`, `BlockfetchPipelineFixed` |
+| (unpublished) | `test/dingo-event-bus` `0b2d6aa6a`, `d1e2891d3` | `event-bus` | `EventBus*` |

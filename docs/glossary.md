@@ -171,6 +171,7 @@ Plain-language definitions, with a Go comparison where one helps.
   `s \o t` joins two sequences, like `append(s, t...)` in Go.
   `SelectSeq(s, LAMBDA e : P)` keeps the elements for which `P` holds, in
   order, like a Go filter loop; `LAMBDA e : P` is an unnamed operator.
+  `SubSeq(s, m, n)` is elements `m..n`, like `s[m-1:n]` in Go.
 
 **Shadow fetch** (Dingo term)
 : Near tip, Dingo sends the same block range to a second peer and takes
@@ -184,6 +185,12 @@ Plain-language definitions, with a Go comparison where one helps.
 **`SUBSET S`**
 : The set of all subsets of S. `\E D \in SUBSET S : A(D)` tries `A` with
   every subset, which is how a model lets the environment pick any set.
+
+**Detach and Block policies** (Dingo term)
+: What Dingo's event bus does with a subscriber whose buffer stays full.
+  Detach (the default) closes and unsubscribes it after the delivery
+  timeout, for good; Block keeps the publisher waiting until the subscriber
+  drains, unsubscribes or the bus stops. See `specs/event-bus`.
 
 **Writer preference** (Go term)
 : Once a goroutine has called `Lock` on a `sync.RWMutex`, new `RLock` calls
