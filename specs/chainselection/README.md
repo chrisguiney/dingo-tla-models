@@ -43,7 +43,10 @@ the callback's check and its lock, the callback creates the entry again for
 a closed connection. Nothing removes it until `cleanupStalePeers` finds it
 idle for twice `StaleTipThreshold` (about four minutes by default), and for
 the first half of that its frontier is the best known block, so every live
-peer more than k blocks behind it is unselectable.
+peer more than k blocks behind it is unselectable. The same holds, briefly,
+for any closed peer between the connection manager forgetting it and its
+`RemovePeer`: a decision in that gap reports no selection, and in Praos mode
+the `RemovePeer` of a peer that is no longer the best does not decide again.
 
 Decisions are published after the lock is released, so two deciders can
 publish in the reverse of decision order. The node's switch handler applies
@@ -61,11 +64,15 @@ switch and selected-none events from separate lanes. The ledger adopts a live
 peer's chain when it is strictly preferred and the rollback is within k.
 Not modelled: Genesis mode, the anti-flap pin and switch cooldown,
 eligibility and priority, plausibility, eviction, the transport-only
-allowance (every peer advertises its own tip), the ledger's pipeline handoff.
+allowance (every peer advertises its own tip), the ledger's pipeline handoff,
+and admission staging (`PreparePeerTipAdmissionDisposition` stages a
+candidate after the same liveness check outside the lock; the Dingo fix
+rechecks it too, covered by a Dingo test only).
 
 | Constant | Meaning |
 | --- | --- |
 | `RecheckLive` | `FALSE`: Dingo main; `TRUE`: the fix, a callback that created an entry asks `ConnectionLive` again after the lock and removes it |
+| `FrontierLive` | `FALSE`: Dingo main; `TRUE`: the fix, `frontierTrustedLocked` asks `ConnectionLive` in Praos mode too, so a closed peer's frontier is not the best known block |
 | `NodeRecheck` | `TRUE` as in Dingo; `FALSE` is a mutation without the `GetBestPeer` recheck |
 | `KeepOnEqual` | `TRUE` as in Dingo; `FALSE` is a mutation that switches on an equal chain |
 | `LedgerKBound` | `TRUE` as in Dingo; `FALSE` is a mutation of the ledger without the k bound |
@@ -80,6 +87,7 @@ the selector to one.
 | `BestTracked` | the selected peer has an entry |
 | `NoResurrection` | once a close was handled and no callback of it runs, the connection is not tracked |
 | `NoStallWhileLive` | quiet with no selection only if no live tracked peer is within k of the local tip |
+| `NoStallAfterDecision` | a decision reports no selection only if no live tracked peer is within k of the local tip, whatever is still in flight |
 | `SelectedMaximal` | quiet, the selected chain is maximal under the Praos order among the selectable peers |
 | `NodeConverged` | quiet, the node's active connection is the selected peer |
 | `AdoptWithinK` | the ledger never rolls back more than k blocks |
@@ -91,7 +99,8 @@ the selector to one.
 | `ChainSelectorDingoBug.cfg` | **fails** `NoResurrection`, 3,568 distinct states: a callback passes the liveness check, the connection closes and is removed, the callback creates the entry again |
 | `ChainSelectorStallBug.cfg` | **fails** `NoStallWhileLive`, 224,436 distinct states: peer 1 one block behind the local tip, the closed peer 2's re-created three-block frontier makes it unselectable, the selector reports none |
 | `ChainSelectorDingo.cfg` | passes every other property, 6,967,504 distinct states |
-| `ChainSelectorFixed.cfg` | passes every property, 10,582,125 distinct states |
+| `ChainSelectorGapStallBug.cfg` | **fails** `NoStallAfterDecision` with the recheck alone, 13,836 distinct states: peer 2's three-block frontier is tracked, peer 2 closes, the loop decides before its `RemovePeer` and reports none while peer 1 is one block behind the local tip |
+| `ChainSelectorFixed.cfg` | passes every property, 9,639,421 distinct states |
 | `ChainSelectorNodeNoRecheckBug.cfg` | **fails** `NodeConverged` (mutation): without the recheck, reversed publications leave the node on a superseded peer |
 | `ChainSelectorSwitchOnEqualBug.cfg` | **fails** `NoSwitchOnEqual` (mutation) |
 | `ChainSelectorLedgerNoKBug.cfg` | **fails** `AdoptWithinK` (mutation) |
@@ -101,17 +110,29 @@ Run them with `make chainselection`.
 
 ## Dingo tests
 
-On `fix/chainselection-closed-peer-entry` (`ce24c9626`) in Dingo,
+On `fix/chainselection-closed-peer-entry` (`1b920249a`) in Dingo,
 `chainselection/selector_removal_race_test.go`:
 `TestUpdatePeerTipRacingRemovePeerLeavesNoEntry` and
 `TestHandlePeerRollbackRacingRemovePeerLeavesNoEntry` (`NoResurrection`, the
 close and `RemovePeer` run inside the callback's liveness probe),
 `TestRemovedPeerFrontierDoesNotStallSelection` (`NoStallWhileLive`),
+`TestClosedPeerFrontierBeforeRemovalDoesNotStallSelection`
+(`NoStallAfterDecision`, a closed peer not yet removed),
+`TestPreparePeerTipAdmissionRacingRemovePeerLeavesNoCandidate` (the staging
+member of the class, not modelled),
 `TestChainSelectorAllowedTransitions` (the allowed decisions,
 `NoSwitchOnEqual`), `TestChainSelectorConcurrentRemovalQuiesces`
-(`NoResurrection` and `BestTracked` under `-race`). The first three and the
-last fail without the fix.
+(`NoResurrection` and `BestTracked` under `-race`; half the peers close
+midway, forgotten first and then removed, as the connection manager does).
+The two `LeavesNoEntry` tests and `LeavesNoCandidate` fail without the
+recheck, the `BeforeRemoval` test without `FrontierLive`,
+`RemovedPeerFrontier` without both, and the concurrency test without the
+recheck in about one run in ten.
 
 Not found by this model: the anti-flap pin and the switch cooldown keep an
 incumbent a longer chain has passed (DRIFT D26); the concurrency test cannot
-assert maximality for that reason.
+assert maximality for that reason. The ledger's `handleChainSwitchEvent`
+hands the header pipeline to the event's target without the node's
+`GetBestPeer` recheck, so reversed publications can leave the ledger's
+blockfetch source on a superseded live peer until the next switch; the
+pipeline handoff is not modelled.

@@ -25,7 +25,8 @@
 (*        not more than k blocks behind the local tip, not more than k    *)
 (*        blocks behind bestKnownBlockNumber. In Praos mode               *)
 (*        frontierTrustedLocked does not ask whether the connection is    *)
-(*        live, so a dead tracked peer's frontier still counts.           *)
+(*        live, so a dead tracked peer's frontier still counts            *)
+(*        (FrontierLive = FALSE; the fix asks it).                        *)
 (*   [D3] selector.go updatePeerTipObservedLinkedDisposition and          *)
 (*        HandlePeerRollbackEvent: ConnectionLive is checked before       *)
 (*        cs.mutex is taken; under the lock a missing entry is created.   *)
@@ -73,6 +74,8 @@ CONSTANTS
     MaxCloses,    \* connections that may close
     RecheckLive,  \* FALSE: Dingo [D3]; TRUE: the fix, a new entry made
                   \* for a connection that closed meanwhile is removed
+    FrontierLive, \* FALSE: Dingo [D2]; TRUE: the fix, a closed peer's
+                  \* frontier is not the best known block
     NodeRecheck,  \* TRUE as in Dingo [D6]; FALSE is a mutation
     KeepOnEqual,  \* TRUE as in Dingo [D1]; FALSE is a mutation
     LedgerKBound  \* TRUE as in Dingo [D7]; FALSE is a mutation
@@ -190,24 +193,26 @@ TypeOK ==
 (***************************************************************************)
 
 \* In English: "The highest block number any tracked peer delivered
-\* [D2]; liveness is not asked."
-\* Literally: "BestKnown(t) is defined as the largest Len(t[p]) over the
-\*   peers p with an entry, or 0 when none has one."
-BestKnown(t) ==
-    LET ls == {Len(t[p]) : p \in {q \in Peers : t[q] # None}}
+\* [D2]; liveness is asked only with FrontierLive."
+\* Literally: "BestKnown(t, lv) is defined as the largest Len(t[p]) over
+\*   the peers p with an entry (and in lv, with FrontierLive), or 0 when
+\*   none has one."
+BestKnown(t, lv) ==
+    LET ls == {Len(t[p]) : p \in {q \in Peers :
+                                    t[q] # None /\ (FrontierLive => q \in lv)}}
     IN IF ls = {} THEN 0 ELSE CHOOSE n \in ls : \A m \in ls : m <= n
 
 \* In English: "The peers the selector may select [D2]: tracked, live,
 \* within k blocks of the local tip and of the best known frontier."
 \* Literally: "Sel(t, lv) is defined as the peers p such that t[p] is a
 \*   chain, p is in lv, Len(t[p]) + K is at least Len(local), and
-\*   Len(t[p]) + K is at least BestKnown(t)."
+\*   Len(t[p]) + K is at least BestKnown(t, lv)."
 Sel(t, lv) ==
     {p \in Peers :
         /\ t[p] # None
         /\ p \in lv
         /\ Len(t[p]) + K >= Len(local)
-        /\ Len(t[p]) + K >= BestKnown(t)}
+        /\ Len(t[p]) + K >= BestKnown(t, lv)}
 
 \* In English: "comparePeerTips in Praos mode: the chain order, and for
 \* two peers on the same block the connection order (the lower number wins)."
@@ -563,6 +568,18 @@ NoResurrection ==
 \*   behind local."
 NoStallWhileLive ==
     (Quiet /\ best = NoPeer) =>
+        \A p \in live : tracked[p] = None \/ Len(tracked[p]) + K < Len(local)
+
+\* In English: "A decision never reports no selection while a live peer
+\* the selector tracks is within k blocks of the local tip, whatever is
+\* still in flight: a selected-none clears the node's active connection,
+\* and in Praos mode removing a peer that is not the best does not decide
+\* again."
+\* Literally: "NoStallAfterDecision is defined as: if evaluated and best
+\*   is NoPeer, every live peer has no entry or one more than K blocks
+\*   behind local."
+NoStallAfterDecision ==
+    (evaluated /\ best = NoPeer) =>
         \A p \in live : tracked[p] = None \/ Len(tracked[p]) + K < Len(local)
 
 \* In English: "When nothing is in flight, the selected peer's chain is
