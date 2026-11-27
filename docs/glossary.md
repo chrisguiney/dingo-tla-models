@@ -148,6 +148,12 @@ Plain-language definitions, with a Go comparison where one helps.
   `Head(s)` is the first element, `Tail(s)` is the rest, `Len(s)` the length,
   `<<>>` the empty one. Also used for tuples. Needs `EXTENDS Sequences`.
   `s \o t` joins two sequences, like `append(s, t...)` in Go.
+  `SelectSeq(s, LAMBDA e : P)` keeps the elements for which `P` holds, in
+  order, like a Go filter loop; `LAMBDA e : P` is an unnamed operator.
+
+**Shadow fetch** (Dingo term)
+: Near tip, Dingo sends the same block range to a second peer and takes
+  whichever answers first; the other answer is discarded.
 
 **Spec / specification**
 : A TLA+ description of a system. Also the name we give the top-level formula,

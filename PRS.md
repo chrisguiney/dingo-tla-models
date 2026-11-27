@@ -20,3 +20,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/chainsync-reintersect` `90b5869c5` | `chainsync-server-intersect` | `ChainSyncServerIntersect*` |
 | (unpublished) | `test/chainsync-server-validated-tip` | `chainsync-server-tip` | `ChainSyncServerTip*` |
 | (unpublished) | `fix/chainsync-reintersect-peer-silence` `b431ca676` | `chainsync-reintersect-watchdog` | `ReintersectWatchdog*` |
+| (unpublished) | `fix/blockfetch-shadow-busy-peer` (`2c39f650a`) | `blockfetch-client` | `BlockfetchClient*` |
