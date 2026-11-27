@@ -154,6 +154,9 @@ Plain-language definitions, with a Go comparison where one helps.
 **Shadow fetch** (Dingo term)
 : Near tip, Dingo sends the same block range to a second peer and takes
   whichever answers first; the other answer is discarded.
+  `s \o t` joins two sequences, like `append(s, t...)` in Go. `s[i]` is the
+  i-th element (from 1), and `SubSeq(s, m, n)` the elements m to n, like
+  `s[m-1:n]` in Go; `SubSeq(s, 1, Len(s) - 1)` pops the last one.
 
 **Spec / specification**
 : A TLA+ description of a system. Also the name we give the top-level formula,

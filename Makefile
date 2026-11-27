@@ -5,7 +5,7 @@ SHELL := bash
 # is expected to FAIL (a mutation, a known bug, or a reachability probe).
 CONFIGS := $(filter-out %Bug.cfg,$(wildcard specs/*/*.cfg))
 
-.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client models check clean
+.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect chainsync-server-tip chainsync-reintersect-watchdog blockfetch-client node-lifecycle models check clean
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-20s %s\n", $$1, $$2}'
@@ -57,6 +57,9 @@ chainsync-reintersect-watchdog: ## Check what the chain-sync re-intersect watchd
 
 blockfetch-client: ## Check which request's events the block-fetch client accepts into a batch
 	@scripts/run-model.sh specs/blockfetch-client
+
+node-lifecycle: ## Check node startup rollback and shutdown when Stop races Run
+	@scripts/run-model.sh specs/node-lifecycle
 
 models: ## Check every config of every model, Bug ones expected to fail
 	@set -e; for d in specs/*/; do scripts/run-model.sh "$${d%/}"; done

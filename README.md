@@ -38,6 +38,11 @@ make models      # check every config, Bug ones expected to fail
   blocks and BatchDone the ledger accepts into a batch, with a near-tip
   shadow peer, abandoned batches and closes.
 
+### Node lifecycle
+
+- [Node lifecycle](specs/node-lifecycle/README.md): what a failed startup
+  leaves running, and what `Stop` racing `Run` leaves behind.
+
 ### Storage
 
 - [Chunked apply](specs/badgerutxo-chunked-apply/README.md): a ledger batch
