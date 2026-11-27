@@ -25,8 +25,13 @@
 (* Messages 1 and 2 are the pool's, with counters 1 and 2. A refusal as    *)
 (* invalid from a peer's reply ends that peer's connection [D2].           *)
 (*                                                                         *)
+(* Dingo with the duplicate fix [D3]: a local submission tests Has before  *)
+(* VerifyMessage, and each worker whose authentication fails tests Has     *)
+(* again, as a step of its own, and finishes as a duplicate if the pool    *)
+(* now holds its message. The counter is still recorded before Add.        *)
+(*                                                                         *)
 (* Constants:                                                              *)
-(*   Mode     "dingo" or "reference"                                       *)
+(*   Mode     "dingo", "fixed" or "reference"                              *)
 (*   MaxPool  messages the pool holds at most                              *)
 (*                                                                         *)
 (* Sources. dmq-node and ouroboros-network as cited by the gOuroboros     *)
@@ -42,6 +47,9 @@
 (* Dingo f4e9f6fb8:                                                        *)
 (*   [D1] dmq/stack.go admit 461-469, addToPool 523-537.                   *)
 (*   [D2] dmq/peer_sync.go acceptFromPeer 387-432.                         *)
+(* Dingo fix/dmq-feeder-cursor 9d82f2ef4:                                  *)
+(*   [D3] dmq/stack.go admit 467-478, heldOr 480-494; dmq/peer_sync.go     *)
+(*        acceptFromPeer 387-456.                                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -82,7 +90,8 @@ MaxEver == IF ever = {} THEN 0 ELSE CHOOSE m \in ever : \A n \in ever : m >= n
 TypeOK ==
     /\ pool \subseteq Msgs /\ ever \subseteq Msgs
     /\ seen \in 0..2
-    /\ w \in [Workers -> [st : {"idle", "deduped", "verified", "done"},
+    /\ w \in [Workers -> [st : {"idle", "deduped", "verified", "failed",
+                                "done"},
                           m : Msgs \cup {0}]]
     /\ dupInvalid \in BOOLEAN /\ cut \in BOOLEAN
 
@@ -108,6 +117,27 @@ Invalid(x, m) ==
 Finish(x, m) ==
     /\ w' = [w EXCEPT ![x] = [st |-> "done", m |-> m]]
     /\ UNCHANGED <<dupInvalid, cut>>
+
+\* In English: "Worker x's authentication of m failed. Dingo refuses it as
+\* invalid at once; with the fix, x first tests Has again [D3]."
+\* Literally: "AuthFailed(x, m) is defined as: if Mode is "fixed", x moves
+\*   to "failed" with m and both flags are unchanged, else Invalid(x, m)."
+AuthFailed(x, m) ==
+    IF Mode = "fixed"
+       THEN /\ w' = [w EXCEPT ![x] = [st |-> "failed", m |-> m]]
+            /\ UNCHANGED <<dupInvalid, cut>>
+       ELSE Invalid(x, m)
+
+\* In English: "With the fix, a worker whose authentication failed finishes
+\* as a duplicate if the pool now holds its message, else as invalid [D3]."
+\* Literally: "Recheck(x) is defined as: x is "failed" with m; if m is in
+\*   the pool x finishes, else Invalid(x, m); the pool, ever and seen are
+\*   unchanged."
+Recheck(x) ==
+    /\ Mode = "fixed" /\ w[x].st = "failed"
+    /\ LET m == w[x].m IN
+       IF m \in pool THEN Finish(x, m) ELSE Invalid(x, m)
+    /\ UNCHANGED <<pool, ever, seen>>
 
 \* In English: "Admit m if it is not held and there is room."
 \* Literally: "AddPool(m) is defined as: if m is not in the pool and the
@@ -139,16 +169,32 @@ RefStep(x, m) ==
 -----------------------------------------------------------------------------
 (* Dingo, a local submission [D1]. *)
 
-\* In English: "VerifyMessage: a counter below the recorded one is invalid,
-\* else the counter is recorded at once [G1]. No duplicate test comes first
-\* [D1]."
-\* Literally: "LocalVerify(m) is defined as: the local worker is idle; if
-\*   m < seen it finishes as invalid, else seen becomes Max(seen, m) and it
-\*   moves to "verified" with m."
+\* In English: "With the fix, a held message is dropped before
+\* authentication [D3]."
+\* Literally: "LocalHas(m) is defined as: Mode is "fixed" and the local
+\*   worker is idle; if m is in the pool it finishes, else it moves to
+\*   "deduped" with m."
+LocalHas(m) ==
+    /\ Mode = "fixed" /\ w["local"].st = "idle"
+    /\ IF m \in pool
+          THEN Finish("local", m)
+          ELSE /\ w' = [w EXCEPT !["local"] =
+                          [st |-> "deduped", m |-> m]]
+               /\ UNCHANGED <<dupInvalid, cut>>
+    /\ UNCHANGED <<pool, ever, seen>>
+
+\* In English: "VerifyMessage: a counter below the recorded one fails, else
+\* the counter is recorded at once [G1]. Dingo tests no duplicate first
+\* [D1]; with the fix it runs after LocalHas [D3]."
+\* Literally: "LocalVerify(m) is defined as: the local worker is idle (Mode
+\*   "dingo") or "deduped" with m (Mode "fixed"); if m < seen
+\*   AuthFailed("local", m), else seen becomes Max(seen, m) and it moves to
+\*   "verified" with m."
 LocalVerify(m) ==
-    /\ Mode = "dingo" /\ w["local"].st = "idle"
+    /\ \/ Mode = "dingo" /\ w["local"].st = "idle"
+       \/ Mode = "fixed" /\ w["local"] = [st |-> "deduped", m |-> m]
     /\ IF m < seen
-          THEN Invalid("local", m) /\ UNCHANGED <<pool, ever, seen>>
+          THEN AuthFailed("local", m) /\ UNCHANGED <<pool, ever, seen>>
           ELSE /\ seen' = Max(seen, m)
                /\ w' = [w EXCEPT !["local"] =
                           [st |-> "verified", m |-> m]]
@@ -159,7 +205,7 @@ LocalVerify(m) ==
 \* Literally: "LocalAdd is defined as: the local worker is "verified" with
 \*   m, AddPool(m), and it finishes, and seen is unchanged."
 LocalAdd ==
-    /\ Mode = "dingo" /\ w["local"].st = "verified"
+    /\ Mode \in {"dingo", "fixed"} /\ w["local"].st = "verified"
     /\ AddPool(w["local"].m)
     /\ Finish("local", w["local"].m)
     /\ UNCHANGED seen
@@ -170,7 +216,7 @@ LocalAdd ==
 \* Literally: "PeerHas(m) is defined as: the peer worker is idle; if m is in
 \*   the pool it finishes, else it moves to "deduped" with m."
 PeerHas(m) ==
-    /\ Mode = "dingo" /\ w["peer"].st = "idle"
+    /\ Mode \in {"dingo", "fixed"} /\ w["peer"].st = "idle"
     /\ IF m \in pool
           THEN Finish("peer", m)
           ELSE /\ w' = [w EXCEPT !["peer"] =
@@ -181,12 +227,12 @@ PeerHas(m) ==
 \* In English: "PrepareMessages checks m against a copy of the counters
 \* [G1]."
 \* Literally: "PeerPrepare is defined as: the peer worker is "deduped" with
-\*   m; if m < seen it finishes as invalid, else it moves to "verified"."
+\*   m; if m < seen AuthFailed("peer", m), else it moves to "verified"."
 PeerPrepare ==
-    /\ Mode = "dingo" /\ w["peer"].st = "deduped"
+    /\ Mode \in {"dingo", "fixed"} /\ w["peer"].st = "deduped"
     /\ LET m == w["peer"].m IN
        IF m < seen
-          THEN Invalid("peer", m)
+          THEN AuthFailed("peer", m)
           ELSE /\ w' = [w EXCEPT !["peer"] =
                           [st |-> "verified", m |-> m]]
                /\ UNCHANGED <<dupInvalid, cut>>
@@ -195,13 +241,13 @@ PeerPrepare ==
 \* In English: "The commit re-checks against the counters recorded since,
 \* records m's, and then Add admits or refuses it [G1][D2]."
 \* Literally: "PeerCommit is defined as: the peer worker is "verified" with
-\*   m; if m < seen it finishes as invalid; else seen becomes Max(seen, m),
+\*   m; if m < seen AuthFailed("peer", m); else seen becomes Max(seen, m),
 \*   AddPool(m), and it finishes."
 PeerCommit ==
-    /\ Mode = "dingo" /\ w["peer"].st = "verified"
+    /\ Mode \in {"dingo", "fixed"} /\ w["peer"].st = "verified"
     /\ LET m == w["peer"].m IN
        IF m < seen
-          THEN Invalid("peer", m) /\ UNCHANGED <<pool, ever, seen>>
+          THEN AuthFailed("peer", m) /\ UNCHANGED <<pool, ever, seen>>
           ELSE /\ seen' = Max(seen, m)
                /\ AddPool(m)
                /\ Finish("peer", m)
@@ -222,13 +268,14 @@ Expire(m) ==
     /\ pool' = pool \ {m}
     /\ UNCHANGED <<ever, seen, w, dupInvalid, cut>>
 
-\* Literally: "Next is defined as: some step of either mode, a reset, an
-\*   expiry, or nothing changes."
+\* Literally: "Next is defined as: some step of any mode, a recheck, a
+\*   reset, an expiry, or nothing changes."
 Next ==
     \/ \E x \in Workers, m \in Msgs : RefStep(x, m)
-    \/ \E m \in Msgs : LocalVerify(m) \/ PeerHas(m) \/ Expire(m)
+    \/ \E m \in Msgs : LocalHas(m) \/ LocalVerify(m) \/ PeerHas(m)
+    \/ \E m \in Msgs : Expire(m)
     \/ LocalAdd \/ PeerPrepare \/ PeerCommit
-    \/ \E x \in Workers : Reset(x)
+    \/ \E x \in Workers : Recheck(x) \/ Reset(x)
     \/ UNCHANGED vars
 
 \* Literally: "Spec is defined as: Init holds, and every step is a Next
