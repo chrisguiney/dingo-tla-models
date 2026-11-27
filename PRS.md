@@ -23,3 +23,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/blockfetch-shadow-busy-peer` (`2c39f650a`) | `blockfetch-client` | `BlockfetchClient*` |
 | (unpublished) | `test/dingo-node-lifecycle` | `node-lifecycle` | `NodeLifecycle*` |
 | (unpublished) | `test/dingo-mempool` | `mempool-relay` | `MempoolRelay*`, `MempoolLockOrder*` |
+| (unpublished) | `fix/chainselection-closed-peer-entry` `ce24c9626` | `chainselection` | `ChainSelector*` |

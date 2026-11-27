@@ -31,6 +31,9 @@ make models      # check every config, Bug ones expected to fail
 - [Chain-sync server tip](specs/chainsync-server-tip/README.md): the tip
   the server reports while its ledger lags its chain, against a pipelining
   client.
+- [Chain selection](specs/chainselection/README.md): which peer the chain
+  selector follows as peers deliver, roll back and close, with decisions
+  published out of order and the node's switch handlers.
 - [Mempool relay](specs/mempool-relay/README.md): the relay consumer's
   cursor against every change to the pool, its wait for a new transaction,
   and the order of the mempool's locks.
