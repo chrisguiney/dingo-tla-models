@@ -33,3 +33,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/peergov-close-outside-lock` `8daa4e4ae` | `peergov` | `PeerGovCloseLaneJoined*`, `PeerGovCloseLaneUnlockedDetach` |
 | (unpublished) | `fix/chainselection-catchup-ceiling` `2317e902a` | `chainselection-catchup` | `CatchUpPlausibility*` |
 | (unpublished) | `fix/chainselection-flap` `0e34ecb2f` | `chainselection` | `AntiFlapPin*` |
+| (unpublished) | `fix/chainselection-flap` `6867e5e5b` | `chainselection` | `AntiFlapPinFixed`, `AntiFlapPinTrustedStamp*` |
