@@ -165,6 +165,8 @@ connection; at the tip every plausible peer is asked for missing blocks.
 | --- | --- |
 | `LiveClock` | `FALSE`: Dingo, the progress clock moves only when the recycler tick calls `SetLocalTip`; `TRUE`: each evaluation reads the applied tip |
 | `CaughtUpStamp` | `FALSE`: Dingo; `TRUE`: the fix, an evaluation with no frontier past the applied tip restarts the clock |
+| `TrustedStamp` | with `CaughtUpStamp`: `TRUE`, `0e34ecb2f`, the restart compares the trusted frontier (`bestKnownBlockNumber`); `FALSE`, `6867e5e5b`, the delivered one (`deliveredFrontierPastLocked`) |
+| `Genesis` | Genesis mode: a frontier is trusted only when another peer delivered it too (`frontierTrustedLocked`); a lone challenger is still selectable, as with `MinCorroboratingPeers` 0 |
 | `Escape` | `TRUE` as in Dingo; `FALSE` is a mutation without the stall escape |
 | `MayDie` | one peer may stop delivering, still connected |
 
@@ -179,10 +181,17 @@ connection; at the tip every plausible peer is asked for missing blocks.
 | `AntiFlapPinLiveClockBug.cfg` | **fails** `NoSwitchFromLiveIncumbent` with the live read alone: a quiet chain still looks stalled |
 | `AntiFlapPinSampledStampBug.cfg` | **fails** `NoSwitchFromLiveIncumbent` with the caught-up restart alone: block 1 applied after the sample still looks pending |
 | `AntiFlapPinDingo.cfg` | passes `AllApplied`, 28,330 distinct states: Dingo leaves a silent incumbent |
-| `AntiFlapPinFixed.cfg` | passes both properties, 32,760 distinct states |
+| `AntiFlapPinFixed.cfg` | passes both properties in Genesis mode, 32,760 distinct states: `6867e5e5b` |
+| `AntiFlapPinTrustedStampBug.cfg` | **fails** `AllApplied`, 29,972 distinct states: `0e34ecb2f` in Genesis mode; peer 1 (active) goes silent, peer 2 delivers blocks 1 and 2 that nobody corroborates, the trusted frontier stays 0, the clock restarts at every evaluation and peer 1 stays pinned |
+| `AntiFlapPinTrustedStampPraos.cfg` | passes both properties, 32,760 distinct states: `0e34ecb2f` in Praos mode, where the trusted frontier is the delivered one |
 | `AntiFlapPinNoEscapeBug.cfg` | **fails** `AllApplied` (mutation): without the escape a silent incumbent keeps the active connection |
 
-Dingo tests, on `fix/chainselection-flap` (`0e34ecb2f`),
+Two blocks and a margin of 2 keep the margin escape shut, which stands for
+Dingo's same-chain case (`sameCanonicalChain`: both peers advertise one tip);
+with more blocks than `Margin + 1` the model's margin escape would release the
+pin in `TrustedStampBug` too.
+
+Dingo tests, on `fix/chainselection-flap` (`0e34ecb2f`, `6867e5e5b`),
 `chainselection/selector_pin_clock_test.go`:
 `TestPinHoldsWhenNextBlockFollowsQuietChain` (`NoSwitchFromLiveIncumbent`,
 the quiet chain), `TestPinStallClockFollowsAppliedTipBetweenSamples`
@@ -190,4 +199,6 @@ the quiet chain), `TestPinStallClockFollowsAppliedTipBetweenSamples`
 `TestPinStallEscapeAfterQuietChainStillReleasesSilentIncumbent`
 (`AllApplied`). All three fail on `f4e9f6fb8`; the third because the escape
 opened 20 s after the last sample rather than 20 s after the challenger got
-ahead.
+ahead. `TestPinStallEscapeReleasesForUncorroboratedGenesisChallenger`
+(`AllApplied`, `TrustedStampBug`) fails at `0e34ecb2f` and passes at
+`6867e5e5b`.

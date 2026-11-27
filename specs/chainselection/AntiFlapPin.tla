@@ -38,6 +38,16 @@
 (*        min(max(StallTimeout/2, 10 s), 30 s), 30 s by default.          *)
 (*   [D6] selector.go evaluationLoop: EvaluateAndSwitch every             *)
 (*        EvaluationInterval (10 s), and after each delivered header.     *)
+(*   [D7] selector.go bestKnownBlockNumber, genesis_corroboration.go      *)
+(*        frontierTrustedLocked: in Genesis mode a frontier is trusted    *)
+(*        only when another live, eligible, non-stale peer delivered the  *)
+(*        same point; in Praos mode every eligible, non-stale frontier    *)
+(*        is.                                                             *)
+(*   [D8] selector.go observeLocalProgressLocked: fix/chainselection-flap *)
+(*        0e34ecb2f restarts the clock while no TRUSTED frontier [D7] is  *)
+(*        past the applied tip; 6867e5e5b while no live, eligible,        *)
+(*        non-stale peer has DELIVERED a header past it                   *)
+(*        (deliveredFrontierPastLocked).                                  *)
 (*                                                                         *)
 (* Time is in abstract units; the defaults keep Dingo's ratios: a stall   *)
 (* timeout of 4 (20 s), a sample every 6 (30 s), an evaluation every 2    *)
@@ -45,8 +55,10 @@
 (*                                                                         *)
 (* Not modelled: forks (both peers serve one chain), the per-connection   *)
 (* debounce (two peers, so the global cooldown covers it), the mandatory  *)
-(* release of a closed, stale or ineligible incumbent, Genesis mode, the  *)
-(* near-tip blockfetch shadow, and rollbacks.                             *)
+(* release of a closed, stale or ineligible incumbent, Genesis mode       *)
+(* beyond what the stall clock reads [D7] (a lone challenger is taken to  *)
+(* be selectable, as with MinCorroboratingPeers 0), the near-tip          *)
+(* blockfetch shadow, and rollbacks.                                      *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -67,6 +79,11 @@ CONSTANTS
     CaughtUpStamp, \* FALSE: Dingo; TRUE: the fix, an evaluation that finds
                    \* nothing delivered beyond the applied tip restarts
                    \* the stall clock (nothing to apply is not a stall)
+    TrustedStamp,  \* with CaughtUpStamp: TRUE, 0e34ecb2f, the restart
+                   \* compares the trusted frontier [D7]; FALSE, 6867e5e5b,
+                   \* the delivered frontier [D8]
+    Genesis,       \* TRUE: Genesis mode, a frontier is trusted only when
+                   \* another peer delivered it too [D7]
     Escape,        \* TRUE: Dingo; FALSE: a mutation without the stall
                    \* escape
     MayDie         \* TRUE: one peer may stop delivering, still connected
@@ -110,6 +127,22 @@ TypeOK ==
 \* Literally: "Frontier is the dlv[p] that no other dlv[q] exceeds."
 Frontier == CHOOSE m \in {dlv[p] : p \in Peers} :
                 \A q \in Peers : dlv[q] <= m
+
+\* In English: "The highest frontier the selector trusts [D7]: in Praos
+\* mode every delivered one; in Genesis mode only one that another peer
+\* has delivered too, so a lone leader's headers are not counted."
+\* Literally: "without Genesis, Frontier; with it, the largest positive
+\*   dlv[p] that some other peer's dlv[q] reaches, or 0 if none does."
+TrustedFrontier ==
+    IF ~Genesis THEN Frontier
+    ELSE LET T == {dlv[p] : p \in {x \in Peers :
+                       dlv[x] > 0 /\ \E q \in Peers \ {x} : dlv[q] >= dlv[x]}}
+         IN CHOOSE m \in T \cup {0} : \A t \in T : t <= m
+
+\* In English: "The frontier the caught-up restart compares with the
+\* applied tip [D8]."
+\* Literally: "TrustedFrontier with TrustedStamp, else Frontier."
+StampFrontier == IF TrustedStamp THEN TrustedFrontier ELSE Frontier
 
 \* In English: "The node starts caught up at block 0 with the stall clock
 \* just set (SetLocalTip at startup), following either peer."
@@ -181,7 +214,7 @@ Apply ==
 \* strictly preferred challenger takes over if the pin releases [D2]."
 \* Literally: "seen is local with LiveClock, else progBlock; pa is now if
 \*   LiveClock and local passed progBlock, else progAt; pa2 is now if
-\*   CaughtUpStamp and Frontier is at most seen, else pa; stalled is
+\*   CaughtUpStamp and StampFrontier is at most seen, else pa; stalled is
 \*   whether now - pa2 is at least StallTimeout. If some other peer c
 \*   delivered more than best, the cooldown has passed, and either Escape
 \*   and stalled or c leads by more than Margin, best becomes c and lastSw
@@ -191,7 +224,7 @@ Evaluate ==
     /\ pending
     /\ LET seen == IF LiveClock THEN local ELSE progBlock
            pa == IF LiveClock /\ local > progBlock THEN now ELSE progAt
-           pa2 == IF CaughtUpStamp /\ Frontier <= seen THEN now ELSE pa
+           pa2 == IF CaughtUpStamp /\ StampFrontier <= seen THEN now ELSE pa
            stalled == now >= pa2 + StallTimeout
            Takes(c) ==
                /\ c # best
