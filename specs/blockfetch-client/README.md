@@ -124,6 +124,8 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `LatchOnlyTracked` | `FALSE`: Dingo main; `TRUE`: the fix, a prefetch that lands after its batch ended latches only if its request is still tracked |
 | `RecheckAfterWait` | `FALSE`: Dingo main; `TRUE`: the fix, a dispatch starts no batch when one started during its wait |
 | `DispatchWaits` | `TRUE` as in Dingo; `FALSE` is a mutation |
+| `TwoWorkers` | `TRUE`: a second continuation worker can take the lock while the first still dispatches, as Dingo allows; `FALSE` keeps one |
+| `UseLatch` | `TRUE` as in Dingo; `FALSE` never arms the discard latch (a probe) |
 | `MaxReq`, `MaxRestarts`, `MaxAbandons` | requests sent, fork restarts, timeouts |
 
 | Property | Meaning |
@@ -133,6 +135,7 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `NoBatchOverwrite` | a dispatch never starts a batch while another runs (no second request for the queued range) |
 | `ReleasesAttributed` | a terminal event releases its own request's entry, bound or not |
 | `RequestsDrain`, `BatchEnds`, `WaitEnds` | every tracked request is released, every batch ends, every dispatch wait ends |
+| `OneWorkerBusy` | at most one continuation worker is dispatching (a reachability probe, expected to fail with `TwoWorkers`) |
 
 | Config | Result |
 | --- | --- |
@@ -141,10 +144,21 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `BlockfetchPipelineOverwriteBug.cfg` | **fails** `NoBatchOverwrite`, 508 distinct states: the worker clears its pending flag and waits on one connection, a handler starts a batch on the other, and the worker then replaces it |
 | `BlockfetchPipelineNoWaitBug.cfg` | **fails** `EventsAttributed` (mutation: a dispatch that does not wait) |
 | `BlockfetchPipelineFixed.cfg` | passes all seven, two connections, `MaxReq = 5`, one restart, one timeout, 1,382,243 distinct states |
+| `BlockfetchPipelineTwoWorkersReachBug.cfg` | **fails** `OneWorkerBusy`, 1,144 distinct states: a second continuation worker does run while the first still dispatches |
+| `BlockfetchPipelineFixedTwoWorkers.cfg` | passes all seven with `TwoWorkers`, two connections, `MaxReq = 4`, one restart, one timeout, 969,681 distinct states: the recheck after the wait also keeps a second worker from replacing the first one's batch, and from leaving the queue with no dispatcher |
+| `BlockfetchPipelineFixedNoLatch.cfg` | passes all seven with `UseLatch = FALSE`, `Fixed` bounds, 1,342,651 distinct states |
 
-With `DispatchWaits` the latch is redundant for attribution in this model:
-every request it covers is also still tracked, so the redispatch waits for
-it. It is load-bearing only for the near-tip shadow, which does not wait.
+With `DispatchWaits` the latch is redundant for attribution in this model,
+which `BlockfetchPipelineFixedNoLatch.cfg` checks: every request it covers is
+also still tracked, so the redispatch waits for it, and a block that arrives
+with no batch running is dropped. It is load-bearing only for the near-tip
+shadow, which does not wait.
+
+After the D31 fix the cleanup member of the same class is unreachable here:
+`blockfetchRequestRangeCleanup` latches "next" without checking that it is
+still tracked, so once a spurious latch has shifted attribution by one
+request, each cleanup re-arms it for a request already finished. Within the
+model nothing but the D31 path creates that shift.
 
 Two defects in Dingo main:
 
@@ -174,7 +188,8 @@ Two defects in Dingo main:
 Neither interacts with the shadow-skip fix (`fix/blockfetch-shadow-busy-peer`):
 both branches start from origin/main.
 
-Not modelled: one continuation worker at a time (Dingo can start a second
-while the first still waits), dispatch errors, rollback generations and the
+Not modelled: dispatch errors (including a drain wait that times out, after
+which the continuation worker tears down the header queue without checking
+for a batch started during the wait), rollback generations and the
 queue-head check (a refused promotion stands for every refusal), the
 near-tip shadow and closes.
