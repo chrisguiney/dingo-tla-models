@@ -5,7 +5,7 @@ SHELL := bash
 # is expected to FAIL (a mutation, a known bug, or a reachability probe).
 CONFIGS := $(filter-out %Bug.cfg,$(wildcard specs/*/*.cfg))
 
-.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle models check clean
+.PHONY: help install hello hello-bug txsubmission-client chainsync-jumping metadata-migration-lock badgerutxo-chunked-apply badgerutxo-split-point indexer-fact-copy-order sqlite-wal-reset bark-blocked-send-wait connmanager-lifecycle chainsync-server-intersect models check clean
 
 help: ## Show this list
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-20s %s\n", $$1, $$2}'
@@ -45,6 +45,9 @@ bark-blocked-send-wait: ## Check a fixed wait on the Event Service stream shutdo
 
 connmanager-lifecycle: ## Check the connection manager's removal and client state left by a running callback
 	@scripts/run-model.sh specs/connmanager-lifecycle
+
+chainsync-server-intersect: ## Check where the chain-sync server serves from after a new intersection
+	@scripts/run-model.sh specs/chainsync-server-intersect
 
 models: ## Check every config of every model, Bug ones expected to fail
 	@set -e; for d in specs/*/; do scripts/run-model.sh "$${d%/}"; done

@@ -25,6 +25,9 @@ make models      # check every config, Bug ones expected to fail
 
 - [Tx-submission client](specs/txsubmission-client/README.md): what Dingo's
   mempool wait answers when its own node stops.
+- [Chain-sync server intersection](specs/chainsync-server-intersect/README.md):
+  where the server serves from after a second `MsgFindIntersect` or one
+  after `MsgDone`.
 
 ### Storage
 
