@@ -12,7 +12,8 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Live UTxO store chunked batch apply, reward epoch wipe and failure-mark rewind (`database/ledgerdb/badgerutxo/chunk.go` `applyChunked`, `reward.go` `wipeRewardEpochLimited`, `recovery.go` `PointBefore`) | modelled | `badgerutxo-chunked-apply` |
 | Live UTxO store, one block too big for a Badger transaction: split apply and the pending rollback over it (`database/ledgerdb/badgerutxo/chunk.go` `splitUnit`, `journal.go` `rollback`, `recovery.go` `JournalPoints`) | modelled | `badgerutxo-split-point` |
 | Chain-sync client and jumping, the rest (`ouroboros/chainsync.go`, `chainsync/`) | gap | |
-| Block-fetch client | gap | |
+| Block-fetch client, event attribution to the batch: primary wait, near-tip shadow, release by ID, close (`ledger/chainsync.go` `startQueuedBlockfetchLockedWithWaitSignal`, `blockfetchEventCurrent`, `handleEventBlockfetchBatchDone`, `handleConnectionClosedEvent`) | modelled | `blockfetch-client` |
+| Block-fetch client, deep catch-up pipelined request and discard latch (`ledger/chainsync_blockfetch_pipeline.go`, `restartQueuedBlockfetchAfterForkLocked`) | gap | |
 | Mempool | gap | |
 | Chain selection (`chainselection/`) | gap | |
 | Connection manager add, replace and remove, close cleanup against a running chain-sync server callback, server client state ownership when two connections share a ConnectionId (Windows named pipes) (`chainsync/chainsync.go` `AddClient`, `connmanager/connection_manager.go`, `node.go` `handleConnManagerClosedOwner`, `ouroboros/chainsync.go`) | modelled | `connmanager-lifecycle` |

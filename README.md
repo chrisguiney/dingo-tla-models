@@ -34,6 +34,9 @@ make models      # check every config, Bug ones expected to fail
 - [Chain-sync re-intersect watchdog](specs/chainsync-reintersect-watchdog/README.md):
   what the watchdog on an in-place re-intersect bounds while the client
   drains the replies it already requested.
+- [Block-fetch client](specs/blockfetch-client/README.md): which request's
+  blocks and BatchDone the ledger accepts into a batch, with a near-tip
+  shadow peer, abandoned batches and closes.
 
 ### Storage
 
