@@ -18,6 +18,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Connection manager add, replace and remove, close cleanup against a running chain-sync server callback, server client state ownership when two connections share a ConnectionId (Windows named pipes) (`chainsync/chainsync.go` `AddClient`, `connmanager/connection_manager.go`, `node.go` `handleConnManagerClosedOwner`, `ouroboros/chainsync.go`) | modelled | `connmanager-lifecycle` |
 | Chain-sync server re-intersection on one connection, `MsgFindIntersect` again or after `MsgDone` (`ouroboros/chainsync.go` `chainsyncServerFindIntersect`, `chainsync/chainsync.go` `AddClient`) | modelled | `chainsync-server-intersect` |
 | Chain-sync server reported tip while the ledger lags the primary chain, against a pipelining client (`ouroboros/chainsync.go` `refreshTip`, `chainsyncServerAheadOfLedger`, `chainsyncServerFindIntersect`) | modelled | `chainsync-server-tip` |
+| Chain-sync client in-place re-intersect watchdog over the drain of outstanding replies (`ouroboros/chainsync.go` `reintersectWithWatchdog`, `startChainsyncReintersect`) | modelled | `chainsync-reintersect-watchdog` |
 | Node lifecycle and shutdown order (`node.go`) | gap | |
 | DMQ node-to-node (`dmq/`) | gap | |
 | Protocols, ledger, consensus as implemented by gOuroboros | upstream | gouroboros-tla-models |
