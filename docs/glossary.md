@@ -218,3 +218,19 @@ Plain-language definitions, with a Go comparison where one helps.
 **`UNCHANGED x`**
 : Shorthand for `x' = x`. Every action must say what happens to every
   variable.
+
+**`DOMAIN f`**
+: The set of keys of a function or the indices of a sequence, like ranging
+  over a map's keys in Go. `\E i \in DOMAIN lane : lane[i] = c` asks whether
+  `c` is somewhere in the sequence `lane`.
+
+**`S \subseteq T`**
+: Every element of `S` is also in `T`.
+
+**`CASE ... [] OTHER -> ...`**
+: `OTHER` is the `default:` branch of a `CASE`.
+
+**`CHECK_DEADLOCK FALSE`** (config)
+: Tells TLC not to report a state with no next step as an error. Used when
+  the model bounds its resources (connection ids, generations) and simply
+  runs out of them.

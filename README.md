@@ -52,6 +52,13 @@ make models      # check every config, Bug ones expected to fail
   pipeline: the pre-queued request, its promotion, the discard latch, the
   fork restart and two goroutines that start batches.
 
+### Peer governance
+
+- [Peer governor](specs/peergov/README.md): the outbound dial worker and
+  what it records on a peer entry that was replaced or whose connection
+  already closed, how close events reach the governor, and the governor
+  lock against a `Close` that waits for callbacks.
+
 ### Node lifecycle
 
 - [Node lifecycle](specs/node-lifecycle/README.md): what a failed startup
