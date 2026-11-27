@@ -32,3 +32,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `test/dingo-peergov` (`257f5fbec`, `afabcf8bf`) | `peergov` | `PeerGovDial*`, `PeerGovCloseLane*` |
 | (unpublished) | `fix/peergov-close-outside-lock` `8daa4e4ae` | `peergov` | `PeerGovCloseLaneJoined*`, `PeerGovCloseLaneUnlockedDetach` |
 | (unpublished) | `fix/chainselection-catchup-ceiling` `2317e902a` | `chainselection-catchup` | `CatchUpPlausibility*` |
+| (unpublished) | `fix/chainselection-flap` `0e34ecb2f` | `chainselection` | `AntiFlapPin*` |

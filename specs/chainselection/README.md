@@ -131,8 +131,63 @@ recheck in about one run in ten.
 
 Not found by this model: the anti-flap pin and the switch cooldown keep an
 incumbent a longer chain has passed (DRIFT D26); the concurrency test cannot
-assert maximality for that reason. The ledger's `handleChainSwitchEvent`
+assert maximality for that reason. The pin's stall escape is modelled
+separately below. The ledger's `handleChainSwitchEvent`
 hands the header pipeline to the event's target without the node's
 `GetBestPeer` recheck, so reversed publications can leave the ledger's
 blockfetch source on a superseded live peer until the next switch; the
 pipeline handoff is not modelled.
+
+## The anti-flap pin's stall escape
+
+`AntiFlapPin.tla`: two connected peers serve one chain; the network produces
+up to two blocks; a live peer delivers each within `Lag` of its slot, one may
+stop delivering while staying connected; the ledger applies from the active
+connection only. Time is in units with Dingo's ratios: stall timeout 4
+(`catchUpPinStallTimeout`, 20 s), `SetLocalTip` sample every 6 (the recycler
+tick, 30 s by default), evaluation every 2 (`EvaluationInterval`, 10 s) and
+after each delivery. A strictly preferred challenger takes over when the
+global cooldown has passed and the escape is open or it leads by more than
+`Margin`.
+
+Dingo source (origin/main `f4e9f6fb8`): `chainselection/selector.go`
+(`evaluateBestPeerLocked`, `pinIncumbentDuringCatchUpLocked`,
+`localTipStalledLocked`, `SetLocalTip`, `evaluationLoop`),
+`internal/chainsyncrecycler/recycler.go` (`observeLocalTip`),
+`node_chainsync_recycler.go` (the tick). Reference: ouroboros-consensus
+`ec239d57f618` `Storage/ChainDB/Impl/ChainSel.hs` `chainSelection`;
+ouroboros-network `5f356486ab3e`
+`ouroboros-network/lib/Ouroboros/Network/BlockFetch/Decision.hs`
+`fetchDecisions` 251-311, `prioritisePeerChains` 731-805: no active
+connection; at the tip every plausible peer is asked for missing blocks.
+
+| Constant | Meaning |
+| --- | --- |
+| `LiveClock` | `FALSE`: Dingo, the progress clock moves only when the recycler tick calls `SetLocalTip`; `TRUE`: each evaluation reads the applied tip |
+| `CaughtUpStamp` | `FALSE`: Dingo; `TRUE`: the fix, an evaluation with no frontier past the applied tip restarts the clock |
+| `Escape` | `TRUE` as in Dingo; `FALSE` is a mutation without the stall escape |
+| `MayDie` | one peer may stop delivering, still connected |
+
+| Property | Meaning |
+| --- | --- |
+| `NoSwitchFromLiveIncumbent` | the active connection only leaves a peer that stopped delivering |
+| `AllApplied` | eventually every produced block is applied for good |
+
+| Config | Result |
+| --- | --- |
+| `AntiFlapPinDingoBug.cfg` | **fails** `NoSwitchFromLiveIncumbent`, 897 distinct states: no block for 4 units, peer 2 delivers block 1 first, the escape is open and peer 2 takes over from the on-time peer 1 |
+| `AntiFlapPinLiveClockBug.cfg` | **fails** `NoSwitchFromLiveIncumbent` with the live read alone: a quiet chain still looks stalled |
+| `AntiFlapPinSampledStampBug.cfg` | **fails** `NoSwitchFromLiveIncumbent` with the caught-up restart alone: block 1 applied after the sample still looks pending |
+| `AntiFlapPinDingo.cfg` | passes `AllApplied`, 28,330 distinct states: Dingo leaves a silent incumbent |
+| `AntiFlapPinFixed.cfg` | passes both properties, 32,760 distinct states |
+| `AntiFlapPinNoEscapeBug.cfg` | **fails** `AllApplied` (mutation): without the escape a silent incumbent keeps the active connection |
+
+Dingo tests, on `fix/chainselection-flap` (`0e34ecb2f`),
+`chainselection/selector_pin_clock_test.go`:
+`TestPinHoldsWhenNextBlockFollowsQuietChain` (`NoSwitchFromLiveIncumbent`,
+the quiet chain), `TestPinStallClockFollowsAppliedTipBetweenSamples`
+(`NoSwitchFromLiveIncumbent`, the live read),
+`TestPinStallEscapeAfterQuietChainStillReleasesSilentIncumbent`
+(`AllApplied`). All three fail on `f4e9f6fb8`; the third because the escape
+opened 20 s after the last sample rather than 20 s after the challenger got
+ahead.

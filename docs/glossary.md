@@ -90,6 +90,14 @@ Plain-language definitions, with a Go comparison where one helps.
 : `CASE a -> x [] b -> y` is a switch statement. `CHOOSE t \in S : P(t)`
   picks an element of `S` satisfying `P`; use it only when exactly one does.
 
+**Eventually always (`<>[]P`)**
+: From some state on, P holds in every later state. A liveness property:
+  "every block is eventually applied for good" is `<>[](local = produced)`.
+
+**Modulo (`a % b`)**
+: The remainder of `a` divided by `b`, from the `Naturals` module. `(now + 1)
+  % 6 = 0` reads "the new time is a multiple of 6": a periodic tick.
+
 **Leads to (`P ~> Q`)**
 : Whenever P holds, Q holds then or at some later state. A liveness
   property: "every request is eventually answered" is `Asked ~> Answered`.
