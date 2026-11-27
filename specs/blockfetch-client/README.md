@@ -45,7 +45,7 @@ remaining events.
 | `ShadowSkipsBusy` | `FALSE`: Dingo main; `TRUE`: the fix, no shadow on a connection that still tracks a request |
 | `PrimaryWaits` | `TRUE` as in Dingo; `FALSE` is a mutation |
 | `ReleaseByID` | `TRUE` as in Dingo; `FALSE` is a mutation that forgets released requests |
-| `MaxReq`, `MaxCloses` | requests sent in total, connections that may close |
+| `MaxReq`, `MaxCloses`, `MaxRestarts` | requests sent in total, connections that may close, same-connection fork restarts |
 
 | Property | Meaning |
 | --- | --- |
@@ -58,13 +58,20 @@ remaining events.
 | --- | --- |
 | `BlockfetchClientDingoBug.cfg` | **fails** `EventsAttributed`, 101 distinct states: shadow wins, the next batch's shadow goes to the losing primary, whose old block is accepted |
 | `BlockfetchClientDingoCloseBug.cfg` | **fails** `EventsAttributed` with a close allowed |
-| `BlockfetchClientFixed.cfg` | passes all four, `MaxReq = 5`, one close, 137,663 distinct states |
+| `BlockfetchClientFixed.cfg` | passes all four, `MaxReq = 5`, one close, one fork restart, 385,625 distinct states |
 | `BlockfetchClientNoWaitBug.cfg` | **fails** `EventsAttributed` (mutation: primary does not wait) |
 | `BlockfetchClientForgetBug.cfg` | **fails** `EventsAttributed` (mutation: cleanup forgets released IDs) |
 
-Not modelled: the deep catch-up pipelined "next" request and the discard
-latch (fork restart), a request ID bound after its first event, the header
-queue and which blocks apply.
+`ForkRestart(c)` (bounded by `MaxRestarts`, 0 in every config but
+`Fixed`) is `restartQueuedBlockfetchAfterForkLocked` on the active
+connection: the batch ends without cleanup, so the active and shadow
+requests stay tracked with nothing pointing at them. The discard latch it
+arms is left to the pipeline model below; here the redispatch's wait on the
+connection already keeps the active request's events out.
+
+Not modelled here: the deep catch-up pipelined "next" request and the
+discard latch (see the pipeline model below), the header queue and which
+blocks apply.
 
 ## Result
 
@@ -85,6 +92,89 @@ Review of `2c39f650a`: a same-connection fork restart
 (`restartQueuedBlockfetchAfterForkLocked`) leaves the shadow's request in
 the same state, tracked with no batch field pointing at it, because it
 restarts without `blockfetchRequestRangeCleanup`. The fix covers it too: the
-shadow check reads the tracked set, not the path that filled it. The model
-leaves the fork restart out, so this member is checked on the code only.
+shadow check reads the tracked set, not the path that filled it.
+`BlockfetchClientFixed.cfg` now allows one such restart and still passes.
 Review commit `484f63a6a` rewrites test comments and cannot affect the model.
+
+## The deep catch-up pipeline
+
+`BlockfetchPipeline.tla` models what the client model leaves out, with no
+shadow and no closes: deep in catch-up the primary dispatch pre-queues the
+next range on its own connection (`startQueuedBlockfetchPrefetchLocked`);
+a BatchDone promotes that request (topped up on the event subscriber),
+refuses it, or cleans up; the discard latch absorbs abandoned requests; a
+fork restart on the active connection latches both requests and redispatches
+there; request IDs are bound only after the dispatch returns, so a terminal
+event can come first. Two goroutines dispatch: the continuation worker,
+which clears `blockfetchContinuationPending` before its dispatch waits, and
+the chain-sync side (handlers, fork restart, timeout retry), which starts a
+batch only with none running and none pending.
+
+Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go`
+(`startQueuedBlockfetchPrefetchLocked`, `markBlockfetchRequestForDiscardLocked`,
+`tryPromoteQueuedBlockfetchLocked`), `ledger/chainsync.go`
+(`startQueuedBlockfetchLockedWithWaitSignal`,
+`startQueuedBlockfetchFromEventLocked`, `restartQueuedBlockfetchAfterForkLocked`,
+`bindBlockfetchRequestIdLocked`, `completeBlockfetchRequestForEventLocked`,
+`blockfetchRequestRangeCleanup`, `handleEventBlockfetchBatchDone`,
+`blockfetchEventCurrent`).
+
+| Constant | Meaning |
+| --- | --- |
+| `LatchOnlyTracked` | `FALSE`: Dingo main; `TRUE`: the fix, a prefetch that lands after its batch ended latches only if its request is still tracked |
+| `RecheckAfterWait` | `FALSE`: Dingo main; `TRUE`: the fix, a dispatch starts no batch when one started during its wait |
+| `DispatchWaits` | `TRUE` as in Dingo; `FALSE` is a mutation |
+| `MaxReq`, `MaxRestarts`, `MaxAbandons` | requests sent, fork restarts, timeouts |
+
+| Property | Meaning |
+| --- | --- |
+| `EventsAttributed` | every accepted block or BatchDone serves the batch it is accepted into; a prefetched request serves one only once promoted, so its range is never taken ahead of the current one |
+| `LatchOnlyAbandoned` | the discard latch never drops the running batch's own request |
+| `NoBatchOverwrite` | a dispatch never starts a batch while another runs (no second request for the queued range) |
+| `ReleasesAttributed` | a terminal event releases its own request's entry, bound or not |
+| `RequestsDrain`, `BatchEnds`, `WaitEnds` | every tracked request is released, every batch ends, every dispatch wait ends |
+
+| Config | Result |
+| --- | --- |
+| `BlockfetchPipelineLatchBug.cfg` | **fails** `LatchOnlyAbandoned`, 243 distinct states: the batch ends while the prefetch dispatch is out, the prefetch's BatchDone is handled before its ID is bound, the worker dispatches the next batch on the same connection, and the late bind arms the latch, which drops that batch's block |
+| `BlockfetchPipelineLatchAttributionBug.cfg` | **fails** `EventsAttributed`: the consequence, the swallowed batch's own pre-queued request is taken for it |
+| `BlockfetchPipelineOverwriteBug.cfg` | **fails** `NoBatchOverwrite`, 508 distinct states: the worker clears its pending flag and waits on one connection, a handler starts a batch on the other, and the worker then replaces it |
+| `BlockfetchPipelineNoWaitBug.cfg` | **fails** `EventsAttributed` (mutation: a dispatch that does not wait) |
+| `BlockfetchPipelineFixed.cfg` | passes all seven, two connections, `MaxReq = 5`, one restart, one timeout, 1,382,243 distinct states |
+
+With `DispatchWaits` the latch is redundant for attribution in this model:
+every request it covers is also still tracked, so the redispatch waits for
+it. It is load-bearing only for the near-tip shadow, which does not wait.
+
+Two defects in Dingo main:
+
+- DRIFT D31 (CONCURRENCY DC9): a pre-queued request whose BatchDone the
+  ledger handled before `RequestRange` returned its ID still arms the discard latch when its batch
+  is gone. The latch then swallows the next request on that connection: its
+  blocks are dropped and its BatchDone is taken as the abandoned one's. Deep
+  in catch-up that batch's own pre-queued request then completes it out of
+  order (blocks that do not fit the tip, a false range-unavailable strike),
+  and its cleanup latches that request again, so the shift repeats until
+  three strikes drop the header queue and resync chain-sync. Reached after a
+  timeout, a normal completion or a fork restart while the prefetch dispatch
+  is out. Fixed on Dingo `fix/blockfetch-prefetch-latch` (`b2491694d`);
+  `TestBlockfetchPrefetchFinishedBeforeDispatchReturnsKeepsNextBatch` binds
+  `LatchOnlyAbandoned`.
+- DRIFT D32 (CONCURRENCY DC10): `startQueuedBlockfetchLockedWithWaitSignal`
+  does not re-check for a running batch after its drain wait, and the
+  continuation worker clears its pending flag before that wait. A chain-sync
+  handler can start a batch on another connection meanwhile; the worker then
+  replaces it, requesting the same range again and leaving the replaced
+  request tracked with nothing pointing at it (and its pre-queued "next" in
+  place to be promoted later). Fixed on Dingo
+  `fix/blockfetch-dispatch-recheck` (`0ec0692ae`);
+  `TestStartQueuedBlockfetchKeepsBatchStartedDuringWait` binds
+  `NoBatchOverwrite`.
+
+Neither interacts with the shadow-skip fix (`fix/blockfetch-shadow-busy-peer`):
+both branches start from origin/main.
+
+Not modelled: one continuation worker at a time (Dingo can start a second
+while the first still waits), dispatch errors, rollback generations and the
+queue-head check (a refused promotion stands for every refusal), the
+near-tip shadow and closes.

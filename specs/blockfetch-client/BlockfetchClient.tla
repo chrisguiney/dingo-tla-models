@@ -46,10 +46,15 @@
 (*        included; ouroboros/blockfetch_forward.go keeps one connection's *)
 (*        events in order on their way to the ledger.                      *)
 (*                                                                         *)
-(* Not modelled: the pipelined "next" request and the discard latch of     *)
-(* the deep catch-up path and the fork restart, an ID bound after its      *)
-(* first event, and the header queue itself (which blocks apply). A batch  *)
-(* is one range; each request answers with one block, then BatchDone.      *)
+(*   [D7] ledger/chainsync.go restartQueuedBlockfetchAfterForkLocked: on   *)
+(*        the active connection it ends the batch without                  *)
+(*        blockfetchRequestRangeCleanup, and the redispatch resets the     *)
+(*        shadow fields, so neither request is released.                   *)
+(*                                                                         *)
+(* Not modelled here (see BlockfetchPipeline.tla): the pipelined "next"    *)
+(* request, the discard latch, an ID bound after its first event. Nor the  *)
+(* header queue itself (which blocks apply). A batch is one range; each    *)
+(* request answers with one block, then BatchDone.                         *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -61,8 +66,9 @@ CONSTANTS
     ShadowSkipsBusy, \* TRUE with the fix: no shadow on a connection that
                      \* still has a tracked request; FALSE is Dingo [D1]
     PrimaryWaits,    \* TRUE as in Dingo [D1]; FALSE is a mutation
-    ReleaseByID      \* TRUE as in Dingo [D4]; FALSE is a mutation that
+    ReleaseByID,     \* TRUE as in Dingo [D4]; FALSE is a mutation that
                      \* drops a released request without remembering it
+    MaxRestarts      \* same-connection fork restarts allowed [D7]
 
 \* In English: "Request numbers that can exist."
 \* Literally: "Reqs is defined as the integers from 1 to MaxReq."
@@ -84,12 +90,13 @@ VARIABLES
     inflight,  \* per connection, requests the ledger still tracks
     released,  \* per connection, requests released by ID ahead of BatchDone
     accepted,  \* history: <<batch, request>> of every accepted event
-    lateAccept \* history: TRUE once an event was accepted after its close
+    lateAccept, \* history: TRUE once an event was accepted after its close
+    restarts   \* same-connection fork restarts so far
 
-\* Literally: "vars is defined as the tuple of all sixteen variables."
+\* Literally: "vars is defined as the tuple of all seventeen variables."
 vars == <<evq, live, closeSeen, closes, nreq, nb, batch, reqBatch, active,
           shadow, activeReq, shadowReq, inflight, released, accepted,
-          lateAccept>>
+          lateAccept, restarts>>
 
 \* In English: "The two events one request produces, in wire order."
 \* Literally: "Answer(r) is defined as the sequence of two records: kind
@@ -115,6 +122,7 @@ TypeOK ==
     /\ released \in [Conns -> SUBSET Reqs]
     /\ accepted \subseteq (1..MaxReq) \X Reqs
     /\ lateAccept \in BOOLEAN
+    /\ restarts \in 0..MaxRestarts
 
 \* In English: "No connection has closed or sent anything, and no batch
 \* runs."
@@ -138,6 +146,7 @@ Init ==
     /\ released = [c \in Conns |-> {}]
     /\ accepted = {}
     /\ lateAccept = FALSE
+    /\ restarts = 0
 
 \* In English: "The released-by-ID set after releasing request r on c
 \* ahead of its BatchDone [D4]: remembered only if c still tracks it, and
@@ -198,7 +207,8 @@ Dispatch(c, s) ==
                        IF x = c THEN inflight[x] \cup {rc}
                        ELSE IF x = s THEN inflight[x] \cup {rs}
                        ELSE inflight[x]]
-    /\ UNCHANGED <<live, closeSeen, closes, released, accepted, lateAccept>>
+    /\ UNCHANGED <<live, closeSeen, closes, released, accepted, lateAccept,
+                   restarts>>
 
 \* In English: "Ending the batch [D4]: release the active and the shadow
 \* requests by ID, forget the shadow, and keep the active connection for
@@ -247,7 +257,8 @@ HandleBlock(c) ==
                       ELSE accepted
        /\ lateAccept' = lateAccept \/ (current /\ closeSeen[c])
     /\ UNCHANGED <<live, closeSeen, closes, nreq, nb, batch, reqBatch,
-                   active, shadow, activeReq, shadowReq, inflight, released>>
+                   active, shadow, activeReq, shadowReq, inflight, released,
+                   restarts>>
 
 \* In English: "The ledger handles a BatchDone from connection c [D3]. A
 \* released request's BatchDone is dropped. Any other one stops being
@@ -281,7 +292,7 @@ HandleDone(c) ==
           ELSE /\ inflight' = inf
                /\ UNCHANGED <<batch, active, shadow, activeReq, shadowReq,
                               released, accepted, lateAccept>>
-    /\ UNCHANGED <<live, closeSeen, closes, nreq, nb, reqBatch>>
+    /\ UNCHANGED <<live, closeSeen, closes, nreq, nb, reqBatch, restarts>>
 
 \* In English: "The batch is abandoned without a BatchDone: the timeout,
 \* a rollback or a stale-batch flush, all ending in cleanup [D4]."
@@ -291,7 +302,24 @@ Abandon ==
     /\ batch # 0
     /\ EndBatch(active, activeReq, inflight, released)
     /\ UNCHANGED <<evq, live, closeSeen, closes, nreq, nb, reqBatch,
-                   accepted, lateAccept>>
+                   accepted, lateAccept, restarts>>
+
+\* In English: "A fork-extending header arrives on the active connection c
+\* [D7]: the batch ends without cleanup. The active request is left
+\* tracked, so the redispatch (a later Dispatch, which waits on c) waits
+\* for it, and Dingo's discard latch, omitted here, drops its events
+\* meanwhile as the batch-less ledger already does. The shadow's request is
+\* also left tracked, with nothing pointing at it."
+\* Literally: "ForkRestart(c) is defined as: restarts remain, a batch runs
+\*   on active c; restarts goes up; no batch, active or shadow connection
+\*   or request; nothing tracked or released changes."
+ForkRestart(c) ==
+    /\ restarts < MaxRestarts /\ batch # 0 /\ active = c
+    /\ restarts' = restarts + 1
+    /\ batch' = 0 /\ active' = None /\ shadow' = None
+    /\ activeReq' = 0 /\ shadowReq' = 0
+    /\ UNCHANGED <<evq, live, closeSeen, closes, nreq, nb, reqBatch,
+                   inflight, released, accepted, lateAccept>>
 
 \* In English: "Connection c's transport closes. Blocks not yet sent are
 \* lost; gOuroboros still reports every request's terminal outcome [D6],
@@ -308,7 +336,7 @@ PeerClose(c) ==
     /\ evq' = [evq EXCEPT ![c] = SelectSeq(@, LAMBDA e : e.kind = "done")]
     /\ UNCHANGED <<closeSeen, nreq, nb, batch, reqBatch, active, shadow,
                    activeReq, shadowReq, inflight, released, accepted,
-                   lateAccept>>
+                   lateAccept, restarts>>
 
 \* In English: "The ledger handles c's close [D5], in any order with c's
 \* remaining BatchDone events: it forgets every request on c, clears c as
@@ -335,15 +363,16 @@ LedgerClose(c) ==
             /\ shadowReq' = IF shadow = c THEN 0 ELSE shadowReq
             /\ UNCHANGED <<batch, active, activeReq>>
     /\ UNCHANGED <<evq, live, closes, nreq, nb, reqBatch, accepted,
-                   lateAccept>>
+                   lateAccept, restarts>>
 
 \* In English: "Any one step."
 \* Literally: "Next is defined as: some Dispatch, HandleBlock, HandleDone,
-\*   Abandon, PeerClose or LedgerClose step happens."
+\*   Abandon, ForkRestart, PeerClose or LedgerClose step happens."
 Next ==
     \/ \E c \in Conns, s \in Conns \cup {None} : Dispatch(c, s)
     \/ \E c \in Conns : HandleBlock(c) \/ HandleDone(c)
     \/ Abandon
+    \/ \E c \in Conns : ForkRestart(c)
     \/ \E c \in Conns : PeerClose(c) \/ LedgerClose(c)
 
 \* In English: "The ledger keeps handling each connection's events and
