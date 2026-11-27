@@ -57,7 +57,8 @@
 (* Not modelled: the near-tip shadow and closes (BlockfetchClient.tla),    *)
 (* dispatch errors, rollback generations (a refused promotion stands for   *)
 (* every refusal), and the header queue's contents. Each request answers   *)
-(* one block, then BatchDone. One continuation worker runs at a time.      *)
+(* one block, then BatchDone. TwoWorkers lets a second continuation       *)
+(* worker take the lock while the first still waits, as Dingo can.         *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -71,12 +72,20 @@ CONSTANTS
                       \* still tracks; FALSE is Dingo
     RecheckAfterWait, \* TRUE with the fix: [D1] starts no batch when one
                       \* started during its wait; FALSE is Dingo
-    DispatchWaits     \* TRUE as in Dingo [D1]; FALSE is a mutation
+    DispatchWaits,    \* TRUE as in Dingo [D1]; FALSE is a mutation
+    TwoWorkers,       \* TRUE: a second continuation worker can start while
+                      \* the first waits [D7]; FALSE keeps one
+    UseLatch          \* TRUE as in Dingo; FALSE never arms the discard
+                      \* latch (a probe of whether attribution needs it)
 
-\* In English: "The two goroutines that dispatch: the continuation worker
-\* and the chain-sync side (handlers, fork restart, timeout retry)."
-\* Literally: "Procs is defined as the set of the strings "w" and "h"."
-Procs == {"w", "h"}
+\* In English: "The continuation workers: one, or two when TwoWorkers."
+\* Literally: "Workers is {"w", "w2"} if TwoWorkers, else {"w"}."
+Workers == IF TwoWorkers THEN {"w", "w2"} ELSE {"w"}
+
+\* In English: "The goroutines that dispatch: the continuation workers and
+\* the chain-sync side (handlers, fork restart, timeout retry)."
+\* Literally: "Procs is defined as Workers with the string "h" added."
+Procs == Workers \cup {"h"}
 
 \* Literally: "Reqs is defined as the integers from 1 to MaxReq."
 Reqs == 1..MaxReq
@@ -207,11 +216,14 @@ Bind(s, c, r) ==
 
 \* In English: "Arm the latch for one more abandoned request on c
 \* (markBlockfetchRequestForDiscardLocked): counts up on the same
-\* connection, and replaces a latch on another one."
-\* Literally: "Mark(s, c) is defined as: if s.lc is c and s.ln is positive
-\*   then s with ln one larger, else s with lc set to c and ln to 1."
+\* connection, and replaces a latch on another one. Without UseLatch it
+\* does nothing."
+\* Literally: "Mark(s, c) is defined as: if UseLatch is FALSE then s; if
+\*   s.lc is c and s.ln is positive then s with ln one larger, else s with
+\*   lc set to c and ln to 1."
 Mark(s, c) ==
-    IF s.lc = c /\ s.ln > 0 THEN [s EXCEPT !.ln = @ + 1]
+    IF ~UseLatch THEN s
+    ELSE IF s.lc = c /\ s.ln > 0 THEN [s EXCEPT !.ln = @ + 1]
     ELSE [s EXCEPT !.lc = c, !.ln = 1]
 
 \* In English: "The latch absorbed one request: count down, and clear it
@@ -288,15 +300,17 @@ HandlerStart(c) ==
                    sreq, sconn, sbatch, restarts, abandons, accepted,
                    latchAteLive, overwrote, wrongRelease>>
 
-\* In English: "The continuation worker takes the lock, clears the pending
-\* flag and starts its dispatch, which first waits [D7]."
-\* Literally: "WorkerStart is defined as: a continuation is pending and
-\*   "w" is idle; pending becomes FALSE and "w" waits on wconn."
-WorkerStart ==
-    /\ pending /\ pc["w"] = "idle"
+\* In English: "Continuation worker p takes the lock, clears the pending
+\* flag and starts its dispatch, which first waits [D7]. Each scheduled
+\* continuation is its own goroutine, so with TwoWorkers a second one can
+\* run while the first still waits."
+\* Literally: "WorkerStart(p) is defined as: a continuation is pending and
+\*   worker p is idle; pending becomes FALSE and p waits on wconn."
+WorkerStart(p) ==
+    /\ pending /\ p \in Workers /\ pc[p] = "idle"
     /\ pending' = FALSE
-    /\ pc' = [pc EXCEPT !["w"] = "wait"]
-    /\ pconn' = [pconn EXCEPT !["w"] = wconn]
+    /\ pc' = [pc EXCEPT ![p] = "wait"]
+    /\ pconn' = [pconn EXCEPT ![p] = wconn]
     /\ UNCHANGED <<evq, bk, nreq, nb, batch, active, activeReq, next,
                    nextConn, reqBatch, preq, pbatch, wconn, sub, sreq,
                    sconn, sbatch, restarts, abandons, accepted,
@@ -574,7 +588,7 @@ Abandon ==
 \* Literally: "Next is defined as: some step above happens."
 Next ==
     \/ \E c \in Conns : HandlerStart(c) \/ ForkRestart(c)
-    \/ WorkerStart
+    \/ \E p \in Workers : WorkerStart(p)
     \/ \E p \in Procs : Dispatch(p) \/ BindPrimary(p) \/ BindPrefetch(p)
     \/ BindTopup
     \/ \E c \in Conns : HandleBlock(c) \/ HandleDone(c)
@@ -589,7 +603,7 @@ Fairness ==
     /\ \A c \in Conns : WF_vars(HandleBlock(c)) /\ WF_vars(HandleDone(c))
     /\ \A p \in Procs : WF_vars(Dispatch(p)) /\ WF_vars(BindPrimary(p))
                         /\ WF_vars(BindPrefetch(p))
-    /\ WF_vars(BindTopup) /\ WF_vars(WorkerStart)
+    /\ WF_vars(BindTopup) /\ WF_vars(\E p \in Workers : WorkerStart(p))
     /\ WF_vars(\E c \in Conns : HandlerStart(c))
 
 \* Literally: "Spec is Init, then always Next or a stutter, under
@@ -619,6 +633,13 @@ NoBatchOverwrite == ~overwrote
 \* In English: "A terminal event releases its own request's entry."
 \* Literally: "ReleasesAttributed is defined as: wrongRelease is FALSE."
 ReleasesAttributed == ~wrongRelease
+
+\* In English: "At most one continuation worker is past WorkerStart. A
+\* reachability probe: with TwoWorkers it fails, showing a second worker
+\* does run while the first is still dispatching."
+\* Literally: "OneWorkerBusy is defined as: the set of workers whose pc is
+\*   not "idle" has at most one member."
+OneWorkerBusy == Cardinality({p \in Workers : pc[p] # "idle"}) <= 1
 
 \* In English: "Every tracked request is eventually released."
 \* Literally: "RequestsDrain is defined as: for every c and r, r in
