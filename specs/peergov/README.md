@@ -34,6 +34,7 @@ with `p.mu` released.
 | --- | --- |
 | `ForgetInFlight` | an entry whose worker runs may be forgotten (Dingo TRUE, reference FALSE) |
 | `WorkerIdentity` | the fix: a worker stops once the entry at its address is not the one it reserved, closing what it dialled |
+| `FailureIdentity` | the fix: a failed dial is charged (backoff, removal of a never-connected peer, deny entry) only to the entry the worker reserved |
 | `AttachKeepsClient` | the fix: a dial never overwrites a connection the entry already holds |
 | `AttachChecksLive` | the fix: the attach records only a connection the manager still holds, and dials again otherwise |
 | `Inbound` | the remote may open a duplex connection, which replaces the held one |
@@ -44,7 +45,8 @@ with `p.mu` released.
 | `PeerGovDialDeadAttachBug.cfg` | main: **fails** `HeldIsLive`: the connection closes after the dial and before the attach takes `p.mu`; its close event finds no entry and is dropped; the attach records the dead connection |
 | `PeerGovDialDingoBug.cfg` | main, live check on: **fails** `NoOrphanConn`: an entry forgotten mid-dial is re-added with its own worker; the old worker follows the new entry, both attach, one connection is left open with no entry |
 | `PeerGovDialStaleWorkerBug.cfg` | main: **fails** `OneWorker` |
-| `PeerGovDialFixed.cfg` | the three fixes, Dingo still forgetting in flight: passes `HotHasConn`, `HeldIsLive`, `NoOrphanConn` |
+| `PeerGovDialFixed.cfg` | the four fixes, Dingo still forgetting in flight: passes `HotHasConn`, `HeldIsLive`, `NoOrphanConn`, `NoForeignDrop` |
+| `PeerGovDialStaleFailureBug.cfg` | the fixes without `FailureIdentity`: **fails** `NoForeignDrop`: a worker whose entry was forgotten and re-added fails its dial and removes the new, never-connected entry |
 | `PeerGovDialFixedForgetBug.cfg` | the fixes: **fails** `OneWorker`: a worker already dialling when its entry is forgotten overlaps the new worker until its attach discards the result (drift D35, kept) |
 | `PeerGovDialReference.cfg` | reference forgetting rule plus the live check: passes every invariant including `OneWorker` |
 | `PeerGovDialInboundBug.cfg` | the fixes with duplex inbound: **fails** `NoOrphanConn`: a duplex inbound replaces the held outbound, which stays open untracked (drift D35, kept) |
@@ -70,17 +72,22 @@ with `p.mu` released.
 
 ## Result
 
-Defects in Dingo main, fixed on Dingo `test/dingo-peergov` (`257f5fbec`,
-`afabcf8bf`):
+Defects in Dingo main, fixed on Dingo `fix/peergov-dial-and-close-events`
+(`257f5fbec`, `afabcf8bf`, `59a36d834`):
 
 - DC11: the outbound attach records a connection that already closed
   (`DeadAttachBug`); and a dial worker follows a replacement entry and
-  overwrites its connection (`DingoBug`, `StaleWorkerBug`). Fixed in
-  `createOutboundConnection`; tests
+  overwrites its connection (`DingoBug`, `StaleWorkerBug`); and that worker's
+  failed dial backs off, or removes and denies, the replacement entry
+  (`StaleFailureBug`). Fixed in `createOutboundConnection`; tests
   `TestCreateOutboundConnection_DoesNotRecordConnectionClosedBeforeAttach`
-  (`HeldIsLive`) and
+  (`HeldIsLive`),
   `TestCreateOutboundConnection_StaleWorkerDoesNotReplaceNewEntry`
-  (`NoOrphanConn`).
+  (`NoOrphanConn`),
+  `TestCreateOutboundConnection_StaleWorkerFailureLeavesNewEntry`
+  (`NoForeignDrop`) and
+  `TestCreateOutboundConnection_KeepsClientConnectionRecordedDuringDial`
+  (`AttachKeepsClient`).
 - DC12: the close subscription detaches under backpressure (`CloseLane
   DingoBug`). Fixed in `Start`; test
   `TestConnectionClosedEventsSurviveGovernorLockBacklog` (`HeldIsLive`).

@@ -60,6 +60,11 @@
 (*   WorkerIdentity     the fix: the worker stops, and closes a connection *)
 (*                      it dialled, once the entry at its address is not   *)
 (*                      the one it reserved                                *)
+(*   FailureIdentity    the fix: a failed dial is charged only to the      *)
+(*                      entry the worker reserved. Dingo main charges the  *)
+(*                      entry it finds at the address: backoff, and for a  *)
+(*                      never-connected discovered peer removal plus a     *)
+(*                      deny entry (connections.go 652-735)                *)
 (*   AttachKeepsClient  the fix: a dial that completes while the entry     *)
 (*                      already holds a connection closes the new one      *)
 (*                      instead of overwriting the held one                *)
@@ -86,6 +91,7 @@ CONSTANTS
     MaxWorkers,         \* how many dial workers may run at once
     ForgetInFlight,     \* an entry with a reserved worker may be forgotten
     WorkerIdentity,     \* the fix: a worker follows only the entry it reserved
+    FailureIdentity,    \* the fix: a failed dial drops only the worker's own entry
     AttachKeepsClient,  \* the fix: a dial never overwrites a held connection
     AttachChecksLive,   \* the fix: a dial records only a connection still open
     Inbound,            \* the remote may open a duplex connection
@@ -110,7 +116,9 @@ VARIABLES
     wgen,      \* per worker: the generation it reserved
     wconn,     \* per worker: the connection its dial opened, or None
     conn,      \* per connection id: "unused", "open", "closed"
-    lane       \* closed connections whose close event the handler has not run
+    lane,      \* closed connections whose close event the handler has not run
+    ever,      \* per generation: the entry has held a connection (EverConnected)
+    foreignDrop \* history: a worker's failed dial removed an entry it did not reserve
 
 \* Literally: "wvars is defined as the tuple of wpc, wgen and wconn."
 wvars == <<wpc, wgen, wconn>>
@@ -118,14 +126,15 @@ wvars == <<wpc, wgen, wconn>>
 \*   and pconn."
 pvars == <<entry, gen, recon, pstate, pconn>>
 \* Literally: "vars is defined as the tuple of every variable."
-vars == <<pvars, wvars, conn, lane>>
+vars == <<pvars, wvars, conn, lane, ever, foreignDrop>>
 
 \* In English: "The address is not known yet; nothing runs."
 \* Literally: "Init is defined as: entry equals None, gen equals 0, recon
 \*   maps every generation to FALSE, pstate equals "cold", pconn equals
 \*   None, wpc maps every worker to "none", wgen and wconn map every worker
 \*   to None, conn maps every id to "unused", and lane is the empty
-\*   sequence."
+\*   sequence, ever maps every generation to FALSE, and foreignDrop is
+\*   FALSE."
 Init ==
     /\ entry = None
     /\ gen = 0
@@ -137,6 +146,8 @@ Init ==
     /\ wconn = [w \in Workers |-> None]
     /\ conn = [c \in ConnIds |-> "unused"]
     /\ lane = <<>>
+    /\ ever = [g \in Gens |-> FALSE]
+    /\ foreignDrop = FALSE
 
 \* In English: "A worker slot is free."
 \* Literally: "FreeWorker is defined as: there exists a worker w such that
@@ -374,6 +385,24 @@ WDialFail(w) ==
     /\ wpc' = [wpc EXCEPT ![w] = "loop"]
     /\ UNCHANGED <<pvars, wgen, wconn, conn, lane>>
 
+\* In English: "The dial fails and the worker drops the never-connected
+\* entry at the address (shouldDropNeverConnectedPeerAfterDialFailureLocked
+\* removes it and denies the address). Dingo main drops whatever entry it
+\* finds there; with FailureIdentity only the one the worker reserved."
+\* Literally: "WDialFailDrop(w) is defined as: wpc[w] equals "dial", entry
+\*   does not equal None, ever[entry] is FALSE, and (FailureIdentity is
+\*   FALSE or entry equals wgen[w]); entry in the next state equals None,
+\*   foreignDrop is TRUE if foreignDrop or entry does not equal wgen[w],
+\*   Exit(w), and the other variables are unchanged."
+WDialFailDrop(w) ==
+    /\ wpc[w] = "dial"
+    /\ entry /= None /\ ~ever[entry]
+    /\ ~FailureIdentity \/ entry = wgen[w]
+    /\ entry' = None
+    /\ foreignDrop' = (foreignDrop \/ entry /= wgen[w])
+    /\ Exit(w)
+    /\ UNCHANGED <<gen, pstate, pconn, wgen, conn, lane>>
+
 \* In English: "After the dial, under p.mu: close the connection if the
 \* worker lost its entry or (with the fix) the entry already holds one.
 \* With AttachChecksLive, a connection that already closed is not recorded
@@ -410,14 +439,29 @@ WAttach(w) ==
 
 -----------------------------------------------------------------------------
 
-\* Literally: "Next is defined as: one of the governor's actions, or for
+\* Literally: "Step is defined as: one of the governor's actions, or for
 \*   some worker w one of its actions, or for some connection id c
 \*   RemoteClose(c), or InboundArrive."
-Next ==
+Step ==
     \/ Discover \/ ForgetCold \/ ForgetWarm \/ Promote \/ Demote
     \/ Churn \/ Redial \/ Handle \/ InboundArrive
     \/ \E w \in Workers : WLoop(w) \/ WDialOk(w) \/ WDialFail(w) \/ WAttach(w)
     \/ \E c \in ConnIds : RemoteClose(c)
+
+\* In English: "An entry that holds a connection after a step has been
+\* connected (attach and inbound arrival set EverConnected)."
+\* Literally: "EverStep is defined as: ever in the next state is ever with
+\*   entry' mapped to TRUE if entry' does not equal None and pconn' does
+\*   not equal None, else ever is unchanged."
+EverStep ==
+    ever' = IF entry' /= None /\ pconn' /= None
+              THEN [ever EXCEPT ![entry'] = TRUE] ELSE ever
+
+\* Literally: "Next is defined as: Step with EverStep and foreignDrop
+\*   unchanged, or for some worker w WDialFailDrop(w) with ever unchanged."
+Next ==
+    \/ Step /\ EverStep /\ UNCHANGED foreignDrop
+    \/ \E w \in Workers : WDialFailDrop(w) /\ UNCHANGED ever
 
 \* Literally: "Spec is defined as: Init, and always Next or vars unchanged."
 Spec == Init /\ [][Next]_vars
@@ -437,6 +481,8 @@ TypeOK ==
     /\ wconn \in [Workers -> ConnIds \cup {None}]
     /\ conn \in [ConnIds -> {"unused", "open", "closed"}]
     /\ lane \in Seq(ConnIds)
+    /\ ever \in [Gens -> BOOLEAN]
+    /\ foreignDrop \in BOOLEAN
 
 \* In English: "A worker is running (its slot is not free)."
 \* Literally: "Live(w) is defined as: wpc[w] does not equal "none"."
@@ -479,4 +525,10 @@ HeldIsLive ==
     (entry /= None /\ pconn /= None) =>
         \/ conn[pconn] = "open"
         \/ \E i \in DOMAIN lane : lane[i] = pconn
+
+\* In English: "A worker's failed dial never removes an entry it did not
+\* reserve: the replacement's own worker may already be connected, and
+\* the removal also denies the address."
+\* Literally: "NoForeignDrop is defined as: foreignDrop is FALSE."
+NoForeignDrop == ~foreignDrop
 =============================================================================
