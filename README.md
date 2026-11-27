@@ -28,6 +28,9 @@ make models      # check every config, Bug ones expected to fail
 - [Chain-sync server intersection](specs/chainsync-server-intersect/README.md):
   where the server serves from after a second `MsgFindIntersect` or one
   after `MsgDone`.
+- [Chain-sync server tip](specs/chainsync-server-tip/README.md): the tip
+  the server reports while its ledger lags its chain, against a pipelining
+  client.
 
 ### Storage
 

@@ -83,6 +83,10 @@ Plain-language definitions, with a Go comparison where one helps.
 : `CASE a -> x [] b -> y` is a switch statement. `CHOOSE t \in S : P(t)`
   picks an element of `S` satisfying `P`; use it only when exactly one does.
 
+**Leads to (`P ~> Q`)**
+: Whenever P holds, Q holds then or at some later state. A liveness
+  property: "every request is eventually answered" is `Asked ~> Answered`.
+
 **Liveness**
 : A property that something good **eventually** happens ("every ping is
   eventually answered"). Contrast with safety. Checked with `PROPERTY` in a
@@ -108,6 +112,11 @@ Plain-language definitions, with a Go comparison where one helps.
 **`PROPERTY` (in a `.cfg`)**
 : Checks a formula about whole behaviors, such as `[][P]_vars` ("every step
   satisfies `P`"), rather than about single states like `INVARIANT` does.
+
+**Pipelining** (Ouroboros term)
+: Sending further requests before the replies to earlier ones arrive, up to
+  a limit, so one round trip carries several. The chain-sync client decides
+  how many from its own tip and the tip the server reports.
 
 **Primed variable (`x'`)**
 : The value of `x` in the **next** state. `x' = x + 1` means "after this step,
