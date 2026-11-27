@@ -46,10 +46,22 @@ modelled.
 `FollowsIntersect`: after `MsgIntersectFound(P)` the next roll is
 `MsgRollBackward(P)` or `MsgRollForward` of the block after `P`.
 
-The fix, on Dingo `fix/chainsync-reintersect`: `chainsyncServerFindIntersect`
-registers through `State.IntersectClient`, which replaces state the
-connection already has with fresh state at the intersection and cancels the
-old iterator. Go tests (fail on main, pass on the fix): listed once written.
+The fix, on Dingo `fix/chainsync-reintersect` (`90b5869c5`):
+`chainsyncServerFindIntersect` registers through `State.IntersectClient`,
+which replaces state the connection already has with fresh state at the
+intersection and cancels the old iterator. Go tests:
+`ouroboros/chainsync_server_intersect_test.go`
+`TestChainsyncServerSecondFindIntersectRollsBackToNewPoint` (subtests
+`again` and `after MsgDone`, the two Bug configs; both fail on main with no
+RollBackward after the new IntersectFound, and pass on the fix), and
+`chainsync/chainsync_test.go` `TestIntersectClientRepositionsExistingState`.
+
+On the waiting `AddClient` of `fix/chainsync-client-owner-takeover`
+(`connmanager-lifecycle`), `IntersectClient` takes the same Server and
+`ConnectionDoneChan` and goes through the same wait: it replaces only state
+its own Server owns, or unowned state, and waits for another open owner as
+`AddClient` does. The re-intersection does not change ownership, so
+`connmanager-lifecycle`'s results hold.
 
 Not modelled: a new session after `MsgDone` that sends `MsgRequestNext`
 without `MsgFindIntersect` continues from the old iterator. The reference
