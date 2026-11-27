@@ -19,7 +19,7 @@ covered by the gOuroboros models repository and listed here as "upstream".
 | Chain-sync server re-intersection on one connection, `MsgFindIntersect` again or after `MsgDone` (`ouroboros/chainsync.go` `chainsyncServerFindIntersect`, `chainsync/chainsync.go` `AddClient`) | modelled | `chainsync-server-intersect` |
 | Chain-sync server reported tip while the ledger lags the primary chain, against a pipelining client (`ouroboros/chainsync.go` `refreshTip`, `chainsyncServerAheadOfLedger`, `chainsyncServerFindIntersect`) | modelled | `chainsync-server-tip` |
 | Chain-sync client in-place re-intersect watchdog over the drain of outstanding replies (`ouroboros/chainsync.go` `reintersectWithWatchdog`, `startChainsyncReintersect`) | modelled | `chainsync-reintersect-watchdog` |
-| Node lifecycle and shutdown order (`node.go`) | gap | |
+| Node lifecycle: startup rollback, shutdown gate and `Stop` racing `Run` (`node.go` `Run`, `cleanupFailedStartup`, `node_shutdown.go` `Stop`, `shutdown`, `connmanager` `Start`); shutdown deadlines, drain confirmation and live Restore/Truncate not modelled | modelled | `node-lifecycle` |
 | DMQ node-to-node (`dmq/`) | gap | |
 | Protocols, ledger, consensus as implemented by gOuroboros | upstream | gouroboros-tla-models |
 | IndexerDB fact copy order (`internal/indexer/facts.go`, `writer.go`) for a segment that registers and credits an account | modelled | `indexer-fact-copy-order` |

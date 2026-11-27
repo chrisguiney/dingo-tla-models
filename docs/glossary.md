@@ -147,7 +147,9 @@ Plain-language definitions, with a Go comparison where one helps.
 : An ordered list, used for inboxes. `Append(s, x)` adds to the end,
   `Head(s)` is the first element, `Tail(s)` is the rest, `Len(s)` the length,
   `<<>>` the empty one. Also used for tuples. Needs `EXTENDS Sequences`.
-  `s \o t` joins two sequences, like `append(s, t...)` in Go.
+  `s \o t` joins two sequences, like `append(s, t...)` in Go. `s[i]` is the
+  i-th element (from 1), and `SubSeq(s, m, n)` the elements m to n, like
+  `s[m-1:n]` in Go; `SubSeq(s, 1, Len(s) - 1)` pops the last one.
 
 **Spec / specification**
 : A TLA+ description of a system. Also the name we give the top-level formula,
