@@ -70,6 +70,41 @@ with `p.mu` released.
 | `PeerGovCloseLaneJoinedDetachBug.cfg` | main's detaching subscription, 7cd17437: **deadlock**: the lock-order deadlock does not depend on the subscription policy |
 | `PeerGovCloseLaneUnlockedDetach.cfg` | the close-outside-lock fix alone, detaching subscription, 7cd17437: no deadlock (`HeldIsLive` not checked: the detach still loses closes) |
 
+## `PeerGovEstablished.tla`: known peers against the established target
+
+Dingo origin/main `a64a9c245`: `peergov/peers.go` `AddPeer`,
+`peergov/ledger_discovery.go` `addLedgerPeerContext`,
+`peergov/connections.go` `startOutboundConnections`,
+`peergov/reconcile.go` `enforceStateLimit`. Reference: ouroboros-network
+`5f356486ab3e` `Governor/EstablishedPeers.hs` 241-330 and 644-720,
+`Governor/KnownPeers.hs` 482-553. One topology peer, two others; no network
+closes, so a second dial of an address can only follow a removal by the
+limit.
+
+| Constant | Meaning |
+| --- | --- |
+| `DialGate` | the fix: a non-topology peer is dialled only while established peers are below `Target` (Dingo: dialled when discovered or at `Start`, at any count) |
+| `DemoteKeepsKnown` | the fix: the limit makes an excess peer cold and keeps its entry (Dingo: removes it, no deny entry) |
+
+| Config | Result |
+| --- | --- |
+| `PeerGovEstablishedDingoBug.cfg` | main: **fails** `NoRedial`: the peer dialled at `Start` is removed by the limit, discovery offers it again and it is dialled a second time |
+| `PeerGovEstablishedGateOnlyBug.cfg` | gate only: **fails** `KnownKept`: a topology dial pushes established peers over the target and the limit forgets a peer |
+| `PeerGovEstablishedDemoteOnlyBug.cfg` | demotion only: **fails** `NoDialAtTarget`: discovery and `Start` still dial past the target |
+| `PeerGovEstablishedFixed.cfg` | both fixes: passes `NoRedial`, `NoDialAtTarget`, `KnownKept` |
+
+Fixed on Dingo `fix/peergov-demote-excess-warm`: non-topology peers are dialled
+on discovery and at `Start` only below the target (established peers plus
+dials in flight), and the warm limit demotes to cold and keeps the peer.
+Tests `TestAddPeer_DialsOnlyBelowEstablishedTarget`,
+`TestAddLedgerPeer_DialsOnlyBelowEstablishedTarget`,
+`TestStartOutboundConnections_DialsOnlyBelowEstablishedTarget` (`DialGate`)
+and `TestEnforcePeerLimits_DemotesExcessWarmAndKeepsPeerKnown`
+(`DemoteKeepsKnown`, `NoRedial`). Not modelled: the emergency redial of cold
+gossip and ledger peers (`redialCandidatesLocked`), the hot limit (still
+removes excess hot peers), and the warm limit counting only warm peers where
+the reference counts warm and hot.
+
 ## Result
 
 Defects in Dingo main, fixed on Dingo `fix/peergov-dial-and-close-events`
@@ -102,5 +137,6 @@ Defects in Dingo main, fixed on Dingo `fix/peergov-dial-and-close-events`
   re-takes it; the code closes the whole batch after the pass, which holds
   the lock for less.
 
-Drift D34 (dial on discovery; the established limit forgets peers instead
-of demoting them) is documented in `DRIFT.md`, not modelled.
+- D34: discovery and `Start` dial every peer at once and the established
+  limit forgets its excess (`EstablishedDingoBug`, `EstablishedGateOnlyBug`,
+  `EstablishedDemoteOnlyBug`). Fixed on Dingo `fix/peergov-demote-excess-warm`.

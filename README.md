@@ -59,8 +59,9 @@ make models      # check every config, Bug ones expected to fail
 
 - [Peer governor](specs/peergov/README.md): the outbound dial worker and
   what it records on a peer entry that was replaced or whose connection
-  already closed, how close events reach the governor, and the governor
-  lock against a `Close` that waits for callbacks.
+  already closed, how close events reach the governor, the governor
+  lock against a `Close` that waits for callbacks, and known peers against
+  the established target.
 
 ### Node lifecycle
 

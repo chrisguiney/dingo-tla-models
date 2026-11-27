@@ -79,7 +79,7 @@ chainselection-catchup: ## Check whether the plausibility bound refuses an hones
 event-bus: ## Check Dingo's event bus delivery order, unsubscribe, stop and backpressure
 	@scripts/run-model.sh specs/event-bus
 
-peergov: ## Check the peer governor's dial workers, attach, close events and lock
+peergov: ## Check the peer governor's dial workers, attach, close events, lock and established target
 	@scripts/run-model.sh specs/peergov
 
 models: ## Check every config of every model, Bug ones expected to fail
