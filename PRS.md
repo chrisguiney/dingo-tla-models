@@ -30,3 +30,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/blockfetch-dispatch-recheck` `0ec0692ae` | `blockfetch-client` | `BlockfetchPipelineOverwriteBug`, `BlockfetchPipelineFixed` |
 | (unpublished) | `test/dingo-event-bus` `0b2d6aa6a`, `d1e2891d3` | `event-bus` | `EventBus*` |
 | (unpublished) | `test/dingo-peergov` (`257f5fbec`, `afabcf8bf`) | `peergov` | `PeerGovDial*`, `PeerGovCloseLane*` |
+| (unpublished) | `fix/chainselection-catchup-ceiling` `2317e902a` | `chainselection-catchup` | `CatchUpPlausibility*` |

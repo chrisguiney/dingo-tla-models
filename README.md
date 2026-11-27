@@ -34,6 +34,9 @@ make models      # check every config, Bug ones expected to fail
 - [Chain selection](specs/chainselection/README.md): which peer the chain
   selector follows as peers deliver, roll back and close, with decisions
   published out of order and the node's switch handlers.
+- [Chain selection while catching up](specs/chainselection-catchup/README.md):
+  whether the peer-tip plausibility bound refuses an honest header when the
+  header chain leads the applied tip and a connection is re-intersected.
 - [Mempool relay](specs/mempool-relay/README.md): the relay consumer's
   cursor against every change to the pool, its wait for a new transaction,
   and the order of the mempool's locks.
