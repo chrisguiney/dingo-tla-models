@@ -81,6 +81,14 @@ make models      # check every config, Bug ones expected to fail
 - [Split point](specs/badgerutxo-split-point/README.md): one block too big
   for one Badger transaction, applied and rolled back in parts.
 
+### Ledger
+
+- [Ledger write path](specs/ledgerstate-write/README.md): block-apply
+  chunks, the two rollback paths and background writers against
+  `transactionEventMutex` and the database pool; post-commit order, event
+  order, tip publication and readers; today's code and the LedgerState
+  refactor's single writer.
+
 ## Tracking
 
 - [DRIFT.md](DRIFT.md): differences between Dingo and the reference, each

@@ -255,3 +255,16 @@ Plain-language definitions, with a Go comparison where one helps.
 : Tells TLC not to report a state with no next step as an error. Used when
   the model bounds its resources (connection ids, generations) and simply
   runs out of them.
+
+**Symmetry (`SYMMETRY Perms`, `Permutations(S)`)** (config, module TLC)
+: Tells TLC that renaming the elements of a set of model values (two
+  interchangeable workers, say) gives an equivalent state, so it checks one
+  state per family of renamings. `Permutations(S)` is every one-to-one map of
+  `S` onto itself. Not allowed with liveness properties.
+
+**Refinement**
+: One spec refines another when every behaviour of the first, seen through
+  a mapping of its variables onto the second's, is a behaviour of the second
+  (each step is a step of the second, or leaves the mapped variables
+  unchanged). Like a subtype: anything the second promises, the first
+  keeps.
