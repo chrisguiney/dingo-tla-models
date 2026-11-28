@@ -36,3 +36,4 @@ Local only. Never referenced from anything published.
 | (unpublished) | `fix/chainselection-catchup-ceiling` `2317e902a` | `chainselection-catchup` | `CatchUpPlausibility*` |
 | (unpublished) | `fix/chainselection-flap` `0e34ecb2f` | `chainselection` | `AntiFlapPin*` |
 | (unpublished) | `fix/chainselection-flap` `6867e5e5b` | `chainselection` | `AntiFlapPinFixed`, `AntiFlapPinTrustedStamp*` |
+| (unpublished) | `fix/chainsync-rollback-order` `9f2b6be5f` | `chainsync-rollback-glue` | `RollbackGlue*` |

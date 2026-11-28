@@ -15,6 +15,12 @@ Plain-language definitions, with a Go comparison where one helps.
 : One complete run of the system: a sequence of states from the initial state
   onwards. TLC checks every behavior.
 
+**Candidate (chain-sync)** (Cardano term)
+: The chain a peer is believed to be on, built from its `MsgRollForward` and
+  `MsgRollBackward` messages. Dingo stages each delivered header as a
+  candidate in chain selection and commits it once the ledger admits the
+  header. See [model `chainsync-rollback-glue`](../specs/chainsync-rollback-glue/README.md).
+
 **Config file (`.cfg`)**
 : Tells TLC which spec to check, which invariants to test, and what values to
   use for constants.
