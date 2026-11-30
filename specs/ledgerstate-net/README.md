@@ -144,6 +144,9 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `Detach` | a publisher blocked by a subscriber that waits for the publisher's own lock times out and detaches it (the bus's policy); FALSE waits forever |
 | `OwnerReadUnderFetch` | the replay reads the pipeline owner under BF (target) |
 | `MaxSwitch` | chain-switch events |
+| `TrackRace` | record `hist.race` (needed only by `OwnerReadOrdered`; TRUE in `CurrentPipelineRaceBug` and `TargetPipelineRead`) |
+| `MaxSend` | a peer's header deliveries are capped at this count (99 in the two-peer configs, never binding; 2 in the 3-peer configs) |
+| `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
 
@@ -371,51 +374,56 @@ TLC 2.19, `-workers auto`, through `heavy-run` with `-metadir` on its
 temporary directory. Net configs keep two peers; Intake configs use three
 connections with SYMMETRY.
 
-Net configs keep two peers: with three peers `Current` and `Target`
-(NB 2 or 3, one switch) passed 136-150 million states in 15 minutes
-without finishing; `Current3.cfg` and `Target3.cfg` (NB 2) are kept for a
-long run (not yet completed), and three-connection coverage that finished
-is in the Intake configs.
+Net configs keep two peers, except the 3-peer configs. The full
+`Current3.cfg` and `Target3.cfg` (NB 2, one switch, one empty answer) hit a
+2 h timeout at 625,032,369 and 677,982,368 distinct states with no
+violation, so they stay as documented long runs. `Current3Switch` and
+`Target3Switch` (one switch, no empty answer) and `Current3Empty` and
+`Target3Empty` (one empty answer, no switch) cover that space in their
+place, with `MaxSend = 2`; each finishes in under a minute. Three-connection
+coverage of the Intake sites is in the Intake configs.
 Intake splits its sites over configs (all-sites-at-once grew past 90
 million states): `Current`/`Target` (three chain-sync events, a switch, two
 closes, replay, invalidation, block-fetch side), `Sites` (S4, S8, S13, S9),
 `Reset` (S10, S11 with the S6 recovery it triggers, S12); `Order` checks
 the fixed lock pairs of every site once (a constant). Net rows were run
 before `ForkMismatch` was added (FALSE in all of them: no behaviour
-change) except `TargetAuditStayBug` and `TargetSwitchStay`.
+change) except `TargetAuditStayBug` and `TargetSwitchStay`. The Net rows
+below were re-run after the state-space reductions listed after the table;
+every verdict is unchanged.
 
 | Config | Result | Distinct states | Depth | Time |
 | --- | --- | --- | --- | --- |
-| `LedgerStateNetCurrent.cfg` | passes | 2,134,605 | 111 | 24s |
-| `LedgerStateNetCurrentClose.cfg` | passes | 684,423 | 63 | 7s |
-| `LedgerStateNetCurrentContGateBug.cfg` | **fails** `ContJoined` | 4,473 | 21 | 1s |
-| `LedgerStateNetCurrentJoinBug.cfg` | **fails** `CloseJoins` | 1,683 | 19 | 0s |
-| `LedgerStateNetCurrentLateTimerBug.cfg` | **fails** `NoTimerAfterClose` | 7,919 | 23 | 1s |
-| `LedgerStateNetCurrentPipelineRaceBug.cfg` | **fails** `OwnerReadOrdered` | 1,434 | 28 | 1s |
-| `LedgerStateNetCurrentPublishUnderLockBug.cfg` | **fails**: deadlock | 1,785 | 28 | 1s |
-| `LedgerStateNetCurrentResyncDeadlockBug.cfg` | **fails**: deadlock | 137,570 | 44 | 2s |
-| `LedgerStateNetCurrentResyncUnderLockBug.cfg` | **fails** `ResyncAttached` | 73,956 | 40 | 2s |
-| `LedgerStateNetCurrentRollback.cfg` | passes | 12,010,283 | 141 | 302s |
-| `LedgerStateNetCurrentSnapshotCycleBug.cfg` | **fails**: deadlock | 94,731 | 48 | 2s |
-| `LedgerStateNetLiveCurrent.cfg` | passes | 12,441 | 49 | 2s |
-| `LedgerStateNetLiveCurrentClose.cfg` | passes | 1,237,645 | 63 | 36s |
-| `LedgerStateNetLiveTarget.cfg` | passes | 13,637 | 57 | 2s |
-| `LedgerStateNetLiveTargetClose.cfg` | passes | 1,793,920 | 75 | 54s |
-| `LedgerStateNetTarget.cfg` | passes | 11,927,794 | 133 | 72s |
-| `LedgerStateNetTargetBusyBug.cfg` | **fails** `OneLiveRequest` | 1,025 | 27 | 1s |
-| `LedgerStateNetTargetClose.cfg` | passes | 4,586,950 | 85 | 24s |
+| `LedgerStateNetCurrent.cfg` | passes | 931,139 | 108 | 28s |
+| `LedgerStateNetCurrentClose.cfg` | passes | 273,590 | 59 | 6s |
+| `LedgerStateNetCurrentContGateBug.cfg` | **fails** `ContJoined` | 1,714 | 18 | 2s |
+| `LedgerStateNetCurrentJoinBug.cfg` | **fails** `CloseJoins` | 673 | 16 | 1s |
+| `LedgerStateNetCurrentLateTimerBug.cfg` | **fails** `NoTimerAfterClose` | 6,767 | 21 | 1s |
+| `LedgerStateNetCurrentPipelineRaceBug.cfg` | **fails** `OwnerReadOrdered` | 756 | 23 | 1s |
+| `LedgerStateNetCurrentPublishUnderLockBug.cfg` | **fails**: deadlock | 973 | 25 | 1s |
+| `LedgerStateNetCurrentResyncDeadlockBug.cfg` | **fails**: deadlock | 78,250 | 42 | 2s |
+| `LedgerStateNetCurrentResyncUnderLockBug.cfg` | **fails** `ResyncAttached` | 36,267 | 37 | 2s |
+| `LedgerStateNetCurrentRollback.cfg` | passes | 3,160,259 | 136 | 212s |
+| `LedgerStateNetCurrentSnapshotCycleBug.cfg` | **fails**: deadlock | 61,854 | 46 | 2s |
+| `LedgerStateNetLiveCurrent.cfg` | passes | 7,347 | 47 | 2s |
+| `LedgerStateNetLiveCurrentClose.cfg` | passes | 426,599 | 59 | 28s |
+| `LedgerStateNetLiveTarget.cfg` | passes | 10,207 | 54 | 3s |
+| `LedgerStateNetLiveTargetClose.cfg` | passes | 1,020,504 | 69 | 61s |
+| `LedgerStateNetTarget.cfg` | passes | 6,048,731 | 132 | 69s |
+| `LedgerStateNetTargetBusyBug.cfg` | **fails** `OneLiveRequest` | 771 | 24 | 1s |
+| `LedgerStateNetTargetClose.cfg` | passes | 2,941,689 | 81 | 36s |
 | `LedgerStateNetTargetHistoryWrapBug.cfg` | **fails** `LockOrder` | 4 | 4 | 1s |
-| `LedgerStateNetTargetLeafWrapBug.cfg` | **fails**: deadlock | 1,294 | 32 | 1s |
-| `LedgerStateNetTargetMithrilStayBug.cfg` | **fails**: deadlock | 97,587 | 48 | 1s |
-| `LedgerStateNetTargetNoCoalesceBug.cfg` | **fails** `ResyncCoalesced` | 1,273 | 26 | 1s |
-| `LedgerStateNetTargetPipelineRead.cfg` | passes | 6,819 | 57 | 1s |
-| `LedgerStateNetTargetReorderBug.cfg` | **fails** `HeadersInOrder` | 3,182 | 37 | 1s |
-| `LedgerStateNetTargetResyncInlineBug.cfg` | **fails** `ResyncAttached` | 6,690 | 46 | 1s |
-| `LedgerStateNetTargetRollback.cfg` | passes | 83,406,113 | 156 | 529s |
-| `LedgerStateNetTargetSnapshotCycleBug.cfg` | **fails**: deadlock | 99,970 | 48 | 2s |
-| `LedgerStateNetTargetSwitchStayOrderBug.cfg` | **fails** `LockOrder` | 31 | 10 | 1s |
-| `LedgerStateNetTargetTimerBug.cfg` | **fails** `NoTimerAfterClose` | 17,252 | 25 | 1s |
-| `LedgerStateNetTargetVerifyUnderFetchBug.cfg` | **fails**: deadlock | 108,992 | 49 | 2s |
+| `LedgerStateNetTargetLeafWrapBug.cfg` | **fails**: deadlock | 700 | 27 | 0s |
+| `LedgerStateNetTargetMithrilStayBug.cfg` | **fails**: deadlock | 79,671 | 47 | 2s |
+| `LedgerStateNetTargetNoCoalesceBug.cfg` | **fails** `ResyncCoalesced` | 960 | 23 | 1s |
+| `LedgerStateNetTargetPipelineRead.cfg` | passes | 5,104 | 54 | 2s |
+| `LedgerStateNetTargetReorderBug.cfg` | **fails** `HeadersInOrder` | 2,805 | 35 | 1s |
+| `LedgerStateNetTargetResyncInlineBug.cfg` | **fails** `ResyncAttached` | 5,199 | 42 | 1s |
+| `LedgerStateNetTargetRollback.cfg` | passes | 34,399,396 | 152 | 424s |
+| `LedgerStateNetTargetSnapshotCycleBug.cfg` | **fails**: deadlock | 77,065 | 47 | 2s |
+| `LedgerStateNetTargetSwitchStayOrderBug.cfg` | **fails** `LockOrder` | 28 | 12 | 0s |
+| `LedgerStateNetTargetTimerBug.cfg` | **fails** `NoTimerAfterClose` | 16,528 | 24 | 2s |
+| `LedgerStateNetTargetVerifyUnderFetchBug.cfg` | **fails**: deadlock | 84,115 | 48 | 2s |
 | `LedgerStateIntakeCurrent.cfg` | passes | 10,198,358 | 33 | 27s |
 | `LedgerStateIntakeCurrentClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 3,840 | 10 | 1s |
 | `LedgerStateIntakeCurrentDeferBug.cfg` | **fails** `SessionExclusive` | 9,657 | 9 | 1s |
@@ -429,12 +437,53 @@ change) except `TargetAuditStayBug` and `TargetSwitchStay`.
 | `LedgerStateIntakeTargetHoldBug.cfg` | **fails** `HoldDrains` | 1,969,210 | 15 | 4s |
 | `LedgerStateIntakeTargetReset.cfg` | passes | 7,086,060 | 33 | 19s |
 | `LedgerStateIntakeTargetSites.cfg` | passes | 10,209,614 | 30 | 28s |
-| `LedgerStateNetTargetResyncQueued.cfg` | passes | 62,161 | 84 | 1s |
-| `LedgerStateNetTargetAuditStayBug.cfg` | **fails**: deadlock | 66,455 | 40 | 1s |
-| `LedgerStateNetTargetSwitchStay.cfg` | passes | 34,235,270 | 132 | 180s |
+| `LedgerStateNetTargetResyncQueued.cfg` | passes | 50,545 | 82 | 1s |
+| `LedgerStateNetTargetAuditStayBug.cfg` | **fails**: deadlock | 44,947 | 37 | 2s |
+| `LedgerStateNetTargetSwitchStay.cfg` | passes | 9,324,468 | 124 | 78s |
+| `LedgerStateNetCurrentSwitch.cfg` | passes | 6,147,472 | 115 | 161s |
+| `LedgerStateNetTargetSwitch.cfg` | passes | 46,127,789 | 140 | 424s |
+| `LedgerStateNetCurrent3Switch.cfg` | passes | 871,264 | 88 | 12s |
+| `LedgerStateNetTarget3Switch.cfg` | passes | 1,611,399 | 96 | 17s |
+| `LedgerStateNetCurrent3Empty.cfg` | passes | 2,463,615 | 96 | 30s |
+| `LedgerStateNetTarget3Empty.cfg` | passes | 3,731,942 | 104 | 33s |
 | `LedgerStateIntakeCurrentOrder.cfg` | passes | 12 | 9 | 0s |
 | `LedgerStateIntakeTargetOrder.cfg` | passes | 12 | 9 | 1s |
 | `LedgerStateIntakeCurrentSites.cfg` | passes | 10,209,614 | 30 | 28s |
+
+### Coverage
+
+| Property | Configs |
+| --- | --- |
+| `LockOrder` with a chain switch | `CurrentSwitch`, `TargetSwitch` (new: two peers, one switch, one empty answer); `TargetSwitchStay` (the stay variant) |
+| `LockOrder` without a switch | every other target config; `TargetHistoryWrapBug` and `TargetSwitchStayOrderBug` fail it |
+| Three peers, one switch | `Current3Switch`, `Target3Switch` (`MaxSend = 2`, `MaxEmpty = 0`) |
+| Three peers, one empty answer and resync | `Current3Empty`, `Target3Empty` (`MaxSend = 2`, `MaxSwitch = 0`) |
+| Three peers, both | `Current3`, `Target3`: long runs, 2 h timeout without a violation |
+
+`LockOrder` is not checked in the 3-peer configs (`TrackEdges = FALSE`); the
+two-peer configs check it, and a third peer adds no lock.
+
+### State-space reductions
+
+Counts are distinct states of the two-peer configs, before and after all
+steps (the per-step gains are measured on the original counts).
+
+| Step | Change | Kind | Measured gain |
+| --- | --- | --- | --- |
+| R1 | `arg[p]` and `f.gen` reset when no longer read | exact | 1.8-2.7x: `Current` 2.13M to 1.19M, `CurrentRollback` 12.0M to 6.03M, `Target` 11.9M to 6.05M, `TargetRollback` 83.4M to 34.4M, `TargetSwitchStay` 34.2M to 12.9M |
+| R3 | `SwStart` and `CsRollback` merged with the CS acquisition | exact | 1.4x on `TargetSwitchStay` (12.9M to 9.32M); none on the rollback configs |
+| R2 | `hist.race` behind `TrackRace` | exact | 1.1-1.7x on current-mode configs with replays (`Current` 1.19M to 1.05M, `CurrentRollback` 6.03M to 3.53M); none in target mode |
+| R5 | `MaxSend` header-delivery cap | bounding | none on the existing configs (99 never binds; counts identical to the previous step); makes the 3-peer configs finite |
+| R4 | `BfBlock` skips `BfVerify` when `ApplyOn = FALSE` | exact | 1.1x on `Current` (1.05M to 0.93M) and `CurrentRollback` (3.53M to 3.16M); none where `ApplyOn = TRUE` |
+| R6 | the 3-peer configs split into `*3Switch` and `*3Empty`; two-peer `CurrentSwitch` and `TargetSwitch` added | bounding | the original `Current3` and `Target3` do not finish in 2 h; the four new configs finish in 12-33 s |
+| R8 | Intake `lastAct` behind `TrackLastAct` | exact | none measured: Intake counts are unchanged and they already finish in under a minute |
+
+Overall (R1-R4): `Current` 2.3x, `CurrentClose` 2.5x, `CurrentRollback` 3.8x,
+`Target` 2.0x, `TargetRollback` 2.4x, `TargetSwitchStay` 3.7x. Exact steps
+merge states that no action or invariant tells apart; bounding steps cover
+less than the unreduced configs and cannot make a `*Bug.cfg` pass. Every
+`*Bug.cfg` still fails on its named property, and the 8 deadlock states are
+the same two cycles (F-C1 and F-N1).
 
 Counts at a violation depend on worker timing (they vary between runs);
 every deadlock state was read and is the intended one (F-C1: the rollback

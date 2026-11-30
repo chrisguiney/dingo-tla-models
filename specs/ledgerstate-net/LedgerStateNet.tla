@@ -119,7 +119,9 @@ CONSTANTS
     Detach,               \* a publisher stalled on a full buffer detaches
     OwnerReadUnderFetch,  \* the replay reads the pipeline owner under BF
     MaxSwitch,            \* chain-switch events the selector may publish
-    ForkMismatch          \* a header that fits by number may not fit by hash
+    ForkMismatch,         \* a header that fits by number may not fit by hash
+    TrackRace,            \* record the owner race (OwnerReadOrdered needs it)
+    MaxSend               \* headers each peer may deliver in all (99: no bound)
 
 None == "none"
 
@@ -290,9 +292,10 @@ RsLeaves == {"HM", "RH", "BH", "PH", "RC"}
 \* In English: "Tearing the running batch down (watchdog, recovery): the
 \* tracked request is released and its late answers will be discarded."
 \* Literally: "TearDown(ff) is ff with the batch off, the pending blocks
-\* dropped, the batch peer's tracked count lowered by one and its discard
-\* count raised by one."
-TearDown(ff) == [ff EXCEPT !.on = FALSE, !.pb = <<>>,
+\* dropped, the generation reset (read only while a batch is on), the
+\* batch peer's tracked count lowered by one and its discard count raised
+\* by one."
+TearDown(ff) == [ff EXCEPT !.on = FALSE, !.pb = <<>>, !.gen = 0,
                            !.tracked[ff.peer] = @ - 1,
                            !.discard[ff.peer] = @ + 1]
 
@@ -380,16 +383,20 @@ LsReadable(s) == ~LsOn(s) \/ g.lw = None
 \* In English: "Move p on to nxt. Going to finish with nothing to publish,
 \* p releases every lock it holds and goes home in the same step: the
 \* release is the only thing the separate finish step would do, and no
-\* other goroutine can tell the two apart."
+\* other goroutine can tell the two apart. A goroutine at rest keeps no
+\* scratch record: every start writes the fields it reads, so a leftover
+\* record would only split states nothing can tell apart."
 \* Literally: "Leave(p, nxt): if nxt is "fin" and pend[p] is empty, every
-\* lock p holds becomes free, p leaves G's readers and pc[p] becomes
-\* Home(p); otherwise own and g are unchanged and pc[p] becomes nxt."
+\* lock p holds becomes free, p leaves G's readers, arg[p] becomes NoArg
+\* and pc[p] becomes Home(p); otherwise own, g and arg are unchanged and
+\* pc[p] becomes nxt."
 Leave(p, nxt) ==
     IF nxt = "fin" /\ pend[p] = <<>>
     THEN /\ own' = [l \in ExLocks |-> IF own[l] = p THEN None ELSE own[l]]
          /\ g' = [g EXCEPT !.r = @ \ {p}]
+         /\ arg' = [arg EXCEPT ![p] = NoArg]
          /\ pc' = [pc EXCEPT ![p] = Home(p)]
-    ELSE /\ UNCHANGED <<own, g>>
+    ELSE /\ UNCHANGED <<own, g, arg>>
          /\ pc' = [pc EXCEPT ![p] = nxt]
 
 \* In English: "Where a header handler goes once it has handled one header:
@@ -403,12 +410,16 @@ AfterHdr(p) == IF p \in {"rp", "iw"} /\ arg[p].rq # <<>> THEN "hn" ELSE "fin"
 \* The chain-sync subscriber [N1]
 
 \* In English: "Peer x delivers its next header; the subscriber starts on it."
-\* Literally: "CsHeader(x): cs is idle and x has a header left; x's sent
-\* count goes up, cs records the header (number, index, kind "d") and
+\* MaxSend bounds the headers a peer delivers in all, re-served ones
+\* included; it only disables steps, so it adds no behaviour, and it
+\* never binds at 99.
+\* Literally: "CsHeader(x): cs is idle, x has a header left and has sent
+\* fewer than MaxSend; x's sent count goes up, cs records the header (number, index, kind "d") and
 \* takes CS, which must be free (receiving the event and locking are one
 \* step: nothing else reads what cs received)."
 CsHeader(x) ==
-    /\ pc["cs"] = "idle" /\ h.next[x] <= NB /\ own["CS"] = None
+    /\ pc["cs"] = "idle" /\ h.next[x] <= NB /\ h.cnt[x] < MaxSend
+    /\ own["CS"] = None
     /\ h' = [h EXCEPT !.cnt[x] = @ + 1, !.next[x] = @ + 1]
     /\ arg' = [arg EXCEPT !["cs"] = [NoArg EXCEPT !.x = x, !.n = h.next[x],
                                      !.i = h.cnt[x] + 1]]
@@ -416,15 +427,20 @@ CsHeader(x) ==
     /\ pc' = [pc EXCEPT !["cs"] = "hc"]
     /\ UNCHANGED <<g, edges, f, t, c, bus, pend, closed, sig, hist>>
 
-\* In English: "Peer x rolls back the tip block; the subscriber starts on it."
-\* Literally: "CsRollback(x): cs is idle, a rollback is left and the chain
-\* is non-empty; cs records x and waits for CS."
+\* In English: "Peer x rolls back the tip block; the subscriber starts on it
+\* and takes CS in the same step, as CsHeader does: holding nothing while
+\* it waits, it cannot be part of a lock cycle, and its guards cannot turn
+\* false while it waits (only cs itself shortens the chain)."
+\* Literally: "CsRollback(x): cs is idle, a rollback is left, the chain is
+\* non-empty and CS is free; cs records x and takes CS."
 CsRollback(x) ==
     /\ pc["cs"] = "idle" /\ h.rb < MaxRollbacks /\ Len(c.chain) >= 1
+    /\ own["CS"] = None
     /\ h' = [h EXCEPT !.rb = @ + 1]
     /\ arg' = [arg EXCEPT !["cs"] = [NoArg EXCEPT !.x = x]]
-    /\ pc' = [pc EXCEPT !["cs"] = "r0"]
-    /\ UNCHANGED <<own, g, edges, f, t, c, bus, pend, closed, sig, hist>>
+    /\ own' = [own EXCEPT !["CS"] = "cs"]
+    /\ pc' = [pc EXCEPT !["cs"] = "rr"]
+    /\ UNCHANGED <<g, edges, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "Header admission [N2]: under BF, decide whether the header
 \* is buffered (its peer is not the pipeline owner and it does not fit the
@@ -446,8 +462,8 @@ Claim(p) ==
           ELSE /\ h' = [h EXCEPT !.owner = x]
                /\ edges' = AddE(EH(Held(p), {"BF"}))
                /\ pc' = [pc EXCEPT ![p] = "hg"]
-               /\ UNCHANGED <<own, g>>
-    /\ UNCHANGED <<arg, f, t, c, bus, pend, closed, sig, hist>>
+               /\ UNCHANGED <<own, g, arg>>
+    /\ UNCHANGED <<f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "Mutation (target): buffering takes the buffer leaf lock
 \* first and calls into fetch.Queue (BF) while holding it."
@@ -545,17 +561,17 @@ HdrRelease(p) ==
     /\ IF arg[p].ret = "adm" /\ Len(h.hq) >= MinBatch
        THEN /\ pc' = [pc EXCEPT ![p] = "hf"]
             /\ g' = [g EXCEPT !.r = @ \ {p}]
-            /\ UNCHANGED <<t, edges, own>>
+            /\ UNCHANGED <<t, edges, own, arg>>
        ELSE /\ IF AfterHdr(p) = "fin" /\ pend[p] = <<>>
                THEN Leave(p, "fin")
                ELSE /\ g' = [g EXCEPT !.r = @ \ {p}]
                     /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
-                    /\ UNCHANGED own
+                    /\ UNCHANGED <<own, arg>>
             /\ IF arg[p].ret = "adm"
                THEN /\ t' = [t EXCEPT !.fl = ~closed]
                     /\ edges' = AddE(EH(Held(p) \ {"G"}, {"FL"}))
                ELSE UNCHANGED <<t, edges>>
-    /\ UNCHANGED <<arg, h, f, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<h, f, c, bus, pend, closed, sig, hist>>
 
 \* In English: "Start block-fetch for the queued headers [chainsync.go:5453]:
 \* under BF, unless a batch runs or a continuation is pending."
@@ -583,8 +599,8 @@ HdrDone(p) ==
        THEN Leave(p, "fin")
        ELSE /\ own' = [own EXCEPT !["BF"] = None]
             /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
-            /\ UNCHANGED g
-    /\ UNCHANGED <<arg, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+            /\ UNCHANGED <<g, arg>>
+    /\ UNCHANGED <<edges, h, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "The next buffered header of a replay."
 \* Literally: "HdrNext(p): pc[p] = "hn"; the head <<i, n>> of the replay
@@ -670,15 +686,15 @@ RbPub(p) ==
 \* tracked count up, the watchdog armed (no fired generation is current),
 \* y's responses get every queued block followed by 0 (BatchDone) or, while
 \* empties remain, just 0, BF is released and p goes to "db" if it
-\* returns to a header handler, home if it holds nothing else and has
-\* nothing to publish, else to "fin"."
+\* returns to a header handler, home (with no scratch record) if it holds
+\* nothing else and has nothing to publish, else to "fin"."
 DBegin(p) ==
     /\ pc[p] = "d0"
     /\ edges' = AddE(EH(Held(p), {"FL", "RDY"}))
     /\ IF h.hq = <<>>
        THEN /\ t' = [t EXCEPT !.fl = FALSE]
             /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
-            /\ UNCHANGED <<own, f>>
+            /\ UNCHANGED <<own, f, arg>>
        ELSE LET y == arg[p].y
                 b == h.hq
                 full == [i \in 1..Len(b) + 1 |-> IF i <= Len(b) THEN b[i] ELSE 0]
@@ -694,7 +710,9 @@ DBegin(p) ==
                         CASE arg[p].ret = "hdn" -> "db"
                           [] pend[p] = <<>> /\ Held(p) = {"BF"} -> Home(p)
                           [] OTHER -> "fin"]
-    /\ UNCHANGED <<arg, g, h, c, bus, pend, closed, sig, hist>>
+               /\ arg' = IF pc'[p] = Home(p) THEN [arg EXCEPT ![p] = NoArg]
+                         ELSE arg
+    /\ UNCHANGED <<g, h, c, bus, pend, closed, sig, hist>>
 
 \* In English: "A header handler, still holding CS, takes BF again to bind
 \* the request ID and returns. A worker holding nothing else would only
@@ -802,7 +820,7 @@ BfDiscard ==
        /\ f.discard[x] > 0
        /\ f' = IF arg["bf"].n = 0 THEN [f EXCEPT !.discard[x] = @ - 1] ELSE f
     /\ Leave("bf", "fin")
-    /\ UNCHANGED <<arg, edges, h, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<edges, h, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "An answer for no running batch is ignored (a BatchDone still
 \* releases its tracked request)."
@@ -815,14 +833,17 @@ BfStale ==
        /\ f' = IF arg["bf"].n = 0 /\ f.tracked[x] > 0
                THEN [f EXCEPT !.tracked[x] = @ - 1] ELSE f
     /\ Leave("bf", "fin")
-    /\ UNCHANGED <<arg, edges, h, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<edges, h, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "A block for the running batch: verify it with BF released
 \* (or, as a mutation, with BF held)."
 \* Literally: "BfBlock: pc[bf] = "b2", no discard for x, the answer is a
 \* block, the batch is on for x and a ledger field is readable (the Mithril
 \* coverage check, chainsync.go:7031 -> 534, reads under ls.RLock); with
-\* VerifyUnderFetch bf goes to "bvx", else releases BF and goes to "bv"."
+\* VerifyUnderFetch bf goes to "bvx", else releases BF and goes to "bv".
+\* Without the apply loop nobody ever waits for G for write, so BfVerify
+\* could never wait and records no pair (bf holds nothing there): bf goes
+\* straight to "b3"."
 BfBlock ==
     /\ pc["bf"] = "b2"
     /\ LET x == arg["bf"].x IN
@@ -833,7 +854,7 @@ BfBlock ==
        THEN /\ pc' = [pc EXCEPT !["bf"] = "bvx"]
             /\ UNCHANGED own
        ELSE /\ own' = [own EXCEPT !["BF"] = None]
-            /\ pc' = [pc EXCEPT !["bf"] = "bv"]
+            /\ pc' = [pc EXCEPT !["bf"] = IF ApplyOn THEN "bv" ELSE "b3"]
     /\ UNCHANGED <<arg, g, h, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "Header verification's stable-context check takes G for read
@@ -857,22 +878,24 @@ BfVerifyHeld ==
 \* chain."
 \* Literally: "BfQueue: pc[bf] = "b3" and BF free; bf takes BF, appends
 \* the block to pb if the batch is on for x with no discard, releases BF
-\* and is idle (one step: nothing else happens under BF). BfQueueHeld: at "bvq" the same without taking BF."
+\* and is idle with no scratch record (one step: nothing else happens
+\* under BF). BfQueueHeld: at "bvq" the same without taking BF."
 BfQueue ==
     /\ pc["bf"] = "b3" /\ own["BF"] = None
     /\ edges' = AddE(EH(Held("bf"), {"BF"}))
     /\ LET x == arg["bf"].x IN
        f' = IF f.on /\ f.peer = x /\ f.discard[x] = 0
             THEN [f EXCEPT !.pb = Append(@, arg["bf"].n)] ELSE f
+    /\ arg' = [arg EXCEPT !["bf"] = NoArg]
     /\ pc' = [pc EXCEPT !["bf"] = "idle"]
-    /\ UNCHANGED <<arg, own, g, h, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<own, g, h, t, c, bus, pend, closed, sig, hist>>
 BfQueueHeld ==
     /\ pc["bf"] = "bvq"
     /\ LET x == arg["bf"].x IN
        f' = IF f.on /\ f.peer = x THEN [f EXCEPT !.pb = Append(@, arg["bf"].n)]
             ELSE f
     /\ Leave("bf", "fin")
-    /\ UNCHANGED <<arg, edges, h, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<edges, h, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "BatchDone for the running batch: release its request, stop
 \* the watchdog, add the queued blocks to the chain and end the batch. Then
@@ -892,7 +915,8 @@ BfDone ==
     /\ pc["bf"] = "b2"
     /\ LET x == arg["bf"].x
            r == Fl(c.chain, h.hq, f.pb, f.gen = c.gen)
-           f1 == [f EXCEPT !.on = FALSE, !.pb = <<>>, !.tracked[x] = @ - 1]
+           f1 == [f EXCEPT !.on = FALSE, !.pb = <<>>, !.gen = 0,
+                           !.tracked[x] = @ - 1]
            cand == {y \in Peers : h.buf[y] # <<>>}
        IN /\ f.discard[x] = 0 /\ arg["bf"].n = 0 /\ f.on /\ f.peer = x
           /\ r[3] = 0 \/ LsReadable("audit")
@@ -1026,7 +1050,11 @@ FlRun(p) ==
 \* In English: "Take CS; replay only with no pipeline owner, no queued
 \* headers, not closed and something buffered for the chosen peer: take the
 \* whole buffer under BH and handle it in order (reversed as a mutation)."
-\* Literally: "RpStart(p): pc[p] = "rp0", CS and BH free; p takes CS. If
+\* The race flag is written only when TrackRace: nothing but
+\* OwnerReadOrdered reads it, and a flag nobody checks doubles the states
+\* after every replay started while BF is held.
+\* Literally: "RpStart(p): pc[p] = "rp0", CS and BH free; p takes CS (and,
+\* with TrackRace, the race is recorded if BF is held by another). If
 \* closed, an owner is set, headers are queued or x's buffer is empty, p
 \* finishes; otherwise x's buffer is emptied, its first entry becomes the
 \* current header (kind "r") with the rest queued, and p goes to "hc"."
@@ -1034,7 +1062,10 @@ RpStart(p) ==
     /\ pc[p] = "rp0" /\ own["CS"] = None /\ own["BH"] = None
     /\ OwnerReadUnderFetch => own["BF"] = None
     /\ own' = [own EXCEPT !["CS"] = p]
-    /\ hist' = [hist EXCEPT !.race = @ \/ (~closed /\ ~OwnerReadUnderFetch /\ own["BF"] # None)]
+    /\ hist' = IF TrackRace
+               THEN [hist EXCEPT !.race =
+                       @ \/ (~closed /\ ~OwnerReadUnderFetch /\ own["BF"] # None)]
+               ELSE hist
     /\ LET x == arg[p].x
            b0 == h.buf[x]
            b == IF ReplayNewestFirst THEN Rev(b0) ELSE b0
@@ -1093,15 +1124,18 @@ FwLoop ==
 \* The chain-switch subscriber [S2: handleChainSwitchEvent chainsync.go:1387]
 
 \* In English: "chainselection publishes a switch to peer y (bounded); the
-\* ledger's subscriber goroutine starts on it."
-\* Literally: "SwStart(y): sw is idle and switches remain; the count goes
-\* up, sw records y and goes to "sw1" to wait for CS."
+\* ledger's subscriber goroutine starts on it and takes CS (1405) in the
+\* same step: it holds nothing while it waits, and only Close's idle
+\* check reads where it is, which sees the event as not yet published."
+\* Literally: "SwStart(y): sw is idle, switches remain and CS is free; the
+\* count goes up, sw records y, takes CS and goes to "sw2"."
 SwStart(y) ==
-    /\ pc["sw"] = "idle" /\ h.sw < MaxSwitch
+    /\ pc["sw"] = "idle" /\ h.sw < MaxSwitch /\ own["CS"] = None
     /\ h' = [h EXCEPT !.sw = @ + 1]
     /\ arg' = [arg EXCEPT !["sw"] = [NoArg EXCEPT !.x = y]]
-    /\ pc' = [pc EXCEPT !["sw"] = "sw1"]
-    /\ UNCHANGED <<own, g, edges, f, t, c, bus, pend, closed, sig, hist>>
+    /\ own' = [own EXCEPT !["CS"] = "sw"]
+    /\ pc' = [pc EXCEPT !["sw"] = "sw2"]
+    /\ UNCHANGED <<g, edges, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "With CS (1405) and BF (1413) held: hand the header pipeline
 \* to y (handoffPipelineOnSwitchLocked 1889): a stale owner's queued
@@ -1144,11 +1178,10 @@ SwRun ==
     /\ UNCHANGED <<g, f, t, c, bus, pend, closed, hist>>
 
 \* In English: "The steps only the chain-switch subscriber takes."
-\* Literally: "SwStep is SwStart for some peer, taking CS at "sw1", BF at
-\* "sw2", or SwRun."
+\* Literally: "SwStep is SwStart for some peer, taking BF at "sw2", or
+\* SwRun."
 SwStep ==
     \/ \E y \in Peers : SwStart(y)
-    \/ Acquire("sw", "CS", "sw1", "sw2")
     \/ Acquire("sw", "BF", "sw2", "sw3")
     \/ SwRun
 
@@ -1252,7 +1285,8 @@ ApExit ==
 \* Literally: "Finish(p): pc[p] = "fin". If PublishUnderLock, p holds some
 \* lock and has events queued, p goes to "pubL"; otherwise every lock p
 \* holds is released and p goes to "pub" if it has events queued, else
-\* home."
+\* home. Either way arg[p] becomes NoArg: from "fin" on nothing reads it
+\* (publishing reads pend[p] only)."
 Finish(p) ==
     /\ pc[p] = "fin"
     /\ IF PublishUnderLock /\ pend[p] # <<>> /\ Held(p) # {}
@@ -1261,7 +1295,8 @@ Finish(p) ==
        ELSE /\ own' = [l \in ExLocks |-> IF own[l] = p THEN None ELSE own[l]]
             /\ g' = [g EXCEPT !.r = @ \ {p}]
             /\ pc' = [pc EXCEPT ![p] = IF pend[p] = <<>> THEN Home(p) ELSE "pub"]
-    /\ UNCHANGED <<arg, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+    /\ arg' = [arg EXCEPT ![p] = NoArg]
+    /\ UNCHANGED <<edges, h, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "Publish p's next queued resync event to the resync
 \* subscriber: into its buffer if there is room, or with BusCap = 0 (a full
@@ -1448,7 +1483,7 @@ Step(p) ==
     \/ Claim(p) \/ ClaimLeafA(p) \/ ClaimLeafB(p)
     \/ PinAdd(p) \/ PinFork(p) \/ Mismatch(p) \/ HdrRelease(p) \/ HdrFetch(p)
     \/ HdrDone(p) \/ HdrNext(p)
-    \/ Acquire(p, "CS", "r0", "rr") \/ Acquire(p, "RB", "rr", "rg")
+    \/ Acquire(p, "RB", "rr", "rg")
     \/ Acquire(p, "GA", "rg", "r1") \/ RbPub(p)
     \/ Acquire(p, "BF", "r1", "r2")
     \/ Acquire(p, "W", "r2", "r3") \/ RbChain(p) \/ RbQueue(p)

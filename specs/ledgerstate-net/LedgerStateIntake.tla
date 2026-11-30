@@ -73,7 +73,8 @@ CONSTANTS
     CandChecksLive,   \* fix: S9 drops a candidate whose connection closed
     ForgetOnClose,    \* TRUE as in Dingo; FALSE drops S3's session cleanup
     DeferStreaming,   \* mutation: defer an opening rollback while streaming
-    TrackEdges        \* record the lock order graph (LockOrder needs it)
+    TrackEdges,       \* record the lock order graph (LockOrder needs it)
+    TrackLastAct      \* record lastActiveConnId (only NoResidue reads it)
 
 None == "none"
 IsTarget == Mode = "target"
@@ -326,7 +327,10 @@ CsRollback(x) ==
 CsHeader(x) ==
     /\ sess' = [sess EXCEPT ![x] = TRUE]
     /\ orb' = [orb EXCEPT ![x] = FALSE]
-    /\ lastAct' = x   \* the active connection is abstracted to the sender
+    \* The active connection is abstracted to the sender. It is log-only:
+    \* no step reads it, only NoResidue, so configs that do not check
+    \* NoResidue leave it unset rather than split states on it.
+    /\ lastAct' = IF TrackLastAct THEN x ELSE lastAct
     /\ fresh' = [fresh EXCEPT ![x] = FALSE]
     /\ \/ /\ owner \notin {None, x}
           /\ buf' = [buf EXCEPT ![x] = TRUE]
