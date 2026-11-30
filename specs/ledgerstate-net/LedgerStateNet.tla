@@ -9,8 +9,9 @@
 (* own (UNSOURCED for every rule below); the rules are read from the Go    *)
 (* code at 9c3aae104. Which local batch a block-fetch answer belongs to    *)
 (* (shadow peers, the pipelined "next" request, the discard latch) is      *)
-(* modelled in specs/blockfetch-client; this model keeps one request at a *)
-(* time and checks the locks around it.                                    *)
+(* modelled in specs/blockfetch-client; this model keeps one live         *)
+(* request at a time (and, when StartOver > 0, the torn-down requests a   *)
+(* fork restart leaves in the table) and checks the locks around it.      *)
 (*                                                                         *)
 (* Dingo (9c3aae104), ledger/:                                             *)
 (*   [N1] chainsync.go:363 handleEventChainsync: the chain-sync subscriber *)
@@ -70,6 +71,17 @@
 (*        publishSnapshotsLocked takes G for write, outside W (the apply  *)
 (*        loop commits first, then publishes, state.go:8710 and 8896).    *)
 (*        sync.RWMutex: a pending writer blocks new readers.              *)
+(*   [N15] chainsync.go:7053 restartQueuedBlockfetchAfterForkLocked       *)
+(*        (refactor head 283d83ffd), from tryResolveForkPinned 6635       *)
+(*        under CS: a batch on another connection is left running; one    *)
+(*        on the same connection is torn down with its request still in   *)
+(*        the table (latch armed, Ready closed, no Release); then it      *)
+(*        dispatches with no Busy or Continuing check. The dispatch       *)
+(*        (startQueuedBlockfetchLockedWithWaitSignal 7496) first waits,   *)
+(*        BF released, until the connection's table entries drain         *)
+(*        (waitForBlockfetchRequestLockedWithSignal 10629, bounded by     *)
+(*        blockfetchBusyTimeout), and only then assigns Ready (7530,      *)
+(*        not Reopen). Modelled only when StartOver > 0.                  *)
 (*   [N14] state.go:3573 Close: closed, stop the flush timer, BF          *)
 (*        (discard fork candidate), stop the apply loop, close the CONT   *)
 (*        gate and wait for continuations, unsubscribe the chain-sync and *)
@@ -121,7 +133,11 @@ CONSTANTS
     MaxSwitch,            \* chain-switch events the selector may publish
     ForkMismatch,         \* a header that fits by number may not fit by hash
     TrackRace,            \* record the owner race (OwnerReadOrdered needs it)
-    MaxSend               \* headers each peer may deliver in all (99: no bound)
+    MaxSend,              \* headers each peer may deliver in all (99: no bound)
+    StartOver,            \* same-connection fork restarts allowed (0: none)
+    Reserve               \* "none" as today; "restart": a fork restart
+                          \* defers to a pending continuation; "full": also
+                          \* a dispatch waiting for its drain counts as busy
 
 None == "none"
 
@@ -307,6 +323,20 @@ TearDown(ff) == [ff EXCEPT !.on = FALSE, !.pb = <<>>, !.gen = 0,
 Owner == IF f.on \/ h.hq # <<>>
          THEN (IF h.owner # None THEN h.owner ELSE f.peer) ELSE None
 
+\* In English: "fetch.Queue.Busy: a batch is in flight or a continuation is
+\* pending; with the reservation fix, also a dispatch waiting for its
+\* connection to drain (f.rsv is only ever set when Reserve = "full")."
+\* Literally: "Busy is f.on or f.cont or f.rsv."
+Busy == f.on \/ f.cont \/ f.rsv
+
+\* In English: "A dispatch to y must first wait for y's earlier requests to
+\* leave the request table [N15]: one a fork restart tore down but did not
+\* release, or (only modelled when StartOver > 0, so earlier configs keep
+\* their state space) one still live on y."
+\* Literally: "Drain(y) is: y's held count is positive, or StartOver > 0
+\* and y's tracked count is positive."
+Drain(y) == f.held[y] > 0 \/ (StartOver > 0 /\ f.tracked[y] > 0)
+
 -----------------------------------------------------------------------------
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -317,11 +347,11 @@ Init ==
     /\ h = [cnt |-> [x \in Peers |-> 0], next |-> [x \in Peers |-> 1],
             last |-> [x \in Peers |-> [d |-> 0, r |-> 0]],
             buf |-> [x \in Peers |-> <<>>], owner |-> None, hq |-> <<>>,
-            rb |-> 0, sw |-> 0]
+            rb |-> 0, sw |-> 0, fr |-> 0]
     /\ f = [on |-> FALSE, peer |-> None, gen |-> 0,
             tracked |-> [x \in Peers |-> 0], discard |-> [x \in Peers |-> 0],
             net |-> [x \in Peers |-> <<>>], pb |-> <<>>, cont |-> FALSE,
-            empties |-> 0]
+            empties |-> 0, held |-> [x \in Peers |-> 0], rsv |-> FALSE]
     /\ t = [wd |-> FALSE, fresh |-> FALSE, fl |-> FALSE, fires |-> 0]
     /\ c = [chain |-> <<>>, applied |-> 0, gen |-> 0, commits |-> 0]
     /\ bus = [q |-> <<>>, win |-> [x \in Peers |-> FALSE],
@@ -332,7 +362,7 @@ Init ==
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
-               race |-> FALSE]
+               race |-> FALSE, over |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* Taking and releasing locks held across steps.
@@ -582,13 +612,63 @@ HdrRelease(p) ==
 HdrFetch(p) ==
     /\ pc[p] = "hf" /\ own["BF"] = None
     /\ edges' = AddE(EH(Held(p), {"BF"}))
-    /\ IF BusyCheck /\ (f.on \/ f.cont)
+    /\ IF BusyCheck /\ Busy
        THEN /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
             /\ UNCHANGED <<own, arg>>
        ELSE /\ own' = [own EXCEPT !["BF"] = p]
             /\ arg' = [arg EXCEPT ![p].y = arg[p].x, ![p].ret = "hdn"]
             /\ pc' = [pc EXCEPT ![p] = "d0"]
     /\ UNCHANGED <<g, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "A fork that extends from the current tip [N15]: the one
+\* honest chain cannot tell a fork path from the queue, so an admitted
+\* header may instead resolve as one (at most StartOver times). The pin is
+\* released first. A batch on another peer is left running. One on this
+\* peer is torn down: its received blocks are flushed to the chain, its
+\* request stays in the table (held) with the discard latch armed, and the
+\* watchdog is stopped. Then it dispatches to this peer with no Busy check
+\* -- unless a reservation fix makes it defer to a pending continuation or
+\* waiting dispatch, which then fetches the queue."
+\* Literally: "HdrRestart(p): StartOver > h.fr, pc[p] = "hr" with ret
+\* "adm", BF free, and no batch on for a peer other than x; the restart
+\* count goes up and the pair for BF is recorded. If Reserve is not "none"
+\* and a continuation or reservation is pending, p moves on as HdrRelease
+\* does without arming the flush timer. Otherwise p leaves G's readers and
+\* takes BF; a batch on for x is flushed as Fl does and torn down with x's
+\* request moved from tracked to held and one more discard, the watchdog
+\* disarmed; and p dispatches to x returning to "hdn"."
+HdrRestart(p) ==
+    /\ StartOver > h.fr /\ pc[p] = "hr" /\ arg[p].ret = "adm"
+    /\ own["BF"] = None
+    /\ LET x == arg[p].x
+           r == Fl(c.chain, h.hq, f.pb, f.gen = c.gen)
+       IN /\ ~(f.on /\ f.peer # x)
+          /\ edges' = AddE(EH(Held(p) \ {"G"}, {"BF"}))
+          /\ IF Reserve # "none" /\ (f.cont \/ f.rsv)
+             THEN /\ h' = [h EXCEPT !.fr = @ + 1]
+                  /\ IF AfterHdr(p) = "fin" /\ pend[p] = <<>>
+                     THEN Leave(p, "fin")
+                     ELSE /\ g' = [g EXCEPT !.r = @ \ {p}]
+                          /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
+                          /\ UNCHANGED <<own, arg>>
+                  /\ UNCHANGED <<f, t, c>>
+             ELSE /\ g' = [g EXCEPT !.r = @ \ {p}]
+                  /\ own' = [own EXCEPT !["BF"] = p]
+                  /\ arg' = [arg EXCEPT ![p].y = x, ![p].ret = "hdn"]
+                  /\ pc' = [pc EXCEPT ![p] = "d0"]
+                  /\ IF f.on
+                     THEN /\ r[3] = 0 \/ LsReadable("audit")
+                          /\ c' = [c EXCEPT !.chain = r[1]]
+                          /\ h' = [h EXCEPT !.fr = @ + 1, !.hq = r[2]]
+                          /\ f' = [f EXCEPT !.on = FALSE, !.pb = <<>>,
+                                             !.gen = 0,
+                                             !.tracked[x] = @ - 1,
+                                             !.held[x] = @ + 1,
+                                             !.discard[x] = @ + 1]
+                          /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = FALSE]
+                     ELSE /\ h' = [h EXCEPT !.fr = @ + 1]
+                          /\ UNCHANGED <<f, t, c>>
+    /\ UNCHANGED <<bus, pend, closed, sig, hist>>
 
 \* In English: "Back from a dispatch started by a header: release BF."
 \* Literally: "HdrDone(p): at "hdn" holding BF, p releases BF and moves on
@@ -687,20 +767,27 @@ RbPub(p) ==
 \* y's responses get every queued block followed by 0 (BatchDone) or, while
 \* empties remain, just 0, BF is released and p goes to "db" if it
 \* returns to a header handler, home (with no scratch record) if it holds
-\* nothing else and has nothing to publish, else to "fin"."
+\* nothing else and has nothing to publish, else to "fin". Only when y has
+\* nothing left to drain (DWait otherwise). The begin records whether a
+\* batch was already on: nothing re-checks that after the drain wait
+\* [N15], and Ready is assigned, not reopened. Either outcome ends a
+\* reservation."
 DBegin(p) ==
-    /\ pc[p] = "d0"
+    /\ pc[p] = "d0" /\ ~Drain(arg[p].y)
     /\ edges' = AddE(EH(Held(p), {"FL", "RDY"}))
     /\ IF h.hq = <<>>
        THEN /\ t' = [t EXCEPT !.fl = FALSE]
+            /\ f' = [f EXCEPT !.rsv = FALSE]
             /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
-            /\ UNCHANGED <<own, f, arg>>
+            /\ UNCHANGED <<own, arg, hist>>
        ELSE LET y == arg[p].y
                 b == h.hq
                 full == [i \in 1..Len(b) + 1 |-> IF i <= Len(b) THEN b[i] ELSE 0]
                 f1 == [f EXCEPT !.on = TRUE, !.peer = y, !.gen = c.gen,
-                                !.pb = <<>>, !.tracked[y] = @ + 1]
-            IN /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
+                                !.pb = <<>>, !.tracked[y] = @ + 1,
+                                !.rsv = FALSE]
+            IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on]
+               /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
                   \/ /\ f.empties < MaxEmpty
                      /\ f' = [f1 EXCEPT !.net[y] = Append(@, 0),
                                         !.empties = @ + 1]
@@ -712,7 +799,55 @@ DBegin(p) ==
                           [] OTHER -> "fin"]
                /\ arg' = IF pc'[p] = Home(p) THEN [arg EXCEPT ![p] = NoArg]
                          ELSE arg
-    /\ UNCHANGED <<g, h, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<g, h, c, bus, pend, closed, sig>>
+
+\* In English: "The drain wait [N15]: y still has a request in the table,
+\* so the flush timer is stopped and BF released until it drains. Busy
+\* stays false meanwhile, unless the reservation fix marks the wait."
+\* Literally: "DWait(p): pc[p] = "d0" and Drain(y); the flush timer is
+\* stopped and the pair for FL recorded, BF is released, the reservation is
+\* set if Reserve is "full", and p goes to "dw"."
+DWait(p) ==
+    /\ pc[p] = "d0" /\ Drain(arg[p].y)
+    /\ edges' = AddE(EH(Held(p), {"FL"}))
+    /\ t' = [t EXCEPT !.fl = FALSE]
+    /\ own' = [own EXCEPT !["BF"] = None]
+    /\ f' = [f EXCEPT !.rsv = (Reserve = "full")]
+    /\ pc' = [pc EXCEPT ![p] = "dw"]
+    /\ UNCHANGED <<arg, g, h, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The drained connection wakes the waiter, which takes BF
+\* again and re-checks from the top of the dispatch (the loop in
+\* waitForBlockfetchRequestLockedWithSignal); nothing else is re-checked."
+\* Literally: "DWake(p): pc[p] = "dw", y has nothing to drain and BF is
+\* free; p takes BF, the pair is recorded and p goes back to "d0"."
+DWake(p) ==
+    /\ pc[p] = "dw" /\ ~Drain(arg[p].y) /\ own["BF"] = None
+    /\ own' = [own EXCEPT !["BF"] = p]
+    /\ edges' = AddE(EH(Held(p), {"BF"}))
+    /\ pc' = [pc EXCEPT ![p] = "d0"]
+    /\ UNCHANGED <<arg, g, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The drain wait times out (blockfetchBusyTimeout, 30 s;
+\* bounded with the watchdog's firings): the dispatch fails and every
+\* caller retries on another connection (the continuation's
+\* selectRetryBlockfetchConn, the restart's active connection, the
+\* header path's fallback, the watchdog's next connection). The request
+\* that did not drain stays in the table. With no other connection the
+\* code drops the queue and resyncs; every config has two peers or more,
+\* so that branch is left out."
+\* Literally: "DTimeout(p): pc[p] = "dw", BF free, firings remain and some
+\* peer r differs from y; p takes BF, one firing is used, and p dispatches
+\* to such an r from "d0"."
+DTimeout(p) ==
+    /\ pc[p] = "dw" /\ own["BF"] = None /\ t.fires < MaxTimeouts
+    /\ \E r \in Peers \ {arg[p].y} :
+         arg' = [arg EXCEPT ![p].y = r]
+    /\ own' = [own EXCEPT !["BF"] = p]
+    /\ edges' = AddE(EH(Held(p), {"BF"}))
+    /\ t' = [t EXCEPT !.fires = @ + 1]
+    /\ pc' = [pc EXCEPT ![p] = "d0"]
+    /\ UNCHANGED <<g, h, f, c, bus, pend, closed, sig, hist>>
 
 \* In English: "A header handler, still holding CS, takes BF again to bind
 \* the request ID and returns. A worker holding nothing else would only
@@ -811,14 +946,23 @@ BfTake(x) ==
     /\ UNCHANGED <<g, edges, h, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "An answer of a torn-down request is ignored; its BatchDone
-\* uses up one discard."
+\* uses up one discard and, for a request a fork restart left in the
+\* table, removes it there (CompleteFor), which ends a drain wait. Answers
+\* on one connection arrive in send order, so the oldest torn-down
+\* request's BatchDone comes first; the model takes a held one first,
+\* which only matters if a watchdog teardown and a fork restart leave
+\* requests on the same peer at once."
 \* Literally: "BfDiscard: pc[bf] = "b2" and x's discard count is positive;
-\* on BatchDone (0) the count goes down; bf finishes."
+\* on BatchDone (0) the count goes down, and so does x's held count if
+\* positive; bf finishes."
 BfDiscard ==
     /\ pc["bf"] = "b2"
     /\ LET x == arg["bf"].x IN
        /\ f.discard[x] > 0
-       /\ f' = IF arg["bf"].n = 0 THEN [f EXCEPT !.discard[x] = @ - 1] ELSE f
+       /\ f' = IF arg["bf"].n = 0
+               THEN [f EXCEPT !.discard[x] = @ - 1,
+                              !.held[x] = IF @ > 0 THEN @ - 1 ELSE 0]
+               ELSE f
     /\ Leave("bf", "fin")
     /\ UNCHANGED <<edges, h, t, c, bus, pend, closed, sig, hist>>
 
@@ -1038,7 +1182,7 @@ WdRun(p) ==
 FlRun(p) ==
     /\ pc[p] = "f2"
     /\ edges' = AddE(EH(Held(p), {"FL"}) \cup ContE(p))
-    /\ IF closed \/ (BusyCheck /\ (f.on \/ f.cont)) \/ h.hq = <<>>
+    /\ IF closed \/ (BusyCheck /\ Busy) \/ h.hq = <<>>
        THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
             /\ UNCHANGED <<f, sig, hist>>
        ELSE ContStart(p, f, "fin")
@@ -1487,7 +1631,8 @@ Step(p) ==
     \/ Acquire(p, "GA", "rg", "r1") \/ RbPub(p)
     \/ Acquire(p, "BF", "r1", "r2")
     \/ Acquire(p, "W", "r2", "r3") \/ RbChain(p) \/ RbQueue(p)
-    \/ DBegin(p) \/ DBind(p)
+    \/ DBegin(p) \/ DBind(p) \/ DWait(p) \/ DWake(p) \/ DTimeout(p)
+    \/ HdrRestart(p)
     \/ ContSpawn(p) \/ ContRun(p)
     \/ WdRun(p)
     \/ Acquire(p, "CS", "f0", "f1") \/ Acquire(p, "BF", "f1", "f2")
@@ -1545,6 +1690,7 @@ TypeOK ==
     /\ own \in [ExLocks -> Procs \cup {None}]
     /\ g.r \subseteq Procs /\ g.q \subseteq Procs
     /\ \A x \in Peers : f.tracked[x] \in Nat /\ f.discard[x] \in Nat
+    /\ \A x \in Peers : f.held[x] \in Nat
 
 \* In English: "Headers accepted per peer in order: a peer's headers handled
 \* directly are handled in delivery order, and so are those handled from
@@ -1573,6 +1719,12 @@ OneLiveRequest ==
     /\ Cardinality({x \in Peers : f.tracked[x] > 0}) <= 1
     /\ \A x \in Peers : f.tracked[x] <= 1
     /\ \A x \in Peers : f.tracked[x] > 0 => f.on /\ f.peer = x
+
+\* In English: "A batch begins only when none is live: no dispatch assigns
+\* the ready channel and the request over a running batch, orphaning them
+\* [F-N6]."
+\* Literally: "NoStartOverLive: hist.over is FALSE."
+NoStartOverLive == ~hist.over
 
 \* In English: "Resync requests coalesce: per peer, at most one publication
 \* per coalescing window."

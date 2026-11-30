@@ -12,7 +12,9 @@ Dingo source: base `9c3aae104` (worktree `ledgerstate-baseline`). Plan:
 own locking; every rule here is UNSOURCED against cardano-node and read from
 the Go code. Which batch a block-fetch answer belongs to (shadow peer,
 pipelined "next" request, discard latch, release by ID) is
-`specs/blockfetch-client`'s subject; this model keeps one request at a time.
+`specs/blockfetch-client`'s subject; this model keeps one live request at a
+time, plus, in the start-over configs, the torn-down requests a fork restart
+leaves in the table (section "Start over a live batch (M-N6)").
 Lock vocabulary follows `specs/ledgerstate-write`: intake (`chainsyncMutex`),
 gather (`blockPipelineGatherMutex`), fetch (`chainsyncBlockfetchMutex`),
 writer (`transactionEventMutex`), `ls` (the embedded RWMutex).
@@ -115,6 +117,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | G pin across BF on a mismatch (5069, 5302) | `PinAdd` .. `HdrRelease`, `Mismatch` | kept: G ranks between intake and fetch |
 | BH, PH, HM, RH, RC | leaf pairs in `Claim`, `PinAdd`, `Mismatch`, `RsLeaves` | one leaf lock per intake sub-type; PH released before FN (`HistE`) |
 | dispatch (7798): BF, RequestRange with BF released, BF again | `DBegin`, `DBind` | `fetch.Queue` request table; same shape |
+| drain wait before the dispatch, BF released (refactor head `startQueuedBlockfetchLockedWithWaitSignal`, `waitForBlockfetchRequestLockedWithSignal`); same-connection fork restart (`restartQueuedBlockfetchAfterForkLocked`) | `DWait`, `DWake`, `DTimeout`; `HdrRestart` (only with `StartOver > 0`) | same shape in the refactor (F-N6 kept); the fix is `Reserve = "full"` |
 | watchdog `AfterFunc` running the handler under BF (10897, 11330) | `FireWd` starts `wd`; `WdRun` | the timer callback only signals the fetch worker; `fetch.Queue.Close` stops it |
 | flush `AfterFunc`, CS -> BF -> FL (`queued_blockfetch_flush.go`) | `FireFl` starts `fl`; `FlRun` | owned by `intake.Peers` (it needs intake's lock first); callback signals the intake worker |
 | continuation `go` under CONT (8095) | `ContStart`, `c1`/`c2`, `ContRun` | the fetch worker, started in `Start`, joined in `Close`; the signal replaces the flag's goroutine |
@@ -146,6 +149,8 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `MaxSwitch` | chain-switch events |
 | `TrackRace` | record `hist.race` (needed only by `OwnerReadOrdered`; TRUE in `CurrentPipelineRaceBug` and `TargetPipelineRead`) |
 | `MaxSend` | a peer's header deliveries are capped at this count (99 in the two-peer configs, never binding; 2 in the 3-peer configs) |
+| `StartOver` | same-connection fork restarts allowed (`HdrRestart`); 0 in every config before M-N6, which also leaves the drain wait unmodelled there |
+| `Reserve` | `"none"` (today and the pure refactor); `"restart"`: a fork restart defers to a pending continuation (probe); `"full"`: also a dispatch waiting for its drain is a reservation `Busy` counts (the F-N6 fix) |
 | `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
@@ -157,6 +162,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `QueueContiguous` | chain then queued headers are blocks 1, 2, ...: blocks reach the chain in header order |
 | `AppliedOnChain` | the apply loop never passes the chain |
 | `OneLiveRequest` | one outstanding request at a time, owned by the running batch; cleared by BatchDone or teardown |
+| `NoStartOverLive` | a batch begins only when none is live (F-N6) |
 | `ResyncCoalesced` | one resync publication per peer per coalescing window |
 | `NoPublishUnderLock` | no event queued on `pendingPublishes` is published with a lock held (passed before only because the inline rollback resync was not modelled) |
 | `ResyncNotUnderIntake`, `ResyncAttached` | the LocalLedgerRollback resync is not published under CS; the resync subscriber is never detached (F-C1) |
@@ -172,11 +178,11 @@ observable step the current code cannot. TLC cannot hide internal state, so
 this is stated as both modes refining one observable spec rather than as a
 direct mapping from target to current.
 
-Abstractions: one request at a time (shadow and pipelined requests are
-`blockfetch-client`'s); a worker that holds nothing finishes straight after
-its network call instead of re-taking BF to bind the request ID; the drain
-wait before reusing a connection is not modelled (with one request at a time
-it never waits); the replay slot, watchdog slot and flush slot run one
+Abstractions: one live request at a time (shadow and pipelined requests are
+`blockfetch-client`'s); the drain wait and the requests a fork restart leaves
+in the table are modelled only when `StartOver > 0` (without them it never
+waits); a worker that holds nothing finishes straight after its network
+call instead of re-taking BF to bind the request ID; the replay slot, watchdog slot and flush slot run one
 callback at a time (a second start while one runs is dropped); the flush
 timer fires once rather than re-arming for the idle cutoff; the apply loop's
 decode pipeline and the peer rollback's drain of it are not modelled; the
@@ -245,6 +251,8 @@ Recorded in the refactor's `FINDINGS.md`; none is fixed by the refactor.
 - **F-N4**: `bufferedHeaderMutex` and `peerHeaderHistoryMu` are documented as
   leaves but nest PH and FN (no cycle).
 - **F-N5**: `chainsyncBlockfetchReadyMutex` adds nothing to the fetch mutex.
+- **F-N6 start-over-live-batch: reproduced** (`CurrentStartOverBug`,
+  `CurrentStartOverWaitBug`); see "Start over a live batch (M-N6)" below.
 
 Not a finding: blockfetchContinuationMu is not needed for Close's join
 today, because every continuation start runs under the fetch mutex and Close
@@ -733,3 +741,148 @@ ledger's intake).
    do not assert full cleanup of a closed connection (`NoResidue`).
 8. `chainsyncMutex` is unexported; outside callers get named operations or
    `Do` (table above). `check.Held(&p.mu)` lives only inside intake.
+
+## Start over a live batch (M-N6)
+
+Finding start-over-live-batch (F-N6), checked against the refactor head
+`283d83ffd` (`ledger/chainsync.go`, `ledger/internal/fetch/queue.go`;
+symbols, with that head's lines).
+
+### The code
+
+- `startQueuedBlockfetchLockedWithWaitSignal` (7496) stops the flush timer,
+  then waits in `waitForBlockfetchRequestLockedWithSignal` (10629) with the
+  fetch lock released (`fetch.Released`) until the connection's request
+  table entries drain (or `blockfetchBusyTimeout`, 30 s), and only then
+  assigns `Ready.Ch = make(...)` (7530). It is an assignment, not
+  `Ready.Reopen`, and nothing re-checks `Busy` after the wait.
+- `fetch.Queue.Busy` is `Ready.Ch != nil || Continuing`: false during the
+  wait.
+- Starters that check `Busy`, all under the intake lock: the header path
+  (`handleEventChainsyncBlockHeaderWithPending`), await-reply, the stalled
+  queue, the horizon flush, the chain-switch handoff
+  (`handoffPipelineOnSwitchLocked`), `ensureBlockfetchDrainingQueuedHeaders` (also
+  reached from the fork-candidate worker, which takes the intake lock), the
+  flush callback (intake lock, then a continuation), and
+  `RecoverAfterLocalRollback` (`Ready.Ch` and `Continuing`).
+- Starters that do not check it: the continuation worker
+  (`continueBlockfetchLocked` clears `Continuing`, then dispatches; fetch
+  lock only), the watchdog (`handleBlockfetchTimeoutLocked`, fetch lock
+  only, after its own teardown) and the fork restart
+  (`restartQueuedBlockfetchAfterForkLocked`, under the intake lock: it looks
+  only at `Ready.Ch`, so a pending continuation does not stop it).
+- What leaves a table entry while `Busy` is false: a same-connection fork
+  restart closes `Ready` and arms the latch but does not release the entry
+  (its own dispatch then waits for it; if that wait times out the entry
+  stays); and, not modelled, a shadow that wins a batch leaves the losing
+  primary's entry until its own BatchDone (`handleEventBlockfetchBatchDone`).
+
+The reading in the design note holds, and a second, shorter path exists: the
+fork restart dispatches over a pending continuation without any wait.
+
+### Model changes (`StartOver > 0` only)
+
+- `HdrRestart`: an admitted header may resolve as a fork from the current
+  tip (at most `StartOver` times). A batch on another peer is left alone; one
+  on the same peer has its received blocks flushed and is torn down with its
+  request moved from `tracked` to `held` and one more discard; then it
+  dispatches to the peer with no `Busy` check.
+- `DBegin` waits first while the peer has anything in the table (`Drain`):
+  `DWait` releases BF, `DWake` takes it again and re-runs the dispatch,
+  `DTimeout` (bounded by `MaxTimeouts`) fails it and retries on another peer
+  with the stale entry left in the table. `BfDiscard` removes a held entry on
+  its BatchDone.
+- `DBegin` records `hist.over` when a batch is already on: `NoStartOverLive`.
+- `Reserve = "full"` (the fix): `DWait` sets `f.rsv`, `Busy` counts it, and
+  the restart defers to a pending continuation or reservation.
+  `Reserve = "restart"` only makes the restart defer (probe).
+- Every earlier config sets `StartOver = 0`, `Reserve = "none"`: `held`,
+  `rsv`, `h.fr` and `hist.over` stay at their initial values and `Drain` is
+  false, so their state spaces are unchanged (counts below).
+
+### Results
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateNetCurrentStartOverBug.cfg` | **fails** `NoStartOverLive` (22-state trace) | 4,099 | 24 | 1s |
+| `LedgerStateNetCurrentStartOverWaitBug.cfg` | **fails** `NoStartOverLive` (43-state trace) | 145,243 | 43 | 3s |
+| `LedgerStateNetTargetStartOverBug.cfg` | **fails** `NoStartOverLive` (23-state trace) | 5,743 | 24 | 1s |
+| `LedgerStateNetTargetReserve.cfg` | passes | 926,074 | 75 | 12s |
+
+Regression (same run, `StartOver = 0` in every earlier config): every Net
+config except the long `Current3` and `Target3` was re-run. Every passing
+config has exactly the distinct-state count of the table above (for
+example `Current` 931,139, `Target` 6,048,731, `CurrentRollback`
+3,160,259, `TargetRollback` 34,399,396, `TargetSwitchStay` 9,324,468,
+`CurrentSwitch` 6,147,472, `TargetSwitch` 46,127,789, the four 3-peer configs as listed). Every
+`*Bug.cfg` fails on its named property; the 8 deadlock states were read
+and are the intended cycles (F-C1: `cs` at `pubL` holding CS, `rs` at
+`s1`; F-N1 and its variants: `cs` at `hm`, `bf` at `b2`/`bvx` holding BF,
+`ap` at `a4`; `TargetLeafWrapBug`: `cs` holding BH at `hx`, `bf` holding
+BF). The Intake configs (spec untouched) keep their verdicts, but their
+counts are lower than the Intake rows above (`IntakeCurrent` 9,728,365
+against 10,198,358, `IntakeCurrentReset` 6,968,512 against 7,086,060):
+that predates this change, most likely 0922b40's `TrackLastAct` gating,
+whose "none measured" entry in the reductions table is then wrong.
+
+A probe of the fix in current mode (`TargetReserve` with `Mode =
+"current"`, not committed) passes at 727,515 states.
+
+### Traces
+
+`CurrentStartOverBug` (22 states, the shortest):
+
+1. A header from p1 starts a batch on p1 (header path, `Busy` false).
+2. A second p1 header is admitted; the handler still holds the intake lock.
+3. Block 1 and BatchDone from p1: the block goes on the chain, a header is
+   left, so `startQueuedBlockfetchFromEventLocked` sets `Continuing` and
+   starts worker c1; `Ready` is closed.
+4. The handler resolves its header as a fork from the tip:
+   `restartQueuedBlockfetchAfterForkLocked` sees `Ready.Ch == nil`, tears
+   nothing down and dispatches to p1, which begins (`Continuing` still set).
+5. c1 takes the fetch lock, clears `Continuing` and dispatches to p2, which
+   has no table entry: it assigns `Ready.Ch` and `Active` over the live p1
+   batch. The p1 batch's ready channel is never closed; its events are
+   dropped as not current.
+
+`CurrentStartOverWaitBug` (43 states; the restart defers to `Continuing`, so
+only the drain-wait window is left):
+
+1. Batch on p1 for header 1; header 2 queued; block 1 received.
+2. Header 2 resolves as a same-connection fork restart: block 1 flushed to
+   the chain, the p1 batch torn down with its request left in the table,
+   the dispatch waits for p1, the wait times out and the retry begins a
+   batch on p2.
+3. Header 3 queued; block 2 and BatchDone on p2: continuation c1 scheduled.
+4. c1 clears `Continuing`, dispatches to p1 and waits for p1's stale entry
+   with the fetch lock released: `Busy` is false.
+5. A header handler passes the `Busy` check and begins a batch on p2.
+6. p1's old BatchDone arrives, consumes the latch and removes the entry; c1
+   wakes and begins on p1 over the live p2 batch.
+
+`TargetStartOverBug` fails the same way as the first trace (23 states): the
+refactor's single fetch worker does not close either path.
+
+### What the fix needs
+
+Counting the reservation in `Busy` alone does not fix the first trace: it
+has no wait, and the restart never asks `Busy`. `TargetReserve` passes
+with both changes, a reservation `Busy` counts and a restart that defers to
+it or to a pending continuation; with the restart change alone
+(`CurrentStartOverWaitBug`) or with neither (`TargetStartOverBug`) it
+fails.
+
+| Invariant | Runtime check | Go test |
+| --- | --- | --- |
+| `NoStartOverLive` | none while kept (it would fire on the paths above); once fixed, `check.Pre(!live)` in the core's begin, before `Ready` is assigned | `TestStartOverLiveBatchKept` today: drives the first trace (BatchDone schedules the continuation, the same-connection restart dispatches before the worker takes the lock, then the worker runs) and pins the orphaned ready channel; a second case for the wait trace. It flips to asserting the invariant when fixed |
+
+### Coverage
+
+| Property | Configs |
+| --- | --- |
+| `NoStartOverLive` | fails: `CurrentStartOverBug`, `CurrentStartOverWaitBug`, `TargetStartOverBug`; passes: `TargetReserve` (two restarts, one wait timeout, `NB = 3`, `MinBatch = 1`, with every safety invariant and `LockOrder`) |
+| drain wait, restart | only the four configs above (`StartOver > 0`); not with Close, rollbacks, the apply loop or a chain switch |
+
+Not modelled: the shadow-win source of a stale table entry (it needs
+`blockfetch-client`'s shadow request), and Close while a dispatch waits
+(the code's wait also ends on the ledger context).
