@@ -66,9 +66,11 @@
 (*                                                                         *)
 (* Abstracted: a rollback changes the reward inputs (ver), deletes the    *)
 (* precompute rows of every uncredited round, and may or may not change   *)
-(* the mark snapshot row; it never removes a committed boundary and its   *)
-(* truncation does not overlap the boundary transaction (the gather lock  *)
-(* and writer mutex of ledgerstate-write). The EpochTransition subscriber *)
+(* the mark snapshot row; its truncation never overlaps the boundary's  *)
+(* own transaction (Badger would fail one of the two) but may land before *)
+(* the fence bump, before the read, or between the commit and its         *)
+(* callback; with DropRollback it may also remove the latest committed    *)
+(* boundary, once. The EpochTransition subscriber                         *)
 (* is folded into the boundary's after-commit step. Compaction does one   *)
 (* chunk per run and never fails (no retry timer). The pre-Babbage retry  *)
 (* and the rollback's restore-on-failure path are left out.               *)
@@ -88,13 +90,15 @@ CONSTANTS
     BgWriter,          \* TRUE: background writes take the writer mutex
     RecovHoldsWriter,  \* TRUE: rollbacks hold the writer mutex across
                        \* their bracket (the reconciliation rollback)
-    Compaction         \* TRUE: model credit compaction [R7]
+    Compaction,        \* TRUE: model credit compaction [R7]
+    DropRollback       \* TRUE: one rollback may remove the latest boundary
 
 ASSUME Mode \in {"current", "target"}
 ASSUME Mut \subseteq {"UniformFence", "NoFenceCheck", "FenceOutsideWriter",
                       "SpawnFromCallback"}
 ASSUME Single \subseteq 1..R
 ASSUME GenRead \in {"after", "before"}
+ASSUME DropRollback \in BOOLEAN
 
 \* In English: "The goroutines with a fixed name: the block goroutine that
 \*   runs boundaries, the precompute worker, the compaction job, Close."
@@ -175,8 +179,9 @@ Init ==
             rjWG |-> IF Mode = "current" THEN 0
                      ELSE IF CpOwned THEN 2 ELSE 1,
             sig |-> FALSE, csig |-> FALSE]
-    /\ life = [closed |-> FALSE, ctxDone |-> FALSE, dbClosed |-> FALSE]
-    /\ b = [k |-> 1, fenced |-> 0, cons |-> ""]
+    /\ life = [closed |-> FALSE, ctxDone |-> FALSE, dbClosed |-> FALSE,
+             dropUsed |-> FALSE]
+    /\ b = [k |-> 1, fenced |-> 0, cons |-> "", rm |-> FALSE]
     /\ w = [round |-> 0, ver |-> 0, mark |-> 0, gen |-> 0, fence |-> 0]
     /\ gh = [stale |-> FALSE, staleUse |-> FALSE, inBnd |-> FALSE,
              fenceMoved |-> FALSE, inRb |-> FALSE, late |-> FALSE,
@@ -309,7 +314,7 @@ BAfter ==
     /\ Free("pmu")
     /\ q' = QCp(QRp(q, b.k + 1))
     /\ pc' = PcCp(PcRp([pc EXCEPT !["bnd"] = "b_fence"], b.k + 1))
-    /\ b' = [b EXCEPT !.k = @ + 1]
+    /\ b' = [b EXCEPT !.k = IF b.rm THEN b.k ELSE b.k + 1, !.rm = FALSE]
     /\ UNCHANGED <<own, lk, db, fz, life, w, gh>>
 
 -----------------------------------------------------------------------------
@@ -546,23 +551,58 @@ RBump(p) ==
     /\ pc' = [pc EXCEPT ![p] = "r_trunc"]
     /\ UNCHANGED <<own, lk, db, life, b, w, gh>>
 
+\* In English: "The latest boundary whose transaction committed: the one
+\*   committing now while its callback is pending, else the one before
+\*   the next."
+\* Literally: "k at b_after, else k - 1."
+Latest == IF pc["bnd"] = "b_after" THEN b.k ELSE b.k - 1
+
 \* In English: "The truncation commits, never inside the boundary
-\*   transaction: the reward inputs change, every uncredited round loses
-\*   its precompute rows, and the mark row may change."
+\*   transaction (at b_commit): the reward inputs change, every uncredited
+\*   round loses its precompute rows, and the mark row may change. It
+\*   lands before the boundary's fence bump, after it and before the
+\*   transaction reads, or after its commit and before its callback
+\*   (the gather lock is held only while gathering, state.go 6942-6975;
+\*   the rollover takes no lock a peer rollback takes). With DropRollback,
+\*   once, it also removes the latest committed boundary L: L's round is
+\*   uncredited again and the block goroutine redoes L; if L's callback
+\*   has not run yet it still runs, queues the next round and does not
+\*   advance k."
 \* Literally: "pc of p is r_trunc and bnd is not at b_commit; ver grows;
-\*   done and fresh reset for uncredited rounds; mark grows or not."
+\*   done and fresh reset for uncredited rounds; mark grows or not; or,
+\*   when the drop is allowed, bnd is at b_fence or b_after, L = Latest
+\*   is at least 1 and credited, credited, done, fresh and consumed of L
+\*   are reset, dropUsed is set, and at b_after rm is set, else k = L."
 RTrunc(p) ==
     /\ pc[p] = "r_trunc" /\ pc["bnd"] # "b_commit"
-    /\ \E m \in IF RollbackMovesMark THEN {db.mark, db.mark + 1}
-                ELSE {db.mark} :
-          db' = [db EXCEPT
-                   !.ver = @ + 1, !.mark = m,
-                   !.done = [r \in 1..R |-> IF db.credited[r] THEN @[r]
-                                            ELSE 0],
-                   !.fresh = [r \in 1..R |-> IF db.credited[r] THEN @[r]
-                                             ELSE TRUE]]
+    /\ \/ /\ \E m \in IF RollbackMovesMark THEN {db.mark, db.mark + 1}
+                        ELSE {db.mark} :
+                  db' = [db EXCEPT
+                           !.ver = @ + 1, !.mark = m,
+                           !.done = [r \in 1..R |-> IF db.credited[r]
+                                                    THEN @[r] ELSE 0],
+                           !.fresh = [r \in 1..R |-> IF db.credited[r]
+                                                     THEN @[r] ELSE TRUE]]
+          /\ UNCHANGED <<life, b>>
+       \/ /\ DropRollback /\ ~life.dropUsed
+          /\ pc["bnd"] \in {"b_fence", "b_after"}
+          /\ Latest >= 1 /\ db.credited[Latest]
+          /\ LET L == Latest IN
+             /\ \E m \in IF RollbackMovesMark THEN {db.mark, db.mark + 1}
+                          ELSE {db.mark} :
+                  db' = [db EXCEPT
+                           !.ver = @ + 1, !.mark = m,
+                           !.credited[L] = FALSE,
+                           !.consumed[L] = "",
+                           !.done = [r \in 1..R |-> IF db.credited[r] /\ r # L
+                                                    THEN @[r] ELSE 0],
+                           !.fresh = [r \in 1..R |-> IF db.credited[r] /\ r # L
+                                                     THEN @[r] ELSE TRUE]]
+             /\ b' = IF pc["bnd"] = "b_after" THEN [b EXCEPT !.rm = TRUE]
+                     ELSE [b EXCEPT !.k = L]
+          /\ life' = [life EXCEPT !.dropUsed = TRUE]
     /\ pc' = [pc EXCEPT ![p] = "r_end"]
-    /\ UNCHANGED <<own, lk, fz, q, life, b, w, gh>>
+    /\ UNCHANGED <<own, lk, fz, q, w, gh>>
 
 \* In English: "On exit, under rewardPrecomputeMu: bump the generation
 \*   again and end the bracket; the last rollback out queues the start-up

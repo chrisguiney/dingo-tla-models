@@ -87,6 +87,7 @@ never a batch applied and still merged, or forgotten and not applied.
 | `GenRead` | Reward | `"after"`: fences loaded after the read (the code); `"before"`: the fix |
 | `BgWriter`, `RecovHoldsWriter` | Reward | background writes take the writer mutex (M-WRITE's target; FALSE is the P6 ownership-only decision); rollbacks hold it across their bracket |
 | `RollbackMovesMark`, `Compaction` | Reward | a rollback may change the mark row; model compaction |
+| `DropRollback` | Reward | one rollback may also remove the latest committed boundary (uncredit its round; the block goroutine redoes it; before its commit callback it still runs). FALSE: only the earlier assumption, kept as the `Between` controls |
 | `K`, `DropRollback`, `DrainTimeout`, `RolloverRB`, `Wk` | Gov | boundaries; one rollback may remove the latest boundary; Close's block-processing join may time out; a rollback may commit between a boundary's commit and the end of its commit callback (FALSE: only between boundaries, the earlier assumption, kept as the `Between` controls); the runner's goroutine |
 | `RB` | Reward, Gov | rollback goroutines, one rollback each (symmetric) |
 | `Writers`, `Readers`, `Aborts` | Sets | write transactions, readers, a writer may roll back |
@@ -133,22 +134,23 @@ three of them with disk errors on this host (they pass with `-metadir`).
 
 | Config | Shape | Result (distinct states) |
 | --- | --- | --- |
-| `RewardJobCurrent` | today; chunked rounds, 2 rollbacks, compaction | passes `TypeOK LockOrder FenceHeld NoWriteWhileRollback NoWriteAfterClose CloseJoins GuardsMatchToday` (4,912,017) |
-| `RewardJobCurrentSingle` | today; round 1 single-pass | passes the same minus `FenceHeld` (6,172,516) |
-| `RewardJobTarget` | runner, jobs inside the writer mutex | passes as `RewardJobCurrent` (7,057,450) |
-| `RewardJobTargetSingle` | runner, single-pass round 1 | passes as `RewardJobCurrentSingle` (8,847,540) |
-| `RewardJobTargetOwnership` | runner, no writer mutex (P6 decision) | passes as `RewardJobCurrentSingle` (8,652,971) |
-| `RewardJobFixed` | not the refactor: fences loaded before the read | passes the base set plus `NoStaleWrite ConsumeFresh` (3,956,284) |
-| `RewardJobCurrentLive`, `RewardJobTargetLive` | `FairSpec` | `Terminates PendingServed` pass (619,637; 1,001,884) |
-| `RewardJobCurrentStaleGenBug`, `TargetStaleGenBug` | F-J3 | **fail** `NoStaleWrite` (5,515; 6,588) |
-| `RewardJobCurrentStaleUseBug` | F-J3 | **fails** `ConsumeFresh` (15,857) |
-| `RewardJobCurrentBoundaryWriteBug`, `TargetBoundaryWriteBug` | F-J5, chunked | **fail** `NoWriteInBoundary` (1,139; 2,617) |
-| `RewardJobCurrentSinglePassBug`, `TargetSinglePassBug` | F-J5, single-pass | **fail** `FenceHeld` (2,286; 2,804) |
-| `RewardJobCurrentKindsBug`, `TargetKindsBug` | probe | **fail** `NotBothKinds` (14,865; 18,574): precompute and inline both reachable |
-| `RewardJobTargetUniformFenceBug` | mutation: uniform fence pre-condition | **fails** `GuardsMatchToday` (2,196) |
-| `RewardJobTargetNoFenceCheckBug` | mutation: chunk without fence check | **fails** `FenceHeld` (2,945) |
-| `RewardJobTargetFenceOutsideWriterBug` | mutation: fence lock before writer | **fails** `LockOrder` (455) |
-| `RewardJobTargetSpawnFromCallbackBug` | mutation: callback starts compaction | **fails** `CloseJoins` (7,557) |
+| `RewardJobCurrent` | today; chunked rounds, 2 rollbacks, compaction | passes `TypeOK LockOrder FenceHeld NoWriteWhileRollback NoWriteAfterClose CloseJoins GuardsMatchToday` (15,417,693) |
+| `RewardJobCurrentBetween`, `RewardJobTargetBetween` | control: no committed boundary removed (`DropRollback = FALSE`) | pass as the main configs (4,912,017; 7,057,450, the earlier counts) |
+| `RewardJobCurrentSingle` | today; round 1 single-pass | passes the same minus `FenceHeld` (21,753,633) |
+| `RewardJobTarget` | runner, jobs inside the writer mutex | passes as `RewardJobCurrent` (21,987,233) |
+| `RewardJobTargetSingle` | runner, single-pass round 1 | passes as `RewardJobCurrentSingle` (30,929,186) |
+| `RewardJobTargetOwnership` | runner, no writer mutex (P6 decision) | passes as `RewardJobCurrentSingle` (30,833,473) |
+| `RewardJobFixed` | not the refactor: fences loaded before the read | passes the base set plus `NoStaleWrite ConsumeFresh` (11,276,553) |
+| `RewardJobCurrentLive`, `RewardJobTargetLive` | `FairSpec` | `Terminates PendingServed` pass (1,791,970; 2,941,559) |
+| `RewardJobCurrentStaleGenBug`, `TargetStaleGenBug` | F-J3 | **fail** `NoStaleWrite` (7,512; 8,213) |
+| `RewardJobCurrentStaleUseBug` | F-J3 | **fails** `ConsumeFresh` (24,871) |
+| `RewardJobCurrentBoundaryWriteBug`, `TargetBoundaryWriteBug` | F-J5, chunked | **fail** `NoWriteInBoundary` (2,240; 2,995) |
+| `RewardJobCurrentSinglePassBug`, `TargetSinglePassBug` | F-J5, single-pass | **fail** `FenceHeld` (1,439; 2,872) |
+| `RewardJobCurrentKindsBug`, `TargetKindsBug` | probe | **fail** `NotBothKinds` (19,218; 30,290): precompute and inline both reachable |
+| `RewardJobTargetUniformFenceBug` | mutation: uniform fence pre-condition | **fails** `GuardsMatchToday` (1,463) |
+| `RewardJobTargetNoFenceCheckBug` | mutation: chunk without fence check | **fails** `FenceHeld` (2,424) |
+| `RewardJobTargetFenceOutsideWriterBug` | mutation: fence lock before writer | **fails** `LockOrder` (584) |
+| `RewardJobTargetSpawnFromCallbackBug` | mutation: callback starts compaction | **fails** `CloseJoins` (11,812) |
 | `GovJobCurrent` | today; 2 rollbacks, drop allowed, a rollback may land during a rollover | passes `TypeOK NoApplyDropped` (1,623,150) |
 | `GovJobTarget` | runner; drop; Close deadline may expire; same rollover interleavings | passes the same plus `NoWriteAfterClose CloseJoins` (95,358) |
 | `GovJobCurrentBetween`, `GovJobTargetBetween` | control: rollbacks only between boundaries (`RolloverRB = FALSE`) | pass the earlier set with `SettledDurable` (699,138; 44,078) |
@@ -241,8 +243,11 @@ Sets: identity.
 ## Not modelled
 
 A rollback's truncation overlapping the boundary's own transaction (it
-commits before it or after its commit, not during; Badger would fail one
-of the two), the rollover's publish and the rollback's republish (the
+commits before it, between the fence bump and the read, or after its
+commit, not during; Badger would fail one of the two), a precompute
+round queued by the callback of a boundary a truncation then removed (the
+model's worker reads the inputs after the truncation; the code's mark-row
+and generation guards are what reject it), the rollover's publish and the rollback's republish (the
 epoch-state race is `ledgerstate-boundary`'s), a truncation built before
 the commit callback's pinned read (the job then carries a read error
 instead of a decision; it writes nothing either way, as the model's record
