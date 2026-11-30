@@ -51,9 +51,14 @@
 (* the latest committed state (the set's unpinned readers merge every     *)
 (* committed batch, utxo_set.go 573-587); with Badger's conflict          *)
 (* detection instead, the same interleaving makes the later commit fail.  *)
-(* A rollback removes at most the latest boundary, once, only between     *)
-(* boundaries (gather lock); the fence bump's own effect on precompute    *)
-(* is RewardJob's. rewardPrecomputeWriteMu is the only lock held across   *)
+(* A rollback removes at most the latest boundary, once. It may commit    *)
+(* before a boundary's transaction or, with RolloverRB, between a         *)
+(* boundary's commit and the end of its commit callback (the gather lock  *)
+(* is held only while gathering, state.go 6942-6975, and the rollover     *)
+(* takes no lock a peer rollback takes; M-BOUNDARY F-B1); it is not       *)
+(* overlapped with the transaction itself. The fence bump's own effect on *)
+(* precompute is RewardJob's. rewardPrecomputeWriteMu is the only lock    *)
+(* held across                                                            *)
 (* steps; ratificationMu sections are single steps.                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -65,8 +70,10 @@ CONSTANTS
     RB,            \* rollback goroutines, one rollback each (symmetric)
     DropRollback,  \* TRUE: one rollback may remove the latest boundary
     DrainTimeout,  \* TRUE: Close's block-processing join may time out
+    RolloverRB,    \* TRUE: a rollback may land during a rollover (F-B1)
     Wk             \* model value: the runner's goroutine (target)
 
+ASSUME RolloverRB \in BOOLEAN
 ASSUME Mode \in {"current", "target"}
 ASSUME Mut \subseteq {"SpawnFromCallback", "NoRecordCheck"}
 
@@ -118,6 +125,7 @@ Init ==
              settled |-> [i \in Ids |-> FALSE],
              applying |-> [i \in Ids |-> FALSE]]
     /\ bd = [k |-> 1, job |-> 0, read |-> FALSE, cbClosed |-> FALSE,
+             rm |-> FALSE,
              prevRec |-> [x \in 1..K |-> 0], app |-> [x \in 1..K |-> FALSE],
              prevJob |-> [x \in 1..K |-> 0], idOf |-> [x \in 1..K |-> 0]]
     /\ life = [closed |-> FALSE, ctxDone |-> FALSE, dbClosed |-> FALSE,
@@ -233,7 +241,8 @@ BCb2 ==
             /\ life' = IF Mode = "current"
                        THEN [life EXCEPT !.jWG = @ + 1] ELSE life
        ELSE UNCHANGED <<pa, aj, life>>
-    /\ bd' = [bd EXCEPT !.k = @ + 1]
+    /\ bd' = [bd EXCEPT !.k = IF bd.rm THEN bd.k ELSE bd.k + 1,
+                        !.rm = FALSE]
     /\ pc' = [pc EXCEPT !["bnd"] = "b_fence"]
     /\ UNCHANGED <<ar, wmu, st, jb, tq, gh>>
 
@@ -340,11 +349,30 @@ WNext ==
 -----------------------------------------------------------------------------
 (* Rollbacks.                                                              *)
 
-\* In English: "A rollback starts, between boundaries, unless closed."
-\* Literally: "pc of p is r_start and bnd is at b_fence or b_done;
-\*   closed -> r_done, else r_bump."
+\* In English: "The rollover's progress points at which a rollback's
+\*   truncation may commit: before the boundary's transaction (the fence
+\*   point, or after the loop ended), and, when a rollback may land during
+\*   a rollover, between the boundary's commit and the end of its commit
+\*   callback. The gather lock is held only while gathering, so nothing
+\*   keeps the truncation out of those windows (F-B1); it does not
+\*   overlap the transaction itself in this model."
+\* Literally: "the pc values of bnd that allow a truncation."
+TruncAt == IF RolloverRB THEN {"b_fence", "b_done", "b_cb1", "b_cb2"}
+           ELSE {"b_fence", "b_done"}
+
+\* In English: "The latest boundary whose transaction committed: the one
+\*   committing now while its callback is pending, else the one before
+\*   the next."
+\* Literally: "k at b_cb1 or b_cb2, else k - 1."
+Latest == IF pc["bnd"] \in {"b_cb1", "b_cb2"} THEN bd.k ELSE bd.k - 1
+
+\* In English: "A rollback starts, unless closed; without RolloverRB only
+\*   between boundaries."
+\* Literally: "pc of p is r_start and (RolloverRB or bnd is at b_fence or
+\*   b_done); closed -> r_done, else r_bump."
 RStart(p) ==
-    /\ pc[p] = "r_start" /\ pc["bnd"] \in {"b_fence", "b_done"}
+    /\ pc[p] = "r_start"
+    /\ RolloverRB \/ pc["bnd"] \in {"b_fence", "b_done"}
     /\ pc' = [pc EXCEPT ![p] = IF life.closed THEN "r_done" ELSE "r_bump"]
     /\ UNCHANGED <<pa, aj, ar, wmu, st, jb, bd, life, tq, gh>>
 
@@ -356,25 +384,32 @@ RBump(p) ==
     /\ pc' = [pc EXCEPT ![p] = "r_trunc"]
     /\ UNCHANGED <<pa, aj, ar, wmu, st, jb, bd, tq, gh>>
 
-\* In English: "The truncation commits, between boundaries. Either it
+\* In English: "The truncation commits at a point of TruncAt. Either it
 \*   stays inside the epoch (nothing here changes), or, once, it removes
-\*   the latest boundary L: the record returns to what L replaced, L's
-\*   write of the previous decision and any write of L's own decision are
-\*   undone, L's record is gone, and the block goroutine redoes L. Its
-\*   commit callback [G5], on the same goroutine before the rollback goes
-\*   on, clears and settles the published job if it is L's."
-\* Literally: "pc of p is r_trunc and bnd between boundaries; either pc
+\*   the latest committed boundary L: the record returns to what L
+\*   replaced, L's write of the previous decision and any write of L's own
+\*   decision are undone, L's record is gone, and the block goroutine
+\*   redoes L. Its commit callback [G5] clears and settles the published
+\*   job only if it is L's job, and the job it captured is the one
+\*   published when the truncation transaction was built, which with a
+\*   rollover in progress can precede the publish: then (stale) the
+\*   dropped job stays published. If L's commit callback has not run yet,
+\*   it still runs afterwards and publishes and starts L's job."
+\* Literally: "pc of p is r_trunc and bnd at a TruncAt point; either pc
 \*   r_end with the state unchanged, or, when the drop is allowed, with
-\*   L = k - 1 and c = idOf[L]: ratRec, applied, dropped and k reverted,
-\*   dropUsed true, ratJob = c cleared and c settled, pc r_end."
+\*   L = Latest and c = idOf[L] (bnd not at b_done): ratRec, applied, dropped reverted,
+\*   dropUsed true; ratJob = c is cleared and c settled unless stale (only
+\*   under RolloverRB); at b_cb1 or b_cb2 k stays and rm is set so the
+\*   callback does not advance it, else k = L; pc r_end."
 RTrunc(p) ==
-    /\ pc[p] = "r_trunc" /\ pc["bnd"] \in {"b_fence", "b_done"}
+    /\ pc[p] = "r_trunc" /\ pc["bnd"] \in TruncAt
     /\ pc' = [pc EXCEPT ![p] = "r_end"]
     /\ \/ UNCHANGED <<st, jb, bd, life>>
-       \/ /\ DropRollback /\ ~life.dropUsed /\ bd.k > 1
-          /\ pc["bnd"] = "b_fence"
-          /\ LET L == bd.k - 1
-                 c == bd.idOf[L] IN
+       \/ /\ DropRollback /\ ~life.dropUsed /\ Latest >= 1
+          /\ pc["bnd"] # "b_done"
+          /\ LET L == Latest
+                 c == bd.idOf[L]
+                 inCb == pc["bnd"] \in {"b_cb1", "b_cb2"} IN
              /\ st' = [st EXCEPT
                         !.ratRec = bd.prevRec[L],
                         !.dropped[c] = TRUE,
@@ -382,10 +417,12 @@ RTrunc(p) ==
                             IF i = c THEN 0
                             ELSE IF bd.app[L] /\ i = bd.prevJob[L]
                             THEN @[i] - 1 ELSE @[i]]]
-             /\ jb' = IF jb.ratJob = c
-                      THEN [jb EXCEPT !.ratJob = 0, !.settled[c] = TRUE]
-                      ELSE jb
-             /\ bd' = [bd EXCEPT !.k = L]
+             /\ \E stale \in (IF RolloverRB THEN BOOLEAN ELSE {FALSE}) :
+                  jb' = IF jb.ratJob = c /\ ~stale
+                        THEN [jb EXCEPT !.ratJob = 0, !.settled[c] = TRUE]
+                        ELSE jb
+             /\ bd' = IF inCb THEN [bd EXCEPT !.rm = TRUE]
+                      ELSE [bd EXCEPT !.k = L]
           /\ life' = [life EXCEPT !.dropUsed = TRUE]
     /\ UNCHANGED <<pa, aj, ar, wmu, tq, gh>>
 

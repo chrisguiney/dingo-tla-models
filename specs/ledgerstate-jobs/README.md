@@ -87,7 +87,7 @@ never a batch applied and still merged, or forgotten and not applied.
 | `GenRead` | Reward | `"after"`: fences loaded after the read (the code); `"before"`: the fix |
 | `BgWriter`, `RecovHoldsWriter` | Reward | background writes take the writer mutex (M-WRITE's target; FALSE is the P6 ownership-only decision); rollbacks hold it across their bracket |
 | `RollbackMovesMark`, `Compaction` | Reward | a rollback may change the mark row; model compaction |
-| `K`, `DropRollback`, `DrainTimeout`, `Wk` | Gov | boundaries; one rollback may remove the latest boundary; Close's block-processing join may time out; the runner's goroutine |
+| `K`, `DropRollback`, `DrainTimeout`, `RolloverRB`, `Wk` | Gov | boundaries; one rollback may remove the latest boundary; Close's block-processing join may time out; a rollback may commit between a boundary's commit and the end of its commit callback (FALSE: only between boundaries, the earlier assumption, kept as the `Between` controls); the runner's goroutine |
 | `RB` | Reward, Gov | rollback goroutines, one rollback each (symmetric) |
 | `Writers`, `Readers`, `Aborts` | Sets | write transactions, readers, a writer may roll back |
 
@@ -149,16 +149,18 @@ three of them with disk errors on this host (they pass with `-metadir`).
 | `RewardJobTargetNoFenceCheckBug` | mutation: chunk without fence check | **fails** `FenceHeld` (2,945) |
 | `RewardJobTargetFenceOutsideWriterBug` | mutation: fence lock before writer | **fails** `LockOrder` (455) |
 | `RewardJobTargetSpawnFromCallbackBug` | mutation: callback starts compaction | **fails** `CloseJoins` (7,557) |
-| `GovJobCurrent` | today; 2 rollbacks, drop allowed | passes `TypeOK NoApplyDropped SettledDurable` (699,138) |
-| `GovJobTarget` | runner; drop; Close deadline may expire | passes the same plus `NoWriteAfterClose CloseJoins` (44,078) |
-| `GovJobCurrentLive`, `GovJobTargetLive` | `FairSpec` | `Terminates` passes (61,397; 12,709) |
+| `GovJobCurrent` | today; 2 rollbacks, drop allowed, a rollback may land during a rollover | passes `TypeOK NoApplyDropped` (1,623,150) |
+| `GovJobTarget` | runner; drop; Close deadline may expire; same rollover interleavings | passes the same plus `NoWriteAfterClose CloseJoins` (95,358) |
+| `GovJobCurrentBetween`, `GovJobTargetBetween` | control: rollbacks only between boundaries (`RolloverRB = FALSE`) | pass the earlier set with `SettledDurable` (699,138; 44,078) |
+| `GovJobCurrentSettledUndoneBug`, `TargetSettledUndoneBug` | F-J6, wider: a rollback overtakes the rollover's commit callback | **fail** `SettledDurable` (2,765; 4,377) |
+| `GovJobCurrentLive`, `GovJobTargetLive` | `FairSpec` | `Terminates` passes (150,597; 27,176) |
 | `GovJobCurrentDoubleRatifyBug`, `TargetDoubleRatifyBug` | F-J4 | **fail** `RatifyOnce` (499; 458) |
-| `GovJobCurrentLostRecordBug`, `TargetLostRecordBug` | F-J4 | **fail** `NoLostRecord` (594; 557) |
-| `GovJobCurrentOrphanRecordBug`, `TargetOrphanRecordBug` | F-J6 | **fail** `NoOrphanRecord` (2,748; 2,928) |
-| `GovJobCurrentRetryAfterCloseBug` | F-J2 | **fails** `NoWriteAfterClose` (4,613) |
-| `GovJobCurrentCallbackAfterCloseBug` | F-J1, Close deadline expired | **fails** `CloseJoinsJobs` (931) |
-| `GovJobTargetSpawnFromCallbackBug` | mutation: callback starts the job | **fails** `CloseJoinsJobs` (524) |
-| `GovJobTargetNoRecordCheckBug` | mutation: write without the record check | **fails** `NoApplyDropped` (1,305) |
+| `GovJobCurrentLostRecordBug`, `TargetLostRecordBug` | F-J4 | **fail** `NoLostRecord` (575; 459) |
+| `GovJobCurrentOrphanRecordBug`, `TargetOrphanRecordBug` | F-J6 | **fail** `NoOrphanRecord` (2,904; 3,283) |
+| `GovJobCurrentRetryAfterCloseBug` | F-J2 | **fails** `NoWriteAfterClose` (4,605) |
+| `GovJobCurrentCallbackAfterCloseBug` | F-J1, Close deadline expired | **fails** `CloseJoinsJobs` (750) |
+| `GovJobTargetSpawnFromCallbackBug` | mutation: callback starts the job | **fails** `CloseJoinsJobs` (452) |
+| `GovJobTargetNoRecordCheckBug` | mutation: write without the record check | **fails** `NoApplyDropped` (1,768) |
 | `SetStageCurrent` | 2 writers (abort allowed), 2 readers; also the target | passes `NoDoubleCount NoLostBatch AllApplied LockOrder` (2,142) |
 | `SetStageForgetOutsideApplyBug` | forget after the unlock | **fails** `NoDoubleCount` (784) |
 | `SetStageForgetBeforeApplyBug` | forget before the apply | **fails** `NoLostBatch` (559) |
@@ -186,7 +188,8 @@ What the results say for P7:
 | Boundary consumption | complete precompute, else inline, read in the boundary transaction | `BOpen`, `NotBothKinds` | unchanged | both reachable in both modes |
 | Rollback discard | bracket under the fence lock; truncation deletes uncredited precompute rows; last rollback out requeues start-up precompute and compaction | `RBump`, `RTrunc`, `REnd`; Gov drop | unchanged | identical steps in both modes |
 | Goroutine start | from callers and from commit callbacks (compaction, ratification) | `PcRp`, `PcCp`, `BCb2` | runner-owned; callbacks enqueue | `SpawnFromCallback` mutations fail `CloseJoins` |
-| Rollback across a boundary | the record goes with the set's journal; the job pointer is cleared and settled by the truncation's callback | `RTrunc` drop branch, `NoOrphanRecord` | unchanged | a boundary that wrote its predecessor's decision itself leaves that record pending with no job when removed (F-J6), kept by the target |
+| Rollback across a boundary | the record goes with the set's journal; the job pointer is cleared and settled by the truncation's callback, only if the job it captured when building the transaction is the removed boundary's | `RTrunc` drop branch, `NoOrphanRecord`, `SettledDurable` | unchanged | a boundary that wrote its predecessor's decision itself leaves that record pending with no job when removed (F-J6), kept by the target |
+| Rollback during a rollover | the rollover holds no lock a peer rollback takes and the gather lock is held only while gathering (`state.go` 6942-6975), so a truncation can commit before the boundary's transaction or between its commit and its callback (F-B1) | `TruncAt`, `RolloverRB`, `stale` | unchanged | in the second window the callback then pins, settles the previous job and publishes the removed boundary's job; with a truncation built before the publish the removed job also stays published when the callback clears nothing |
 | Ratification retry | untracked goroutine | `REnd` | runner task | the target removes F-J2's late write (a narrowing, see below) |
 | Close | three wait groups, one with a mutex fence, one without | `CJoin` | one context, one wait group per runner | the target removes F-J1 |
 | Fence lock vs writer | the fence lock is taken with no writer mutex by jobs; inside it by the reconciliation rollback | `JobLocks`, `RecovHoldsWriter` | "rewardPrecomputeWriteMu inside the writer job" | inversion deadlocks (`TargetFenceOutsideWriterBug`, as M-WRITE) |
@@ -209,17 +212,41 @@ subset of today's; TLC checks the consequences: each invariant today's
 configs pass, the target configs pass with the same constants, and every
 defect (F-J3, F-J5) fails the same way in both.
 
-Gov: the boundary, rollback and job steps are identical; the target runs
+Gov: the boundary, rollback and job steps are identical (also the
+rollover interleavings: `TruncAt` is shared by both modes); the target runs
 job steps on one goroutine (a subset of today's interleavings) and
 enqueues instead of spawning. Two current behaviours disappear, both only
 around Close: the retry's write after Close returned (F-J2) and the
 callback's job after Close's Wait (F-J1). That is a narrowing on the
 shutdown path, not "no behaviour change"; P7 should record it (it cannot
-keep an unowned goroutine under the plan's goroutine rule). F-J4 is kept.
+keep an unowned goroutine under the plan's goroutine rule). F-J4 and F-J6
+are kept, including F-J6's wider reach below.
+
+A rollback that lands between a boundary's commit and its commit callback
+(`RolloverRB`, F-B1) reaches F-J6 without the boundary having to finish
+first. The boundary L wrote boundary L-1's decision itself; a truncation
+removes L and restores L-1's record, then L's callback runs: it settles
+L-1's job (`WaitEpochBoundaryJob` returns with the decision undone) and
+publishes L's dropped job, which stays published when the truncation built
+its transaction before the publish and so cleared nothing. L's redo finds a
+record that does not match the published job and fails with "has no job;
+restart" (the model's `NoOrphanRecord`; `SettledDurable` fails first).
+Nothing else changes: the job's write still checks the record
+(`NoApplyDropped`), so no dropped decision is written, and no new
+double write or lost record appears. Today's and the runner's steps are
+the same here, so the runner keeps the defect.
 
 Sets: identity.
 
 ## Not modelled
+
+A rollback's truncation overlapping the boundary's own transaction (it
+commits before it or after its commit, not during; Badger would fail one
+of the two), the rollover's publish and the rollback's republish (the
+epoch-state race is `ledgerstate-boundary`'s), a truncation built before
+the commit callback's pinned read (the job then carries a read error
+instead of a decision; it writes nothing either way, as the model's record
+check), a second rollback removing the redone boundary.
 
 The pre-Babbage retry (`deferStakeRewardPrecompute`), the rollback's
 restore-on-failure path, failed truncations, compaction errors and its
