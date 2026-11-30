@@ -99,6 +99,23 @@
 (* replays buffered headers and handles the flush timer, fetch's starts   *)
 (* continuations and handles the watchdog; a timer callback only signals *)
 (* the worker.                                                             *)
+(*                                                                         *)
+(* Fetch-queue design (DESIGN-fetch-queue.md sections 24-25), target only: *)
+(*   [Q1] fetch.Queue.Next(ctx): the caller loops the worker's pull step  *)
+(*        on a goroutine it owns; the step that observes cancellation     *)
+(*        sets the queue's own closed flag under the fetch lock and wakes *)
+(*        every AwaitBatchEnd waiter; from then on every method returns   *)
+(*        ErrClosed: each hold starts with stopped(ctx) (CloseStep).      *)
+(*   [Q2] AwaitBatchEnd(ctx): a sync.Cond on the fetch lock replacing the  *)
+(*        capacity channel (today AwaitChainsyncHeaderCapacity             *)
+(*        chainsync.go:1805, on the gouroboros chain-sync client           *)
+(*        goroutine). The waiter checks under the lock whether the batch   *)
+(*        it saw has ended (idle, or a later generation began) and waits;  *)
+(*        cancellation wakes it through context.AfterFunc (Await).         *)
+(*   [Q3] batch.State phases: idle, reserved, requested, streaming, plus   *)
+(*        continuing. Begin's guard (Busy, queue.go:145: Ready assigned or *)
+(*        Continuing) and the capacity predicate (BatchIdle, today         *)
+(*        chainsync.go:1820: request bound or Continuing) stay distinct.   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -135,9 +152,20 @@ CONSTANTS
     TrackRace,            \* record the owner race (OwnerReadOrdered needs it)
     MaxSend,              \* headers each peer may deliver in all (99: no bound)
     StartOver,            \* same-connection fork restarts allowed (0: none)
-    Reserve               \* "none" as today; "restart": a fork restart
+    Reserve,              \* "none" as today; "restart": a fork restart
                           \* defers to a pending continuation; "full": also
                           \* a dispatch waiting for its drain counts as busy
+    CloseStep,            \* "none": the fetch worker just exits (earlier
+                          \* configs); "locked": the step that observes
+                          \* cancellation sets the queue's closed flag under
+                          \* BF [Q1]; "unlocked": mutation
+    Await                 \* "none": no AwaitBatchEnd caller; "end": waiters
+                          \* are woken at batch end, teardown, the close and
+                          \* by a cancellation callback that takes BF (the
+                          \* design as written); "idle": also wherever the
+                          \* batch turns idle without ending (a continuation
+                          \* that clears, a reservation that ends); "unlocked":
+                          \* "idle" with a callback that skips BF (mutation)
 
 None == "none"
 
@@ -153,7 +181,13 @@ IsTarget == Mode = "target"
 \* Literally: "Procs is defined as: if IsTarget then the set of strings
 \* cs, bf, rs, ap, cl, iw, fw; otherwise cs, bf, rs, ap, cl, c1, c2, rp,
 \* wd, fl. ContSlots is the set of c1 and c2."
+\* In English: "An AwaitBatchEnd caller is modelled (target only): the
+\* waiter wt (the chain-sync client goroutine) and cx, the goroutine
+\* context.AfterFunc runs the cancellation callback on."
+AwOn == IsTarget /\ Await # "none"
+IdleWake == Await \in {"idle", "unlocked"}
 Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "sw", "iw", "fw"}
+                          \cup (IF AwOn THEN {"wt", "cx"} ELSE {})
          ELSE {"cs", "bf", "rs", "ap", "cl", "sw", "c1", "c2", "rp", "wd", "fl"}
 ContSlots == {"c1", "c2"}
 
@@ -179,7 +213,7 @@ Rank(l) == CASE l = "CS" -> 1 [] l = "RB" -> 2 [] l = "GA" -> 3 [] l = "LS" -> 4
 \* In English: "Where a goroutine rests when it has nothing to do."
 \* Literally: "Home(p) is idle for the five fixed goroutines, loop for the
 \* two workers and off for an on-demand slot."
-Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl", "sw"} -> "idle"
+Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl", "sw", "wt"} -> "idle"
              [] p \in {"iw", "fw"} -> "loop"
              [] OTHER -> "off"
 
@@ -329,6 +363,43 @@ Owner == IF f.on \/ h.hq # <<>>
 \* Literally: "Busy is f.on or f.cont or f.rsv."
 Busy == f.on \/ f.cont \/ f.rsv
 
+\* In English: "batch.State's phase [Q3]. Reserved: a dispatch waiting for
+\* its drain (marked only with the reservation fix) or a batch begun by a
+\* header path whose request is not bound yet (its RequestRange in flight
+\* with BF released, "db"); requested: bound, no block yet; streaming:
+\* blocks received. The worker's dispatch binds at the send (abstraction),
+\* so it goes straight to requested. Continuing is the flag f.cont."
+Phase == CASE f.rsv -> "reserved"
+           [] f.on /\ \E p \in Procs : pc[p] = "db" -> "reserved"
+           [] f.on /\ f.pb = <<>> -> "requested"
+           [] f.on -> "streaming"
+           [] OTHER -> "idle"
+
+\* In English: "batch.State.Idle(), AwaitBatchEnd's predicate: idle phase
+\* and no continuation pending. Today (and in P4d) a reserved batch counts
+\* as idle, which is today's capacity predicate (request bound or
+\* Continuing, chainsync.go:1820); with the reservation fix it does not.
+\* Distinct from Busy, Begin's guard, which counts a begun batch from the
+\* begin on."
+BatchIdle == /\ ~f.cont
+             /\ \/ Phase = "idle"
+                \/ Phase = "reserved" /\ Reserve # "full"
+
+\* In English: "batch.State.Ended(gen): the batch a waiter saw at gen has
+\* ended: idle, or a later batch began. f.bg is the begin generation's
+\* parity (flipped only when a waiter is modelled); one waiter sees at
+\* most one begin between two checks of a broadcast, so parity suffices."
+Ended(gen) == BatchIdle \/ f.bg # gen
+
+\* In English: "stopped(ctx) for the waiter: the queue is closed, or
+\* the waiter's own context is cancelled."
+Stopped == f.closed \/ sig.ctx
+
+\* In English: "batchEnded.Broadcast(): a waiter parked in Wait gets a
+\* pending notification; with no waiter parked it does nothing (a later
+\* Wait takes a newer ticket)."
+Wake(ss) == IF AwOn THEN [ss EXCEPT !.bc = @ \/ pc["wt"] = "cw"] ELSE ss
+
 \* In English: "A dispatch to y must first wait for y's earlier requests to
 \* leave the request table [N15]: one a fork restart tore down but did not
 \* release, or (only modelled when StartOver > 0, so earlier configs keep
@@ -351,7 +422,8 @@ Init ==
     /\ f = [on |-> FALSE, peer |-> None, gen |-> 0,
             tracked |-> [x \in Peers |-> 0], discard |-> [x \in Peers |-> 0],
             net |-> [x \in Peers |-> <<>>], pb |-> <<>>, cont |-> FALSE,
-            empties |-> 0, held |-> [x \in Peers |-> 0], rsv |-> FALSE]
+            empties |-> 0, held |-> [x \in Peers |-> 0], rsv |-> FALSE,
+            closed |-> FALSE, bg |-> 0]
     /\ t = [wd |-> FALSE, fresh |-> FALSE, fl |-> FALSE, fires |-> 0]
     /\ c = [chain |-> <<>>, applied |-> 0, gen |-> 0, commits |-> 0]
     /\ bus = [q |-> <<>>, win |-> [x \in Peers |-> FALSE],
@@ -359,10 +431,11 @@ Init ==
               lpub |-> 0, att |-> TRUE]
     /\ pend = [p \in Procs |-> <<>>]
     /\ closed = FALSE
-    /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE]
+    /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE,
+              bc |-> FALSE, ctx |-> FALSE, aw |-> 0]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
-               race |-> FALSE, over |-> FALSE]
+               race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* Taking and releasing locks held across steps.
@@ -607,12 +680,13 @@ HdrRelease(p) ==
 \* under BF, unless a batch runs or a continuation is pending."
 \* Literally: "HdrFetch(p): pc[p] = "hf" and BF free; the pair for BF is
 \* recorded. If BusyCheck holds and a batch is on or a continuation
-\* pending, p moves on; else p takes BF and dispatches to its header's
-\* peer, returning to "hdn"."
+\* pending, or the queue is closed (stopped, ErrClosed [Q1]), p moves on;
+\* else p takes BF and dispatches to its header's peer, returning to
+\* "hdn"."
 HdrFetch(p) ==
     /\ pc[p] = "hf" /\ own["BF"] = None
     /\ edges' = AddE(EH(Held(p), {"BF"}))
-    /\ IF BusyCheck /\ Busy
+    /\ IF (BusyCheck /\ Busy) \/ f.closed
        THEN /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
             /\ UNCHANGED <<own, arg>>
        ELSE /\ own' = [own EXCEPT !["BF"] = p]
@@ -651,8 +725,9 @@ HdrRestart(p) ==
                      ELSE /\ g' = [g EXCEPT !.r = @ \ {p}]
                           /\ pc' = [pc EXCEPT ![p] = AfterHdr(p)]
                           /\ UNCHANGED <<own, arg>>
-                  /\ UNCHANGED <<f, t, c>>
+                  /\ UNCHANGED <<f, t, c, sig>>
              ELSE /\ g' = [g EXCEPT !.r = @ \ {p}]
+                  /\ sig' = IF f.on THEN Wake(sig) ELSE sig
                   /\ own' = [own EXCEPT !["BF"] = p]
                   /\ arg' = [arg EXCEPT ![p].y = x, ![p].ret = "hdn"]
                   /\ pc' = [pc EXCEPT ![p] = "d0"]
@@ -668,7 +743,7 @@ HdrRestart(p) ==
                           /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = FALSE]
                      ELSE /\ h' = [h EXCEPT !.fr = @ + 1]
                           /\ UNCHANGED <<f, t, c>>
-    /\ UNCHANGED <<bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<bus, pend, closed, hist>>
 
 \* In English: "Back from a dispatch started by a header: release BF."
 \* Literally: "HdrDone(p): at "hdn" holding BF, p releases BF and moves on
@@ -771,13 +846,18 @@ RbPub(p) ==
 \* nothing left to drain (DWait otherwise). The begin records whether a
 \* batch was already on: nothing re-checks that after the drain wait
 \* [N15], and Ready is assigned, not reopened. Either outcome ends a
-\* reservation."
+\* reservation; with nothing queued the batch stays idle, which wakes the
+\* AwaitBatchEnd waiter only with IdleWake. A begin records whether the
+\* queue was already closed (NoBeginAfterClosed): the begin runs in
+\* the hold that checked stopped(ctx), so only an exit that skips BF can
+\* get in between [Q1]."
 DBegin(p) ==
     /\ pc[p] = "d0" /\ ~Drain(arg[p].y)
     /\ edges' = AddE(EH(Held(p), {"FL", "RDY"}))
     /\ IF h.hq = <<>>
        THEN /\ t' = [t EXCEPT !.fl = FALSE]
             /\ f' = [f EXCEPT !.rsv = FALSE]
+            /\ sig' = IF IdleWake THEN Wake(sig) ELSE sig
             /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
             /\ UNCHANGED <<own, arg, hist>>
        ELSE LET y == arg[p].y
@@ -785,8 +865,11 @@ DBegin(p) ==
                 full == [i \in 1..Len(b) + 1 |-> IF i <= Len(b) THEN b[i] ELSE 0]
                 f1 == [f EXCEPT !.on = TRUE, !.peer = y, !.gen = c.gen,
                                 !.pb = <<>>, !.tracked[y] = @ + 1,
-                                !.rsv = FALSE]
-            IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on]
+                                !.rsv = FALSE,
+                                !.bg = IF AwOn THEN 1 - @ ELSE @]
+            IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on,
+                                       !.beginClosed = @ \/ f.closed]
+               /\ UNCHANGED sig
                /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
                   \/ /\ f.empties < MaxEmpty
                      /\ f' = [f1 EXCEPT !.net[y] = Append(@, 0),
@@ -799,7 +882,7 @@ DBegin(p) ==
                           [] OTHER -> "fin"]
                /\ arg' = IF pc'[p] = Home(p) THEN [arg EXCEPT ![p] = NoArg]
                          ELSE arg
-    /\ UNCHANGED <<g, h, c, bus, pend, closed, sig>>
+    /\ UNCHANGED <<g, h, c, bus, pend, closed>>
 
 \* In English: "The drain wait [N15]: y still has a request in the table,
 \* so the flush timer is stopped and BF released until it drains. Busy
@@ -865,15 +948,16 @@ DBind(p) == Acquire(p, "BF", "db", arg[p].ret)
 \* closed check and the start are separate steps). Target: signal the fetch
 \* worker. ff is the fetch state to start from and next where p goes."
 \* Literally: "ContStart(p, ff, next): in the target the pending flag and
-\* the cont signal are set and p goes to next; today with ContGateUnlocked
+\* the cont signal are set (on ss: the signals after any broadcast the
+\* caller makes) and p goes to next; today with ContGateUnlocked
 \* the flag is set unless closed and p goes to "bsp" (or next if closed);
 \* otherwise the pair for CONT is recorded, the flag set unless closed,
 \* and unless closed a free slot is started at "k0" (overflow is recorded
 \* if none is free)."
-ContStart(p, ff, next) ==
+ContStart(p, ff, ss, next) ==
     IF IsTarget
     THEN /\ f' = [ff EXCEPT !.cont = TRUE]
-         /\ sig' = [sig EXCEPT !.cont = TRUE]
+         /\ sig' = [ss EXCEPT !.cont = TRUE]
          /\ pc' = [pc EXCEPT ![p] = next]
          /\ UNCHANGED hist
     ELSE IF ContGateUnlocked
@@ -913,7 +997,9 @@ ContSpawn(p) ==
 
 \* In English: "A continuation worker: take BF, clear the pending flag, and
 \* unless closed dispatch the queued range to some peer
-\* (selectInitialBlockfetchConn)."
+\* (selectInitialBlockfetchConn). Clearing the flag can make the batch
+\* idle, so today's code signals capacity there (chainsync.go:7824,
+\* 7865, 7870); with IdleWake the waiter is woken there too."
 \* Literally: "ContRun(p): pc[p] = "k0" and BF free; p takes BF and the
 \* pending flag is cleared; if closed p finishes, else for some peer y it
 \* dispatches to y returning to "fin"."
@@ -922,13 +1008,14 @@ ContRun(p) ==
     /\ own' = [own EXCEPT !["BF"] = p]
     /\ edges' = AddE(EH(Held(p), {"BF"}))
     /\ f' = [f EXCEPT !.cont = FALSE]
+    /\ sig' = IF IdleWake THEN Wake(sig) ELSE sig
     /\ IF closed
        THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
             /\ UNCHANGED arg
        ELSE \E y \in Peers :
             /\ arg' = [arg EXCEPT ![p].y = y, ![p].ret = "fin"]
             /\ pc' = [pc EXCEPT ![p] = "d0"]
-    /\ UNCHANGED <<g, h, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<g, h, t, c, bus, pend, closed, hist>>
 
 -----------------------------------------------------------------------------
 \* The block-fetch subscriber [N6]
@@ -1054,7 +1141,8 @@ BfQueueHeld ==
 \* must be readable; the chain becomes r[1], the watchdog is disarmed, the
 \* batch ends with
 \* x's request released, and one of the three follow-ups applies (the
-\* replay starts the rp slot if it is off, or signals the intake worker)."
+\* replay starts the rp slot if it is off, or signals the intake worker).
+\* The batch ended, so an AwaitBatchEnd waiter is woken (Wake)."
 BfDone ==
     /\ pc["bf"] = "b2"
     /\ LET x == arg["bf"].x
@@ -1073,10 +1161,11 @@ BfDone ==
                     /\ edges' = AddE(EH(Held("bf"), {"RDY", "BH"}))
                     /\ IF cand = {} \/ closed
                        THEN /\ pc' = [pc EXCEPT !["bf"] = "fin"]
-                            /\ UNCHANGED <<sig, arg>>
+                            /\ sig' = Wake(sig)
+                            /\ UNCHANGED arg
                        ELSE IF IsTarget
                        THEN \E y \in cand :
-                              /\ sig' = [sig EXCEPT !.replay =
+                              /\ sig' = [Wake(sig) EXCEPT !.replay =
                                            IF @ = None THEN y ELSE @]
                               /\ pc' = [pc EXCEPT !["bf"] = "fin"]
                               /\ UNCHANGED arg
@@ -1098,11 +1187,12 @@ BfDone ==
                     /\ pend' = RsPend(pend, "bf", bus, x)
                     /\ edges' = AddE(EH(Held("bf"), {"RDY"} \cup RsLeaves))
                     /\ pc' = [pc EXCEPT !["bf"] = "fin"]
-                    /\ UNCHANGED <<sig, arg, hist>>
+                    /\ sig' = Wake(sig)
+                    /\ UNCHANGED <<arg, hist>>
                [] OTHER ->
                     /\ h' = [h EXCEPT !.hq = r[2]]
                     /\ edges' = AddE(EH(Held("bf"), {"RDY"}) \cup ContE("bf"))
-                    /\ ContStart("bf", f1, "fin")
+                    /\ ContStart("bf", f1, Wake(sig), "fin")
                     /\ UNCHANGED <<bus, pend, arg>>
     /\ UNCHANGED <<own, g, closed>>
 
@@ -1161,8 +1251,9 @@ WdRun(p) ==
     /\ t' = [t EXCEPT !.fresh = FALSE]
     /\ IF ~t.fresh \/ ~f.on
        THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
-            /\ UNCHANGED <<f, h, arg>>
+            /\ UNCHANGED <<f, h, arg, sig>>
        ELSE /\ f' = TearDown(f)
+            /\ sig' = Wake(sig)
             /\ IF \E r \in Peers : r # f.peer
                THEN \E r \in Peers \ {f.peer} :
                       /\ arg' = [arg EXCEPT ![p].y = r, ![p].ret = "fin"]
@@ -1171,7 +1262,7 @@ WdRun(p) ==
                ELSE /\ h' = [h EXCEPT !.hq = <<>>, !.owner = None]
                     /\ pc' = [pc EXCEPT ![p] = "fin"]
                     /\ UNCHANGED arg
-    /\ UNCHANGED <<g, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<g, c, bus, pend, closed, hist>>
 
 \* In English: "The flush handler [N10], once it holds CS and BF: start a
 \* continuation if not closed, no batch runs, none is pending and headers
@@ -1185,7 +1276,7 @@ FlRun(p) ==
     /\ IF closed \/ (BusyCheck /\ Busy) \/ h.hq = <<>>
        THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
             /\ UNCHANGED <<f, sig, hist>>
-       ELSE ContStart(p, f, "fin")
+       ELSE ContStart(p, f, sig, "fin")
     /\ UNCHANGED <<arg, own, g, h, t, c, bus, pend, closed>>
 
 -----------------------------------------------------------------------------
@@ -1247,10 +1338,11 @@ IwLoop ==
     /\ UNCHANGED <<own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 
 \* In English: "The target's fetch worker: on a continuation or watchdog
-\* signal it runs that job; once closed it may exit."
+\* signal it runs that job; once closed (its context cancelled) it may
+\* exit, through the closing step ("x0") when CloseStep is modelled."
 \* Literally: "FwLoop: pc[fw] = "loop"; either the cont signal is set
 \* (cleared; fw goes to "k0"), or the watchdog signal is set (cleared; fw
-\* goes to "w0"), or closed holds and fw exits."
+\* goes to "w0"), or closed holds and fw exits (or goes to "x0")."
 FwLoop ==
     /\ IsTarget /\ pc["fw"] = "loop"
     /\ \/ /\ sig.cont
@@ -1260,8 +1352,104 @@ FwLoop ==
           /\ sig' = [sig EXCEPT !.wd = FALSE]
           /\ pc' = [pc EXCEPT !["fw"] = "w0"]
        \/ /\ closed
-          /\ pc' = [pc EXCEPT !["fw"] = "exit"]
+          /\ pc' = [pc EXCEPT !["fw"] = IF CloseStep = "none" THEN "exit" ELSE "x0"]
           /\ UNCHANGED sig
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "The Next step that observes cancellation [Q1]: under BF,
+\* set the queue's closed flag and wake every AwaitBatchEnd waiter; it
+\* returns ErrClosed and the caller's loop ends. With CloseStep =
+\* "unlocked" (mutation) the flag is set without BF, so it can land
+\* between another hold's stopped(ctx) check and its begin."
+\* Literally: "FwExit: pc[fw] = "x0", BF free unless the mutation; f.closed
+\* is set, the waiter woken, and fw exits."
+FwExit ==
+    /\ pc["fw"] = "x0" /\ (CloseStep = "unlocked" \/ own["BF"] = None)
+    /\ f' = [f EXCEPT !.closed = TRUE]
+    /\ sig' = Wake(sig)
+    /\ pc' = [pc EXCEPT !["fw"] = "exit"]
+    /\ UNCHANGED <<arg, own, g, edges, h, t, c, bus, pend, closed, hist>>
+
+-----------------------------------------------------------------------------
+\* AwaitBatchEnd [Q2], target only (Await # "none"): one waiter, the
+\* chain-sync client goroutine, makes AwCalls calls.
+
+AwCalls == 1
+
+\* In English: "A call: take BF; if the queue is stopped or the batch is
+\* idle, return at once (waited false, or the error); otherwise remember
+\* the begin generation and go on to Wait, still holding BF."
+\* Literally: "AwCall: wt idle, calls remain, BF free; the call count goes
+\* up; if Stopped or BatchIdle wt stays idle, else wt holds BF, records
+\* f.bg and goes to "ce"."
+AwCall ==
+    /\ pc["wt"] = "idle" /\ sig.aw < AwCalls /\ own["BF"] = None
+    /\ IF Stopped \/ BatchIdle
+       THEN /\ sig' = [sig EXCEPT !.aw = @ + 1]
+            /\ UNCHANGED <<own, arg, pc>>
+       ELSE /\ sig' = [sig EXCEPT !.aw = @ + 1]
+            /\ own' = [own EXCEPT !["BF"] = "wt"]
+            /\ arg' = [arg EXCEPT !["wt"].n = f.bg]
+            /\ pc' = [pc EXCEPT !["wt"] = "ce"]
+    /\ UNCHANGED <<g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "batchEnded.Wait(): takes a ticket and releases BF in one
+\* step (sync.Cond adds the waiter to its list before it unlocks), then
+\* parks until a broadcast."
+\* Literally: "AwWait: wt at "ce" releases BF and goes to "cw"."
+AwWait ==
+    /\ pc["wt"] = "ce"
+    /\ own' = [own EXCEPT !["BF"] = None]
+    /\ pc' = [pc EXCEPT !["wt"] = "cw"]
+    /\ UNCHANGED <<arg, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "A broadcast releases the parked waiter, which must then
+\* take BF again."
+\* Literally: "AwWake: wt at "cw" with a pending broadcast; it is consumed
+\* and wt goes to "cr"."
+AwWake ==
+    /\ pc["wt"] = "cw" /\ sig.bc
+    /\ sig' = [sig EXCEPT !.bc = FALSE]
+    /\ pc' = [pc EXCEPT !["wt"] = "cr"]
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "Wait returns holding BF: stopped, or the batch it saw has
+\* ended, returns (waited true, or the error); otherwise wait again."
+\* Literally: "AwRecheck: wt at "cr" and BF free; if Stopped or
+\* Ended(arg[wt].n) wt is idle with no scratch record, else wt holds BF
+\* and goes to "ce"."
+AwRecheck ==
+    /\ pc["wt"] = "cr" /\ own["BF"] = None
+    /\ IF Stopped \/ Ended(arg["wt"].n)
+       THEN /\ pc' = [pc EXCEPT !["wt"] = "idle"]
+            /\ arg' = [arg EXCEPT !["wt"] = NoArg]
+            /\ UNCHANGED own
+       ELSE /\ own' = [own EXCEPT !["BF"] = "wt"]
+            /\ pc' = [pc EXCEPT !["wt"] = "ce"]
+            /\ UNCHANGED arg
+    /\ UNCHANGED <<g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The waiter's context is cancelled (once). If a call is in
+\* progress, the AfterFunc it registered starts its callback goroutine."
+\* Literally: "AwCancel: AwOn and not yet cancelled; ctx is set and, if wt
+\* is not idle, cx starts at "c0"."
+AwCancel ==
+    /\ AwOn /\ ~sig.ctx
+    /\ sig' = [sig EXCEPT !.ctx = TRUE]
+    /\ pc' = IF pc["wt"] # "idle" THEN [pc EXCEPT !["cx"] = "c0"] ELSE pc
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "The cancellation callback takes BF, broadcasts and
+\* releases it (the sync.Cond example in context.AfterFunc's
+\* documentation), so the broadcast cannot fall between a waiter's check
+\* and its Wait. With Await = "unlocked" (mutation) it broadcasts without
+\* BF."
+\* Literally: "CxRun: cx at "c0", BF free unless the mutation; the waiter
+\* is woken and cx is off."
+CxRun ==
+    /\ pc["cx"] = "c0" /\ (Await = "unlocked" \/ own["BF"] = None)
+    /\ sig' = Wake(sig)
+    /\ pc' = [pc EXCEPT !["cx"] = "off"]
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 
 -----------------------------------------------------------------------------
@@ -1359,10 +1547,11 @@ RsRecover ==
     /\ IF f.on
        THEN /\ f' = TearDown(f)
             /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = FALSE]
-       ELSE UNCHANGED <<f, t>>
+            /\ sig' = Wake(sig)
+       ELSE UNCHANGED <<f, t, sig>>
     /\ edges' = AddE(EH(Held("rs"), {"RDY"}))
     /\ pc' = [pc EXCEPT !["rs"] = "fin"]
-    /\ UNCHANGED <<arg, own, g, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<arg, own, g, c, bus, pend, closed, hist>>
 
 -----------------------------------------------------------------------------
 \* The apply loop [N13]: commit under W, then publish under G for write.
@@ -1647,7 +1836,9 @@ Step(p) ==
                      \/ ApExit))
     \/ (p = "cl" /\ (CloseCur \/ CloseTgt))
     \/ (p = "iw" /\ IwLoop)
-    \/ (p = "fw" /\ FwLoop)
+    \/ (p = "fw" /\ (FwLoop \/ FwExit))
+    \/ (p = "wt" /\ (AwCall \/ AwWait \/ AwWake \/ AwRecheck))
+    \/ (p = "cx" /\ CxRun)
 
 \* In English: "Nothing left to do: every goroutine is at rest."
 \* Literally: "Quiet holds when every pc[p] is one of idle, off, loop,
@@ -1662,7 +1853,7 @@ Quiet == \A p \in Procs : pc[p] \in {"idle", "off", "loop", "exit", "stopped",
 \* FireFl, or some x has Expire(x), or Quiet holds and vars are unchanged."
 Next ==
     \/ \E p \in Procs : Step(p)
-    \/ FireWd \/ FireFl
+    \/ FireWd \/ FireFl \/ AwCancel
     \/ \E x \in Peers : Expire(x)
     \/ (Quiet /\ UNCHANGED vars)
 
@@ -1776,13 +1967,31 @@ LockOrder ==
 \* Literally: "NoTimerAfterClose: hist.late is FALSE."
 NoTimerAfterClose == ~hist.late
 
+\* In English: "No batch begins after the queue was closed [Q1]."
+\* Literally: "NoBeginAfterClosed: hist.beginClosed is FALSE."
+NoBeginAfterClosed == ~hist.beginClosed
+
+\* In English: "No lost wakeup [Q2]: whenever BF is free and the waiter is
+\* parked with nothing pending to release it, the reason it would return
+\* does not hold: the batch is not idle, the queue is not closed, and its
+\* context is not cancelled with the callback already run. (A waiter whose
+\* batch was replaced by a later one is woken when that one ends; the
+\* predicate then returns at once.)"
+\* Literally: "NoLostWakeup: with AwOn, wt at "cw", BF free and no pending
+\* broadcast, none of BatchIdle, f.closed, or ctx with cx off holds."
+NoLostWakeup ==
+    AwOn /\ pc["wt"] = "cw" /\ own["BF"] = None /\ ~sig.bc
+        => ~(BatchIdle \/ f.closed \/ (sig.ctx /\ pc["cx"] = "off"))
+
 \* In English: "When Close has returned, every goroutine the ledger owns
-\* has exited (the resync subscriber belongs to the ouroboros package)."
-\* Literally: "CloseJoins: if pc[cl] is done then every p other than rs
-\* and cl is off, exit or stopped."
+\* has exited (the resync subscriber belongs to the ouroboros package, the
+\* AwaitBatchEnd waiter to gouroboros and its callback to context)."
+\* Literally: "CloseJoins: if pc[cl] is done then every p other than rs,
+\* cl, wt and cx is off, exit or stopped."
 CloseJoins ==
     pc["cl"] = "done" =>
-        \A p \in Procs \ {"rs", "cl"} : pc[p] \in {"off", "exit", "stopped"}
+        \A p \in Procs \ {"rs", "cl", "wt", "cx"} :
+            pc[p] \in {"off", "exit", "stopped"}
 
 \* In English: "When Close has returned, no continuation goroutine runs."
 \* Literally: "ContJoined: if pc[cl] is done then every continuation slot
@@ -1834,6 +2043,11 @@ ObsRefines == [][ObsNext]_obs
 AllFetched == <>(Len(c.chain) = NB)
 RequestsClear == <>[](\A x \in Peers : f.tracked[x] = 0)
 CloseReturns == CloseOn => <>(pc["cl"] = "done")
+
+\* In English: "Every AwaitBatchEnd call returns."
+\* Literally: "AwaitReturns: with AwOn, always, wt away from idle leads to
+\* wt idle."
+AwaitReturns == AwOn => [](pc["wt"] # "idle" => <>(pc["wt"] = "idle"))
 
 \* In English: "Peers are interchangeable."
 \* Literally: "Sym is the set of permutations of Peers."

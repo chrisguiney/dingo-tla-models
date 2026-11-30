@@ -152,6 +152,9 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `StartOver` | same-connection fork restarts allowed (`HdrRestart`); 0 in every config before M-N6, which also leaves the drain wait unmodelled there |
 | `Reserve` | `"none"` (today and the pure refactor); `"restart"`: a fork restart defers to a pending continuation (probe); `"full"`: also a dispatch waiting for its drain is a reservation `Busy` counts (the F-N6 fix) |
 | `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
+| `Inbox` | Intake: `"none"` (a goroutine per finished fork candidate, today); `"handoff"`: `fork.Switcher` with the handed-off state (fetch-queue design step 0, since superseded by a pull); `"nohandoff"`, `"unlocked"`: mutations (see "Fetch queue API") |
+| `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation |
+| `Await` | target: `"none"` (no AwaitBatchEnd caller); `"end"`, `"idle"`, `"unlocked"`: the condition-variable wait and where it is woken (see "Fetch queue API") |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
 
@@ -170,7 +173,10 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `LockOrder` | current: the order graph is acyclic; target: every pair goes outward-in by `Rank` and no leaf wraps another lock |
 | `NoTimerAfterClose`, `CloseJoins`, `ContJoined` | no timer fires after Close returns; Close joins every ledger-owned goroutine; no continuation runs after Close |
 | `ObsRefines` | each step changes the observables (headers sent, last handled index per peer and kind, chain, resync publications) only as `ObsNext` allows; both modes refine it |
-| `AllFetched`, `RequestsClear`, `CloseReturns` | liveness |
+| `NoBeginAfterClosed` | no batch begins after the queue's closing step set closed |
+| `NoLostWakeup` | an AwaitBatchEnd waiter is never parked, with BF free and no broadcast pending, while the batch is idle, the queue is closed or its cancelled context's callback has run |
+| `SubmitIntoEmpty`, `NoSubmitAfterClosed` | Intake: the fork switcher's slot is submitted into only when empty, and never after the queue's closing step |
+| `AllFetched`, `RequestsClear`, `CloseReturns`, `AwaitReturns` | liveness |
 
 `ObsRefines` is the refinement argument: the observable variables of either
 mode change only by `ObsNext`, the same action, so the target exhibits no
@@ -380,7 +386,9 @@ and the watchdog never take CS (grep).
 
 TLC 2.19, `-workers auto`, through `heavy-run` with `-metadir` on its
 temporary directory. Net configs keep two peers; Intake configs use three
-connections with SYMMETRY.
+connections with SYMMETRY. The Intake rows are as re-measured by M-FETCH-API
+(cc15d76, `-workers 10`); the Net rows are unchanged by every later
+re-run.
 
 Net configs keep two peers, except the 3-peer configs. The full
 `Current3.cfg` and `Target3.cfg` (NB 2, one switch, one empty answer) hit a
@@ -432,19 +440,19 @@ every verdict is unchanged.
 | `LedgerStateNetTargetSwitchStayOrderBug.cfg` | **fails** `LockOrder` | 28 | 12 | 0s |
 | `LedgerStateNetTargetTimerBug.cfg` | **fails** `NoTimerAfterClose` | 16,528 | 24 | 2s |
 | `LedgerStateNetTargetVerifyUnderFetchBug.cfg` | **fails**: deadlock | 84,115 | 48 | 2s |
-| `LedgerStateIntakeCurrent.cfg` | passes | 10,198,358 | 33 | 27s |
-| `LedgerStateIntakeCurrentClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 3,840 | 10 | 1s |
-| `LedgerStateIntakeCurrentDeferBug.cfg` | **fails** `SessionExclusive` | 9,657 | 9 | 1s |
-| `LedgerStateIntakeCurrentForgetBug.cfg` | **fails** `ClosedClean` | 4,780 | 9 | 0s |
-| `LedgerStateIntakeCurrentHoldBug.cfg` | **fails** `HoldDrains` | 1,866,054 | 16 | 4s |
-| `LedgerStateIntakeCurrentHoldPreBug.cfg` | **fails** `NoAdmitWhileFlagged` | 4,997,104 | 18 | 10s |
-| `LedgerStateIntakeCurrentReset.cfg` | passes | 7,086,060 | 33 | 19s |
-| `LedgerStateIntakeCurrentResidueBug.cfg` | **fails** `NoResidue` | 818 | 8 | 1s |
-| `LedgerStateIntakeTarget.cfg` | passes | 10,198,358 | 33 | 26s |
-| `LedgerStateIntakeTargetFixed.cfg` | passes | 18,469,361 | 38 | 47s |
-| `LedgerStateIntakeTargetHoldBug.cfg` | **fails** `HoldDrains` | 1,969,210 | 15 | 4s |
-| `LedgerStateIntakeTargetReset.cfg` | passes | 7,086,060 | 33 | 19s |
-| `LedgerStateIntakeTargetSites.cfg` | passes | 10,209,614 | 30 | 28s |
+| `LedgerStateIntakeCurrent.cfg` | passes | 9,728,365 | 33 | 38s |
+| `LedgerStateIntakeCurrentClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 3,458 | 9 | 00s |
+| `LedgerStateIntakeCurrentDeferBug.cfg` | **fails** `SessionExclusive` | 11,049 | 9 | 00s |
+| `LedgerStateIntakeCurrentForgetBug.cfg` | **fails** `ClosedClean` | 11,731 | 9 | 00s |
+| `LedgerStateIntakeCurrentHoldBug.cfg` | **fails** `HoldDrains` | 2,112,994 | 16 | 07s |
+| `LedgerStateIntakeCurrentHoldPreBug.cfg` | **fails** `NoAdmitWhileFlagged` | 4,705,142 | 18 | 15s |
+| `LedgerStateIntakeCurrentReset.cfg` | passes | 6,968,512 | 33 | 29s |
+| `LedgerStateIntakeCurrentResidueBug.cfg` | **fails** `NoResidue` | 3,561 | 8 | 00s |
+| `LedgerStateIntakeTarget.cfg` | passes | 9,728,365 | 33 | 39s |
+| `LedgerStateIntakeTargetFixed.cfg` | passes | 18,150,449 | 38 | 01min 11s |
+| `LedgerStateIntakeTargetHoldBug.cfg` | **fails** `HoldDrains` | 2,149,466 | 16 | 07s |
+| `LedgerStateIntakeTargetReset.cfg` | passes | 6,968,512 | 33 | 29s |
+| `LedgerStateIntakeTargetSites.cfg` | passes | 10,179,388 | 30 | 46s |
 | `LedgerStateNetTargetResyncQueued.cfg` | passes | 50,545 | 82 | 1s |
 | `LedgerStateNetTargetAuditStayBug.cfg` | **fails**: deadlock | 44,947 | 37 | 2s |
 | `LedgerStateNetTargetSwitchStay.cfg` | passes | 9,324,468 | 124 | 78s |
@@ -454,9 +462,9 @@ every verdict is unchanged.
 | `LedgerStateNetTarget3Switch.cfg` | passes | 1,611,399 | 96 | 17s |
 | `LedgerStateNetCurrent3Empty.cfg` | passes | 2,463,615 | 96 | 30s |
 | `LedgerStateNetTarget3Empty.cfg` | passes | 3,731,942 | 104 | 33s |
-| `LedgerStateIntakeCurrentOrder.cfg` | passes | 12 | 9 | 0s |
-| `LedgerStateIntakeTargetOrder.cfg` | passes | 12 | 9 | 1s |
-| `LedgerStateIntakeCurrentSites.cfg` | passes | 10,209,614 | 30 | 28s |
+| `LedgerStateIntakeCurrentOrder.cfg` | passes | 12 | 9 | 00s |
+| `LedgerStateIntakeTargetOrder.cfg` | passes | 12 | 9 | 00s |
+| `LedgerStateIntakeCurrentSites.cfg` | passes | 10,179,388 | 30 | 46s |
 
 ### Coverage
 
@@ -484,7 +492,7 @@ steps (the per-step gains are measured on the original counts).
 | R5 | `MaxSend` header-delivery cap | bounding | none on the existing configs (99 never binds; counts identical to the previous step); makes the 3-peer configs finite |
 | R4 | `BfBlock` skips `BfVerify` when `ApplyOn = FALSE` | exact | 1.1x on `Current` (1.05M to 0.93M) and `CurrentRollback` (3.53M to 3.16M); none where `ApplyOn = TRUE` |
 | R6 | the 3-peer configs split into `*3Switch` and `*3Empty`; two-peer `CurrentSwitch` and `TargetSwitch` added | bounding | the original `Current3` and `Target3` do not finish in 2 h; the four new configs finish in 12-33 s |
-| R8 | Intake `lastAct` behind `TrackLastAct` | exact | none measured: Intake counts are unchanged and they already finish in under a minute |
+| R8 | Intake `lastAct` behind `TrackLastAct` | exact | 1.0-1.05x on the Intake configs that set it FALSE: `IntakeCurrent` and `IntakeTarget` 10,198,358 to 9,728,365, `IntakeCurrentReset` and `IntakeTargetReset` 7,086,060 to 6,968,512, the two `Sites` 10,209,614 to 10,179,388, `IntakeTargetFixed` 18,469,361 to 18,150,449 (measured by M-FETCH-API at cc15d76) |
 
 Overall (R1-R4): `Current` 2.3x, `CurrentClose` 2.5x, `CurrentRollback` 3.8x,
 `Target` 2.0x, `TargetRollback` 2.4x, `TargetSwitchStay` 3.7x. Exact steps
@@ -823,7 +831,9 @@ BF). The Intake configs (spec untouched) keep their verdicts, but their
 counts are lower than the Intake rows above (`IntakeCurrent` 9,728,365
 against 10,198,358, `IntakeCurrentReset` 6,968,512 against 7,086,060):
 that predates this change, most likely 0922b40's `TrackLastAct` gating,
-whose "none measured" entry in the reductions table is then wrong.
+whose "none measured" entry in the reductions table is then wrong. (M-FETCH-API re-measured
+them at cc15d76: the Intake rows above and R8 are corrected; times there
+are at `-workers 10`.)
 
 A probe of the fix in current mode (`TargetReserve` with `Mode =
 "current"`, not committed) passes at 727,515 states.
@@ -886,3 +896,266 @@ fails.
 Not modelled: the shadow-win source of a stale table entry (it needs
 `blockfetch-client`'s shadow request), and Close while a dispatch waits
 (the code's wait also ends on the ledger context).
+
+## Fetch queue API (M-FETCH-API)
+
+Models the target side of the block-fetch queue design
+(`DESIGN-fetch-queue.md` Part II with the amendments of sections 23-27,
+and the names settled since: the worker lifecycle is a pull step
+`Next(ctx) ([]event.Event, error)` that the caller loops on a goroutine
+it owns, and the fork hand-off is `fork.Switcher` with
+`Submit(fetch.ForkCandidate)`, `Idle()` and `Next(ctx)`) for P4d and step
+0. Every item is behind a constant (`Inbox` in Intake; `CloseStep`,
+`Await` in Net) that is `"none"` in every earlier config, so those keep
+their exact state counts and verdicts. Steps 3-6 (chain-owned
+generation, delivery split, owner to intake, delivery stage) and the
+move of the post-range reactions out from under the fetch lock are not
+modelled here.
+
+### What each item adds
+
+1. **Fork hand-off through `fork.Switcher`, superseded.** This models a hand-off the design has since replaced with a pull (`fetch.TakeCandidate(ctx)`, a blocking take over a cond var, the candidate a fetch variable whose phase is freed at the take as `fork_candidate.go:226` does); model step M5 replaces it, around `CandidateNotLost` and `OneSwitchAtATime`. (Step 0, section 23; Intake,
+   `Inbox = "handoff"`.) `FkFetch` is `FetchCandidate`: refused while a
+   candidate is in progress or handed off, and once the queue is closed.
+   `FkDone` is the start of the candidate's RangeDone hold
+   (stopped(ctx); a candidate a close or reset discarded submits
+   nothing); `FkSubmit` is `Switcher.Submit` in the same hold. The
+   candidate stays `"handed"` (`Idle()` false) until the switcher
+   finishes it: `FkRecv` (its `Next` step's receive) then `FkBody` ([S9]
+   under CS, `Install` or `Drop` in P4d) sets `Idle()` again. Shutdown:
+   `FkCancel` (the shared context), `FqExit` (fetch.Queue's step that
+   observes it sets closed; it waits for a Submit's hold to end),
+   `FkExit` (the switcher's `Next` returns `ErrClosed`). The slot is never
+   closed. Two candidates may be fetched in all. `Inbox = "nohandoff"`
+   drops the handed-off state (fetch is free again at the Submit);
+   `Inbox = "unlocked"` sets closed without waiting for the Submit's hold.
+   Intake models this because `FkStart`/`FkBody` live there; the Net
+   model has no fork candidate.
+2. **The closing step and `closed`** (section 24 with `Next(ctx)`; Net,
+   `CloseStep = "locked"`). What existed: `FwLoop` exits on cancellation,
+   `CloseTgt` waits for it, and the watchdog stop after that wait
+   (`TargetTimerBug`). What differs: the loop's exit now goes through
+   `FwExit`, the `Next` step that observes cancellation, which sets the
+   queue's own `f.closed` under BF and wakes AwaitBatchEnd waiters; from
+   then on every method returns `ErrClosed`: `HdrFetch` (every intake-side
+   `Fetch`) refuses, and `DBegin` records a begin made after it
+   (`NoBeginAfterClosed`). `CloseStep = "unlocked"` sets it without BF.
+   Whether the step is `Run`'s deferred exit or a pulled `Next` changes
+   nothing here: the step that observes cancellation sets closed under
+   the lock. The worker's own continuation and watchdog cannot run after
+   it, and the drain-wait retake (`DWake`, `DTimeout`) and the fork
+   restart only run with `StartOver > 0`, which no `CloseStep` config
+   sets.
+3. **AwaitBatchEnd as a condition variable** (sections 24-25; Net,
+   `Await`). A waiter process `wt` (the chain-sync client goroutine,
+   `AwaitChainsyncHeaderCapacity` today) and `cx` (the goroutine
+   `context.AfterFunc` runs its callback on). `AwCall` takes BF, returns at
+   once if stopped or `BatchIdle`, else remembers the begin generation and
+   goes on to `AwWait` (ticket and unlock in one step, as `sync.Cond`
+   does); `AwWake` consumes a broadcast; `AwRecheck` takes BF again and
+   returns if stopped or `Ended(gen)`, else waits again. `AwCancel`
+   cancels the waiter's context once; if a call is in progress its
+   callback `CxRun` takes BF and broadcasts. `Wake` is the broadcast. It
+   runs at every batch end (`BfDone`) and teardown (`WdRun`, `RsRecover`,
+   `HdrRestart`), in the closing step (`FwExit`) and in the callback; with
+   `Await = "idle"` also where the batch turns idle without ending
+   (`ContRun` clearing `continuing`, `DBegin` with an empty queue ending a
+   reservation). `Await = "end"` is the design as written (no wake at
+   those two); `Await = "unlocked"` is `"idle"` with a callback that skips
+   BF. The begin generation is a parity bit, `f.bg`, flipped by `DBegin`
+   only when a waiter is modelled; one waiter sees at most one begin
+   between two checks, so parity is enough. Bounds: one waiter making one
+   call, one cancellation, and a broadcast is a pending flag (`sig.bc`),
+   not a count.
+
+   **Property chosen**: the lost wakeup is a safety invariant,
+   `NoLostWakeup`: whenever BF is free and the waiter is parked with no
+   broadcast pending, none of its return conditions holds (batch idle,
+   queue closed, or context cancelled with the callback already run). A
+   liveness form ("a cancelled waiter eventually returns") cannot tell
+   the cancel bug apart: the batch ends later and its broadcast releases
+   the waiter anyway. At quiescence a parked waiter is also a TLC
+   deadlock (`cw` is not a rest state), so the deadlock check covers the
+   case where nothing will ever wake it. `AwaitReturns` (every call
+   returns) is checked under the spec's usual weak fairness in the small
+   `LiveTargetAwait`. A waiter whose batch was replaced by a later one is
+   woken when that one ends (the predicate then returns at once); waking
+   it at the begin would only send it back to wait, since a batch is
+   running.
+
+   **Size**: the first `TargetAwait` (TargetClose's environment plus a
+   watchdog firing, an empty answer and a fork header) was stopped after
+   68 minutes at 435,519,948 distinct states with the queue still
+   growing, against 6.0M for `Target`. The configs now carry the waiter
+   only where it is needed: no switch, rollback, empty answer or apply
+   loop, two headers per peer (`MaxSend = 2`, the R5 cap), SYMMETRY over
+   `Peers` (safety only; the waiter and callback are processes, not peer
+   values, so it stays sound); `TargetAwait` adds the fork header (the
+   queue clear behind a pending continuation), `TargetAwaitTimeout` a
+   watchdog firing instead. `LockOrder` is not checked there: the waiter
+   and the callback take BF holding nothing and add no pair
+   (`TargetCloseStep` checks it).
+4. **Events returned, published after the outermost unlock** (section
+   27). Covered by the existing `NoPublishUnderLock`, nothing added. The
+   target steps that produce publications are `Mismatch` (the resync
+   request, made with CS and the pin held), `BfDone`'s resync branch (BF
+   held) and `RbPub` (the peer rollback's LocalLedgerRollback). The first
+   two append to `pend[p]`, the goroutine's own list, which `Finish`
+   publishes only after releasing every lock the goroutine holds: that is
+   "the caller appends the returned events and publishes after its
+   outermost unlock", with the resync requester returning its event.
+   `RbPub` is F-C1: inline under CS and RB with `ResyncInline = TRUE`
+   (`TargetResyncInlineBug`), returned and queued with `FALSE`
+   (`TargetResyncQueued` passes). If section 27's "injected dependencies
+   follow suit" is applied to the rollback runner too, F-C1 is fixed and
+   `TargetResyncQueued` is the config. None of the new steps (`FwExit`,
+   `Aw*`, `CxRun`, the Intake hand-off) publishes. Not modelled as
+   publishers: the fetch worker's failure paths (a failed continuation
+   dispatch requests a resync; the `Next` step would return it) and the
+   chain switch's fresh-cursor resync (Intake `SwBody` changes the
+   coalescing state, Net's `SwRun` queues no publication).
+5. **Batch phases** (section 25). `Phase` names `batch.State`'s phase over
+   the model state; `f.cont` is `continuing`:
+
+   | Phase | Model |
+   | --- | --- |
+   | idle | `~f.on /\ ~f.rsv` |
+   | reserved | `f.rsv` (a dispatch waiting for its drain, marked only with `Reserve = "full"`), or `f.on` with a header path at `"db"` (begun, `RequestRange` in flight, request not bound) |
+   | requested | `f.on`, bound, no block queued (`f.pb = <<>>`) |
+   | streaming | `f.on`, blocks queued |
+   | continuing | `f.cont` |
+
+   `Busy` (Begin's guard, today's `Ready.Ch != nil || Continuing`,
+   `queue.go:145`) and `BatchIdle` (`Idle()`, today's capacity predicate
+   inverted: request bound or `Continuing`, `chainsync.go:1820`) are
+   separate operators and differ in the reserved phase: a begun batch is
+   `Busy` from the begin on but counts as idle for AwaitBatchEnd until its
+   request is bound. With `Reserve = "full"` (step 2, M-N6's fix) the
+   drain wait is reserved, `Busy` counts it and `BatchIdle` treats
+   reserved as not idle. The worker's dispatch binds at the send
+   (existing abstraction), so its batch goes straight to requested.
+6. **Two holds around I/O** (section 25). No change: `DBegin`/`DBind`
+   already sit at the design's positions.
+
+   | Design (`Fetch`) | Hold | Model |
+   | --- | --- | --- |
+   | `begin` | 1: lock; stopped; Busy; stop the flush timer; begin; arm the watchdog | `HdrFetch` (takes BF, stopped and Busy checks), `DBegin` (begin, release BF) |
+   | `RequestRange` | none of fetch's (the intake caller keeps CS: allowance) | `"db"` |
+   | `record` | 2: lock; generation recheck; bind the request ID | `DBind` (takes BF), `HdrDone` (releases) |
+   | drain wait before `begin` | its own hold boundary (only with `StartOver > 0`) | `DWait` (release), `DWake`/`DTimeout` (retake) |
+
+   The generation recheck in `record` is not modelled: `DBind` binds
+   unconditionally and late answers are attributed by
+   `specs/blockfetch-client`. The worker's dispatch finishes after the
+   send, without the second hold (existing abstraction).
+
+### Design method -> model action
+
+P4d `fetch.Queue` (section 20.2, as amended: `Received`/`RangeDone` for
+`Block`/`Done`, `AwaitBatchEnd` for `Capacity`, `Next(ctx)` for
+`Start`/`Close`, `Candidates()` replaced by submitting to
+`fork.Switcher`).
+
+| Method | Model actions | Covered |
+| --- | --- | --- |
+| `Received` | Net `BfTake`, `BfBlock`, `BfVerify`, `BfQueue` (`BfDiscard`, `BfStale` for a stale block) | yes |
+| `RangeDone` | Net `BfTake`, `BfDone`, `BfDiscard`, `BfStale`; Intake `BfDone`, and `FkDone`+`FkSubmit` for a candidate's range | yes |
+| `Claim` | Net `Claim` (`ClaimLeafA`/`B` mutation) | yes |
+| `Owner` | Net `RpStart`'s owner read with `OwnerReadUnderFetch` | yes |
+| `Fenced` | none: S1's failed-peer fence is abstracted | **no** |
+| `Fetch` | Net `HdrFetch` -> `DBegin` (`DWait`/`DWake`/`DTimeout`) -> `DBind` -> `HdrDone`; `FlRun`'s continuation start; Intake batch starts in `CsHeader`, `DispBody`, `RsBody`, `FkBody` | yes |
+| `Refetch` | Net `HdrRestart` (`StartOver > 0`) | yes |
+| `Drop` | Net `Mismatch`'s queue clear; Intake `CsClosed`, `CsInv`, `FkBody`'s failed-drain branch | yes |
+| `Reset` | Net `RsRecover`; Intake `RsBody`, `ApBody`, `NhDiscard`, `NhRelease`, `CsRollback`'s loop break | yes |
+| `Adopt`, `Deselect` | Intake `FgBody` (S11); selection cleared by the reset paths | Intake only |
+| `Switch` | Net `SwStart`, `SwRun`; Intake `SwBody` | yes |
+| `ConnClosed` | Intake `CcBody` | Intake only |
+| `AwaitBatchEnd` | Net `AwCall`, `AwWait`, `AwWake`, `AwRecheck`, `AwCancel`, `CxRun`; `Wake` at every site in item 3 | yes |
+| `FetchCandidate` | Intake `FkFetch` (`FkStart` today) | yes |
+| `Install` | Intake `FkBody` (install and drain; ends the handed-off state) | Intake only; no Net lock steps |
+| `Rollback` | Net `CsRollback` .. `RbQueue` (BF held by the peer rollback); recovery rewinds are `specs/ledgerstate-rollback`'s | peer path only |
+| `Stats` | none (reads) | **no** |
+| `Next(ctx)` (worker step) | Net `FwLoop` and the job it picks, `FwExit` for the closing step, `CloseTgt` `t4`/`t4s`; Intake `FkCancel`, `FqExit` | yes |
+| internal continuation | Net `ContStart`, `FwLoop`, `ContRun` | yes |
+| internal watchdog | Net `FireWd`, `FwLoop`, `WdRun` | yes |
+| internal candidate timeout (`fork_candidate.go:171`) | none | **no** |
+| `fork.Switcher` `Submit`, `Idle`, `Next` | Intake `FkSubmit`; `ib.ph` (`Idle()` is `ph # "handed"`); `FkRecv`, `FkBody`, `FkExit` | yes |
+
+### Results
+
+TLC 2.19, `-workers 10`, through `heavy-run`, on a scratch copy of the
+spec directory.
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateIntakeTargetInbox.cfg` | passes | 879,426 | 31 | 04s |
+| `LedgerStateIntakeTargetInboxFixed.cfg` | passes | 47,232,205 | 40 | 03min 46s |
+| `LedgerStateIntakeTargetInboxSubmitBug.cfg` | **fails** `SubmitIntoEmpty` | 222 | 11 | 00s |
+| `LedgerStateIntakeTargetInboxExitBug.cfg` | **fails** `NoSubmitAfterClosed` | 212 | 11 | 00s |
+| `LedgerStateIntakeTargetInboxClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 18,290 | 11 | 00s |
+| `LedgerStateNetTargetCloseStep.cfg` | passes | 3,916,351 | 82 | 38s |
+| `LedgerStateNetTargetCloseStepBug.cfg` | **fails** `NoBeginAfterClosed` | 833 | 14 | 00s |
+| `LedgerStateNetTargetAwait.cfg` | passes | 4,742,369 | 77 | 51s |
+| `LedgerStateNetTargetAwaitTimeout.cfg` | passes | 5,013,126 | 67 | 50s |
+| `LedgerStateNetTargetAwaitEndBug.cfg` | **fails** `NoLostWakeup` | 89,813 | 41 | 01s |
+| `LedgerStateNetTargetAwaitCancelBug.cfg` | **fails** `NoLostWakeup` | 336 | 15 | 00s |
+| `LedgerStateNetLiveTargetAwait.cfg` | passes | 3,502,726 | 69 | 07min 20s |
+
+Traces (each read):
+
+- `IntakeTargetInboxSubmitBug`: candidate 1 fetched, its range done,
+  submitted (fetch free again); candidate 2 fetched and submitted while
+  the switcher has not received candidate 1.
+- `IntakeTargetInboxExitBug`: the candidate's RangeDone hold passes
+  stopped(ctx); the context is cancelled and the closing step sets
+  closed inside that hold; the Submit follows.
+- `IntakeTargetInboxClosedActionBug`: the candidate is submitted and
+  received; its connection closes and S3 runs; the switcher takes CS and
+  acts for the closed connection (F-C8, kept by the hand-off).
+- `TargetCloseStepBug`: a header path takes BF and passes stopped; Close
+  cancels; the worker's closing step sets closed without BF; the header
+  path begins a batch.
+- `TargetAwaitCancelBug`: a batch is running; the waiter takes BF and
+  finds it not idle and its context live; the context is cancelled and
+  the callback broadcasts without BF (nobody parked yet); the waiter
+  parks.
+- `TargetAwaitEndBug` (40-41 states): BatchDone adds block 1 and
+  schedules a continuation for header 2; a fork header's resync makes the
+  recovery clear the queue (no batch on, so no teardown and no
+  broadcast); the waiter finds the batch not idle (continuing) and parks;
+  the continuation clears `continuing` and finds nothing to begin. The
+  batch is idle, nothing broadcasts, and the waiter stays parked; the
+  last state is also quiescent (a deadlock).
+
+### Design gaps the model exposed
+
+1. **AwaitBatchEnd must also be woken where `continuing` clears without
+   a batch** (`TargetAwaitEndBug`). Sections 24-25 say the cond is woken
+   "where a batch ends and on Run's exit". `Idle()` is "idle phase and no
+   continuation pending", so it also turns true when a continuation
+   clears and begins nothing (empty queue, closed, failed dispatch).
+   Today's code signals capacity there (`continueBlockfetchLocked`,
+   `chainsync.go:7824`, `7865`, `7870`), so the design as written drops a
+   wakeup the code has. Rule for P4d: broadcast wherever `Idle()` can turn
+   true, i.e. in the shell after any core transition that clears the
+   batch, `continuing` or a reservation; `Await = "idle"` passes.
+2. **What ends the handed-off state when the candidate is discarded.**
+   The model ends it only when the switcher finishes the candidate
+   (`Idle()` set again in its CS hold, where P4d's `Install`/`Drop` run).
+   A close or reset that discards the candidate while it is handed off
+   (`fc = None`) leaves `Idle()` false until then; fetch must not fetch a
+   new candidate on the strength of the discard alone. With `nohandoff`
+   that is exactly the submit-into-full trace.
+3. **F-C8 is kept by the hand-off** (`IntakeTargetInboxClosedActionBug`):
+   the Submit happens while the connection is live, and the close lands
+   between the receive and the switcher's CS hold. The existing fix
+   (`CandChecksLive`) still works with it (`IntakeTargetInboxFixed`).
+
+### Invariants, runtime checks and Go tests
+
+| Invariant (spec) | Runtime check | Go test |
+| --- | --- | --- |
+| `SubmitIntoEmpty` (Intake) | `check.Pre(len(s.slot) == 0)` in `Switcher.Submit`; `check.Pre(sw.Idle())` in fetch before it submits; `check.Post(!s.Idle())` after `Submit` | `TestSwitcherSubmitIntoEmpty` (two candidates, slow switcher: the second is not submitted until the first is finished); `TestFetchCandidateRefusedWhileHandedOff` |
+| `NoSubmitAfterClosed` (Intake), `NoBeginAfterClosed` (Net) | `stopped(ctx)` first in every hold, returning `ErrClosed`; `check.Pre(!st.closed)` in the core's `Begin` and before `Submit`; `check.Held(&q.mu)` in the closing step that sets `closed` | `TestNextClosedRefusesFetch` (Fetch after the closing `Next` gets `ErrClosed`, no request made); `TestNextClosedNoSubmit`; `TestNextClosingWaitsForHold` (a hook inside the begin hold: the closing step blocks until it ends) |
+| `NoLostWakeup` (Net) | core transitions that can make `Idle()` true say so and the shell broadcasts: `check.Post(st.Idle() == wasIdle \|\| woke)` before the shell's unlock; `check.Held(&q.mu)` in the AfterFunc callback before `Broadcast` | `TestAwaitBatchEndWakesOnContinuationIdle` (pins `TargetAwaitEndBug`'s trace: continuation clears with an empty queue, the waiter returns); `TestAwaitBatchEndCancelBetweenCheckAndWait` (a hook after the predicate check cancels the context: the call returns `ctx.Err()`); `TestAwaitBatchEndClosed` (a parked waiter gets `ErrClosed`) |
+| `AwaitReturns` (Net, liveness) | model-only (fairness); the tests above bound each call with a deadline | as above |
