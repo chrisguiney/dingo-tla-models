@@ -113,7 +113,13 @@ CONSTANTS
     TrackEdges,           \* record the lock order graph (LockOrder needs it)
     ApplyOn,              \* run the apply loop (the ls and G writer)
     LsRead,               \* network handlers read ledger fields under ls.RLock
-    MaxApply              \* chunk commits the apply loop may make in all
+    MaxApply,             \* chunk commits the apply loop may make in all
+    LsStay,               \* ls-read functions a target fix leaves on ls.RLock
+    ResyncInline,         \* the peer rollback publishes its resync inline
+    Detach,               \* a publisher stalled on a full buffer detaches
+    OwnerReadUnderFetch,  \* the replay reads the pipeline owner under BF
+    MaxSwitch,            \* chain-switch events the selector may publish
+    ForkMismatch          \* a header that fits by number may not fit by hash
 
 None == "none"
 
@@ -129,8 +135,8 @@ IsTarget == Mode = "target"
 \* Literally: "Procs is defined as: if IsTarget then the set of strings
 \* cs, bf, rs, ap, cl, iw, fw; otherwise cs, bf, rs, ap, cl, c1, c2, rp,
 \* wd, fl. ContSlots is the set of c1 and c2."
-Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "iw", "fw"}
-         ELSE {"cs", "bf", "rs", "ap", "cl", "c1", "c2", "rp", "wd", "fl"}
+Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "sw", "iw", "fw"}
+         ELSE {"cs", "bf", "rs", "ap", "cl", "sw", "c1", "c2", "rp", "wd", "fl"}
 ContSlots == {"c1", "c2"}
 
 \* In English: "Locks held for longer than one step, and every lock name
@@ -139,22 +145,23 @@ ContSlots == {"c1", "c2"}
 \* blockPipelineGatherMutex); LockU is that set with G, LS (LedgerState's
 \* embedded RWMutex) and the leaf names added; Leaves is LockU without CS,
 \* GA, LS, G, BF and W."
-ExLocks == {"CS", "GA", "BF", "BH", "W"}
+ExLocks == {"CS", "RB", "GA", "BF", "BH", "W"}
 LockU == ExLocks \cup {"G", "LS", "PH", "HM", "RH", "RC", "FL", "RDY", "CONT", "FN"}
-Leaves == LockU \ {"CS", "GA", "LS", "G", "BF", "W"}
+Leaves == LockU \ {"CS", "RB", "GA", "LS", "G", "BF", "W"}
 
-\* In English: "The target's order, outermost first: intake, the apply
-\* loop's gather lock, the snapshot write lock LS, the generation pin G,
-\* fetch, writer, then every leaf."
-\* Literally: "Rank(l) is 1 for CS, 2 for GA, 3 for LS, 4 for G, 5 for BF,
-\* 6 for W, else 9."
-Rank(l) == CASE l = "CS" -> 1 [] l = "GA" -> 2 [] l = "LS" -> 3 [] l = "G" -> 4
-             [] l = "BF" -> 5 [] l = "W" -> 6 [] OTHER -> 9
+\* In English: "The target's order, outermost first: intake, the rollback
+\* lock (rollbackMutex, state.go:5513), the apply loop's gather lock, the
+\* snapshot write lock LS, the generation pin G, fetch, writer, then every
+\* leaf."
+\* Literally: "Rank(l) is 1 for CS, 2 for RB, 3 for GA, 4 for LS, 5 for G,
+\* 6 for BF, 7 for W, else 9."
+Rank(l) == CASE l = "CS" -> 1 [] l = "RB" -> 2 [] l = "GA" -> 3 [] l = "LS" -> 4
+             [] l = "G" -> 5 [] l = "BF" -> 6 [] l = "W" -> 7 [] OTHER -> 9
 
 \* In English: "Where a goroutine rests when it has nothing to do."
 \* Literally: "Home(p) is idle for the five fixed goroutines, loop for the
 \* two workers and off for an on-demand slot."
-Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl"} -> "idle"
+Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl", "sw"} -> "idle"
              [] p \in {"iw", "fw"} -> "loop"
              [] OTHER -> "off"
 
@@ -307,7 +314,7 @@ Init ==
     /\ h = [cnt |-> [x \in Peers |-> 0], next |-> [x \in Peers |-> 1],
             last |-> [x \in Peers |-> [d |-> 0, r |-> 0]],
             buf |-> [x \in Peers |-> <<>>], owner |-> None, hq |-> <<>>,
-            rb |-> 0]
+            rb |-> 0, sw |-> 0]
     /\ f = [on |-> FALSE, peer |-> None, gen |-> 0,
             tracked |-> [x \in Peers |-> 0], discard |-> [x \in Peers |-> 0],
             net |-> [x \in Peers |-> <<>>], pb |-> <<>>, cont |-> FALSE,
@@ -315,12 +322,14 @@ Init ==
     /\ t = [wd |-> FALSE, fresh |-> FALSE, fl |-> FALSE, fires |-> 0]
     /\ c = [chain |-> <<>>, applied |-> 0, gen |-> 0, commits |-> 0]
     /\ bus = [q |-> <<>>, win |-> [x \in Peers |-> FALSE],
-              pub |-> [x \in Peers |-> 0], exp |-> [x \in Peers |-> 0]]
+              pub |-> [x \in Peers |-> 0], exp |-> [x \in Peers |-> 0],
+              lpub |-> 0, att |-> TRUE]
     /\ pend = [p \in Procs |-> <<>>]
     /\ closed = FALSE
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
-               disorder |-> FALSE]
+               disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
+               race |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* Taking and releasing locks held across steps.
@@ -350,13 +359,23 @@ Release(p, l, from, to) ==
 \* Literally: "GReadable is: the set of pending writers is empty."
 GReadable == g.q = {}
 
-\* In English: "Whether a network handler may read a ledger field now:
-\* today it takes ls.RLock (chainsync.go:516-525), which waits while the
-\* apply loop holds ls for write; reading an atomic snapshot (the target's
-\* tip.Reader) never waits."
-\* Literally: "LsReadable is: LsRead is false, or nobody holds LS for
-\* write."
-LsReadable == ~LsRead \/ g.lw = None
+\* In English: "Whether a network handler may read a ledger field now
+\* through the reader function s: today every one takes ls.RLock, which
+\* waits while the apply loop holds ls for write; reading an atomic
+\* snapshot (the target's tip.Reader) never waits. LsStay names the reader
+\* functions a target fix leaves on ls.RLock. The functions are
+\* "mithril" (mithrilLedgerSlotSnapshot chainsync.go:522 and
+\* mithrilTrustBoundaryPoint state.go:13792), "audit"
+\* (validationStateSnapshot chainsync.go:516, from every caller of
+\* flushPendingBlockfetchBlocksDeferred 8307, the fork-candidate install
+\* included), "switch" (PrimaryChainTip state.go:14119 from
+\* chainSwitchNeedsFreshCursorLocked 2024) and "recover" (the
+\* lastLocalRollback read of RecoverAfterLocalRollback 4674, under CS
+\* only)."
+\* Literally: "LsOn(s) is LsRead or s in LsStay; LsReadable(s) is: not
+\* LsOn(s), or nobody holds LS for write."
+LsOn(s) == LsRead \/ s \in LsStay
+LsReadable(s) == ~LsOn(s) \/ g.lw = None
 
 \* In English: "Move p on to nxt. Going to finish with nothing to publish,
 \* p releases every lock it holds and goes home in the same step: the
@@ -481,6 +500,20 @@ PinAdd(p) ==
                  /\ pc' = [pc EXCEPT ![p] = "hm"]
     /\ UNCHANGED <<own, f, t, c, bus, pend, closed, sig>>
 
+\* In English: "With ForkMismatch, a header whose number fits the header
+\* tip can still fail to fit (a peer on a fork: the previous hash differs,
+\* chainsync.go:5058-5070), so it takes the mismatch path with the pin held
+\* while the queue is intact. The one-chain model cannot produce that
+\* otherwise."
+\* Literally: "PinFork(p): ForkMismatch, pc[p] = "hg", G readable and n =
+\* Tip + 1; p joins G's readers, the pairs are recorded, p goes to "hm"."
+PinFork(p) ==
+    /\ ForkMismatch /\ pc[p] = "hg" /\ GReadable /\ arg[p].n = Tip + 1
+    /\ g' = [g EXCEPT !.r = @ \cup {p}]
+    /\ edges' = AddE(EH(Held(p), {"G"}) \cup HistE(Held(p) \cup {"G"}))
+    /\ pc' = [pc EXCEPT ![p] = "hm"]
+    /\ UNCHANGED <<arg, own, h, f, t, c, bus, pend, closed, sig, hist>>
+
 \* In English: "A header that does not fit: under BF, with G still pinned,
 \* the queue is cleared [chainsync.go:5302], then the resync request for
 \* its peer runs on the leaf locks."
@@ -584,14 +617,44 @@ RbChain(p) ==
                       !.gen = c.gen + 1]
     /\ h' = [h EXCEPT !.hq = <<>>]
     /\ own' = [own EXCEPT !["W"] = None]
+    /\ arg' = [arg EXCEPT ![p].ret = IF c.applied >= Len(c.chain) THEN "mv"
+                                     ELSE ""]
     /\ pc' = [pc EXCEPT ![p] = "r4"]
-    /\ UNCHANGED <<arg, g, edges, f, t, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<g, edges, f, t, bus, pend, closed, sig, hist>>
 RbQueue(p) ==
     /\ pc[p] = "r4"
     /\ h' = [h EXCEPT !.owner = None, !.next[arg[p].x] = Len(c.chain) + 1]
     /\ own' = [own EXCEPT !["BF"] = None, !["GA"] = None]
-    /\ pc' = [pc EXCEPT ![p] = "fin"]
+    /\ pc' = [pc EXCEPT ![p] = "r5"]
     /\ UNCHANGED <<arg, g, edges, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The ledger half of the peer rollback [F-C1]
+\* (rollbackWithBlocksAndIntentOptions state.go:5296-5298, reached from
+\* rollbackChainAndStateDeferredDepthIf 5687 with CS and RB still held):
+\* when the rollback moved the ledger tip (the removed block was applied;
+\* a point ahead of the durable tip returns early at 4739), it publishes a
+\* LocalLedgerRollback resync. Today that is an inline EventBus.Publish
+\* (publishLocalLedgerRollback 4584) with CS and RB held, whose subscriber
+\* (RecoverAfterLocalRollback, ouroboros/chainsync.go:4203) takes CS; with
+\* ResyncInline = FALSE (a fix, not the refactor) it is queued on
+\* pendingPublishes like every other resync."
+\* Literally: "RbPub(p): pc[p] = "r5". If ret is "mv": with ResyncInline
+\* "L" is put first in pend[p], resyncLocked is recorded and p goes to
+\* "pubL"; otherwise "L" is appended to pend[p] and p goes to "fin". If
+\* ret is not "mv", p goes to "fin"."
+RbPub(p) ==
+    /\ pc[p] = "r5"
+    /\ IF arg[p].ret = "mv"
+       THEN IF ResyncInline
+            THEN /\ pend' = [pend EXCEPT ![p] = <<"L">> \o @]
+                 /\ hist' = [hist EXCEPT !.resyncLocked = TRUE]
+                 /\ pc' = [pc EXCEPT ![p] = "pubL"]
+            ELSE /\ pend' = [pend EXCEPT ![p] = Append(@, "L")]
+                 /\ pc' = [pc EXCEPT ![p] = "fin"]
+                 /\ UNCHANGED hist
+       ELSE /\ pc' = [pc EXCEPT ![p] = "fin"]
+            /\ UNCHANGED <<pend, hist>>
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, closed, sig>>
 
 -----------------------------------------------------------------------------
 \* Dispatch [N5], by any goroutine holding BF; returns to arg[p].ret with
@@ -764,8 +827,8 @@ BfBlock ==
     /\ pc["bf"] = "b2"
     /\ LET x == arg["bf"].x IN
        /\ f.discard[x] = 0 /\ arg["bf"].n > 0 /\ f.on /\ f.peer = x
-    /\ LsReadable
-    /\ edges' = AddE(IF LsRead THEN EH(Held("bf"), {"LS"}) ELSE {})
+    /\ LsReadable("mithril")
+    /\ edges' = AddE(IF LsOn("mithril") THEN EH(Held("bf"), {"LS"}) ELSE {})
     /\ IF VerifyUnderFetch
        THEN /\ pc' = [pc EXCEPT !["bf"] = "bvx"]
             /\ UNCHANGED own
@@ -832,7 +895,7 @@ BfDone ==
            f1 == [f EXCEPT !.on = FALSE, !.pb = <<>>, !.tracked[x] = @ - 1]
            cand == {y \in Peers : h.buf[y] # <<>>}
        IN /\ f.discard[x] = 0 /\ arg["bf"].n = 0 /\ f.on /\ f.peer = x
-          /\ r[3] = 0 \/ LsReadable
+          /\ r[3] = 0 \/ LsReadable("audit")
           /\ c' = [c EXCEPT !.chain = r[1]]
           /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = FALSE]
           /\ CASE r[2] = <<>> ->
@@ -969,7 +1032,9 @@ FlRun(p) ==
 \* current header (kind "r") with the rest queued, and p goes to "hc"."
 RpStart(p) ==
     /\ pc[p] = "rp0" /\ own["CS"] = None /\ own["BH"] = None
+    /\ OwnerReadUnderFetch => own["BF"] = None
     /\ own' = [own EXCEPT !["CS"] = p]
+    /\ hist' = [hist EXCEPT !.race = @ \/ (~closed /\ ~OwnerReadUnderFetch /\ own["BF"] # None)]
     /\ LET x == arg[p].x
            b0 == h.buf[x]
            b == IF ReplayNewestFirst THEN Rev(b0) ELSE b0
@@ -980,9 +1045,11 @@ RpStart(p) ==
           ELSE /\ h' = [h EXCEPT !.buf[x] = <<>>]
                /\ arg' = [arg EXCEPT ![p].i = Head(b)[1], ![p].n = Head(b)[2],
                                      ![p].k = "r", ![p].rq = Tail(b)]
-               /\ edges' = AddE(EH(Held(p), {"CS"}) \cup {<<"CS", "BH">>})
+               /\ edges' = AddE(EH(Held(p), {"CS"}) \cup {<<"CS", "BH">>}
+                                 \cup (IF OwnerReadUnderFetch
+                                       THEN {<<"CS", "BF">>} ELSE {}))
                /\ pc' = [pc EXCEPT ![p] = "hc"]
-    /\ UNCHANGED <<g, f, t, c, bus, pend, closed, sig, hist>>
+    /\ UNCHANGED <<g, f, t, c, bus, pend, closed, sig>>
 
 \* In English: "The target's intake worker: on a replay or flush signal it
 \* runs that job; once closed it may exit."
@@ -1023,6 +1090,69 @@ FwLoop ==
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 
 -----------------------------------------------------------------------------
+\* The chain-switch subscriber [S2: handleChainSwitchEvent chainsync.go:1387]
+
+\* In English: "chainselection publishes a switch to peer y (bounded); the
+\* ledger's subscriber goroutine starts on it."
+\* Literally: "SwStart(y): sw is idle and switches remain; the count goes
+\* up, sw records y and goes to "sw1" to wait for CS."
+SwStart(y) ==
+    /\ pc["sw"] = "idle" /\ h.sw < MaxSwitch
+    /\ h' = [h EXCEPT !.sw = @ + 1]
+    /\ arg' = [arg EXCEPT !["sw"] = [NoArg EXCEPT !.x = y]]
+    /\ pc' = [pc EXCEPT !["sw"] = "sw1"]
+    /\ UNCHANGED <<own, g, edges, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "With CS (1405) and BF (1413) held: hand the header pipeline
+\* to y (handoffPipelineOnSwitchLocked 1889): a stale owner's queued
+\* fragment is dropped when no batch runs and y has buffered headers (1916-
+\* 1930), otherwise a stale owner is only released (1940); then
+\* chainSwitchNeedsFreshCursorLocked reads PrimaryChainTip under ls.RLock
+\* (2024 -> state.go:14119) while BF is still held, BF is released (1492)
+\* and, if y's buffer is to be replayed, a replay starts (1530 -> 3374)."
+\* Literally: "SwRun: pc[sw] = "sw3" holding BF, BH free and the "switch"
+\* reader readable; the pairs for BH (and LS when that reader takes ls)
+\* are recorded; with drop the queue and owner are cleared, else a stale
+\* owner is cleared; BF is released; if y has buffered headers and the
+\* pipeline is then free, a replay of y starts (the rp slot if off, or the
+\* intake worker's signal) and sw finishes."
+SwRun ==
+    /\ pc["sw"] = "sw3" /\ own["BF"] = "sw" /\ own["BH"] = None
+    /\ LsReadable("switch")
+    /\ LET y == arg["sw"].x
+           hb == h.buf[y] # <<>>
+           o == h.owner
+           drop == o # None /\ o # y /\ ~f.on /\ h.hq # <<>> /\ hb
+           h1 == IF drop THEN [h EXCEPT !.hq = <<>>, !.owner = None]
+                 ELSE IF o # None /\ o # y THEN [h EXCEPT !.owner = None]
+                 ELSE h
+           replay == hb /\ h1.hq = <<>> /\ h1.owner = None /\ ~closed
+       IN /\ h' = h1
+          /\ IF replay /\ IsTarget
+             THEN /\ sig' = [sig EXCEPT !.replay = IF @ = None THEN y ELSE @]
+                  /\ pc' = [pc EXCEPT !["sw"] = "fin"]
+                  /\ UNCHANGED arg
+             ELSE IF replay /\ pc["rp"] = "off"
+             THEN /\ arg' = [arg EXCEPT !["rp"] = [NoArg EXCEPT !.x = y]]
+                  /\ pc' = [pc EXCEPT !["sw"] = "fin", !["rp"] = "rp0"]
+                  /\ UNCHANGED sig
+             ELSE /\ pc' = [pc EXCEPT !["sw"] = "fin"]
+                  /\ UNCHANGED <<arg, sig>>
+    /\ edges' = AddE(EH(Held("sw"), {"BH"})
+                      \cup (IF LsOn("switch") THEN EH(Held("sw"), {"LS"}) ELSE {}))
+    /\ own' = [own EXCEPT !["BF"] = None]
+    /\ UNCHANGED <<g, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "The steps only the chain-switch subscriber takes."
+\* Literally: "SwStep is SwStart for some peer, taking CS at "sw1", BF at
+\* "sw2", or SwRun."
+SwStep ==
+    \/ \E y \in Peers : SwStart(y)
+    \/ Acquire("sw", "CS", "sw1", "sw2")
+    \/ Acquire("sw", "BF", "sw2", "sw3")
+    \/ SwRun
+
+-----------------------------------------------------------------------------
 \* The resync subscriber [N11], owned by the ouroboros package and not
 \* joined by the ledger's Close.
 
@@ -1030,7 +1160,7 @@ FwLoop ==
 \* Literally: "RsTake: rs is idle and the buffer is non-empty; its head
 \* becomes rs's peer and rs waits for CS."
 RsTake ==
-    /\ pc["rs"] = "idle" /\ bus.q # <<>>
+    /\ pc["rs"] = "idle" /\ bus.q # <<>> /\ bus.att
     /\ arg' = [arg EXCEPT !["rs"] = [NoArg EXCEPT !.x = Head(bus.q)]]
     /\ bus' = [bus EXCEPT !.q = Tail(@)]
     /\ pc' = [pc EXCEPT !["rs"] = "s1"]
@@ -1045,8 +1175,10 @@ RsTake ==
 \* rs finishes."
 RsRecover ==
     /\ pc["rs"] = "s3"
-    /\ h' = [h EXCEPT !.hq = <<>>, !.owner = None,
-                      !.next[arg["rs"].x] = Len(c.chain) + 1]
+    /\ h' = IF arg["rs"].x \in Peers
+            THEN [h EXCEPT !.hq = <<>>, !.owner = None,
+                           !.next[arg["rs"].x] = Len(c.chain) + 1]
+            ELSE [h EXCEPT !.hq = <<>>, !.owner = None]
     /\ IF f.on
        THEN /\ f' = TearDown(f)
             /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = FALSE]
@@ -1139,21 +1271,57 @@ Finish(p) ==
 \* with an empty buffer and starts on x at "s1", else the buffer must be
 \* shorter than BusCap and gets x; p's queue loses x, p goes to back, and
 \* pubLocked is set if locked."
+Pub(bb, x) == IF x \in Peers THEN [bb EXCEPT !.pub[x] = @ + 1]
+              ELSE [bb EXCEPT !.lpub = @ + 1]
+CanDeliver == IF BusCap = 0 THEN pc["rs"] = "idle" /\ bus.q = <<>>
+              ELSE Len(bus.q) < BusCap
 Deliver(p, back, locked) ==
     /\ pend[p] # <<>>
     /\ LET x == Head(pend[p]) IN
-       IF BusCap = 0
-       THEN /\ pc["rs"] = "idle" /\ bus.q = <<>>
-            /\ bus' = [bus EXCEPT !.pub[x] = @ + 1]
-            /\ arg' = [arg EXCEPT !["rs"] = [NoArg EXCEPT !.x = x]]
-            /\ pc' = [pc EXCEPT ![p] = back, !["rs"] = "s1"]
-       ELSE /\ Len(bus.q) < BusCap
-            /\ bus' = [bus EXCEPT !.pub[x] = @ + 1, !.q = Append(@, x)]
-            /\ pc' = [pc EXCEPT ![p] = back]
-            /\ UNCHANGED arg
+       CASE ~bus.att ->
+              /\ bus' = Pub(bus, x)
+              /\ pc' = [pc EXCEPT ![p] = back]
+              /\ UNCHANGED arg
+         [] BusCap = 0 ->
+              /\ CanDeliver
+              /\ bus' = Pub(bus, x)
+              /\ arg' = [arg EXCEPT !["rs"] = [NoArg EXCEPT !.x = x]]
+              /\ pc' = [pc EXCEPT ![p] = back, !["rs"] = "s1"]
+         [] OTHER ->
+              /\ CanDeliver
+              /\ bus' = [Pub(bus, x) EXCEPT !.q = Append(@, x)]
+              /\ pc' = [pc EXCEPT ![p] = back]
+              /\ UNCHANGED arg
     /\ pend' = [pend EXCEPT ![p] = Tail(@)]
-    /\ hist' = IF locked THEN [hist EXCEPT !.pubLocked = TRUE] ELSE hist
+    /\ hist' = IF locked /\ Head(pend[p]) # "L"
+               THEN [hist EXCEPT !.pubLocked = TRUE] ELSE hist
     /\ UNCHANGED <<own, g, edges, h, f, t, c, closed, sig>>
+
+\* In English: "The bus's detach-on-stall policy (event/event.go:516-538):
+\* a publisher parked on a full subscriber buffer gives up after the
+\* delivery timeout (RemoteDeliverTimeout, 5 s), the subscriber is
+\* unsubscribed for good and the event is lost. The resync subscriber is
+\* SubscribeFunc (ouroboros/lifecycle.go:115), so it has this policy; with
+\* Detach = FALSE the model's publisher waits forever instead (the earlier
+\* abstraction, kept for CurrentPublishUnderLockBug)."
+\* Only a wait that cannot end is modelled as timing out: the subscriber is
+\* itself waiting for a lock the publisher holds. A subscriber that is slow
+\* but progressing is assumed to drain within the timeout (not modelled).
+\* Literally: "RsBlockedBy(p): rs waits at "s1" for CS or at "s2" for BF
+\* and p holds it. DetachPub(p): Detach, the bus is attached, p is at
+\* "pub" or "pubL" with an event queued that cannot be delivered now and rs
+\* is blocked by p; the subscriber is detached, the event counted and
+\* dropped, detached is recorded and p goes on as Deliver would."
+RsBlockedBy(p) == \/ pc["rs"] = "s1" /\ own["CS"] = p
+                  \/ pc["rs"] = "s2" /\ own["BF"] = p
+DetachPub(p) ==
+    /\ Detach /\ bus.att /\ pc[p] \in {"pub", "pubL"} /\ pend[p] # <<>>
+    /\ ~CanDeliver /\ RsBlockedBy(p)
+    /\ bus' = [Pub(bus, Head(pend[p])) EXCEPT !.att = FALSE]
+    /\ pend' = [pend EXCEPT ![p] = Tail(@)]
+    /\ hist' = [hist EXCEPT !.detached = TRUE]
+    /\ pc' = [pc EXCEPT ![p] = IF pc[p] = "pub" THEN "pub" ELSE "fin"]
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, closed, sig>>
 
 \* In English: "After unlock: publish one event at a time, then go home."
 \* Literally: "Publish(p): pc[p] = "pub"; with nothing queued p goes home,
@@ -1196,8 +1364,9 @@ CloseCur ==
           /\ pc' = [pc EXCEPT !["cl"] = "k5"]
           /\ UNCHANGED <<t, closed>>
        \/ /\ pc["cl"] = "k5" /\ pc["cs"] = "idle" /\ pc["bf"] = "idle"
+          /\ pc["sw"] = "idle"
           /\ pc' = [pc EXCEPT !["cl"] = "k6", !["cs"] = "stopped",
-                              !["bf"] = "stopped"]
+                              !["bf"] = "stopped", !["sw"] = "stopped"]
           /\ UNCHANGED <<t, closed>>
        \/ /\ pc["cl"] = "k6" /\ pc["rp"] = "off"
           /\ pc' = [pc EXCEPT !["cl"] = "done"]
@@ -1218,8 +1387,9 @@ CloseTgt ==
           /\ pc' = [pc EXCEPT !["cl"] = "t2"]
           /\ UNCHANGED t
        \/ /\ pc["cl"] = "t2" /\ pc["cs"] = "idle" /\ pc["bf"] = "idle"
+          /\ pc["sw"] = "idle"
           /\ pc' = [pc EXCEPT !["cl"] = "t3", !["cs"] = "stopped",
-                              !["bf"] = "stopped"]
+                              !["bf"] = "stopped", !["sw"] = "stopped"]
           /\ UNCHANGED <<t, closed>>
        \/ /\ pc["cl"] = "t3"
           /\ t' = [t EXCEPT !.fl = FALSE]
@@ -1266,7 +1436,7 @@ BfStep ==
 RsStep ==
     \/ RsTake
     \/ Acquire("rs", "CS", "s1", "s2")
-    \/ (LsReadable /\ Acquire("rs", "BF", "s2", "s3"))
+    \/ (LsReadable("recover") /\ Acquire("rs", "BF", "s2", "s3"))
     \/ RsRecover
 
 \* In English: "Every step goroutine p can take."
@@ -1276,9 +1446,10 @@ RsStep ==
 \* alone."
 Step(p) ==
     \/ Claim(p) \/ ClaimLeafA(p) \/ ClaimLeafB(p)
-    \/ PinAdd(p) \/ Mismatch(p) \/ HdrRelease(p) \/ HdrFetch(p)
+    \/ PinAdd(p) \/ PinFork(p) \/ Mismatch(p) \/ HdrRelease(p) \/ HdrFetch(p)
     \/ HdrDone(p) \/ HdrNext(p)
-    \/ Acquire(p, "CS", "r0", "rg") \/ Acquire(p, "GA", "rg", "r1")
+    \/ Acquire(p, "CS", "r0", "rr") \/ Acquire(p, "RB", "rr", "rg")
+    \/ Acquire(p, "GA", "rg", "r1") \/ RbPub(p)
     \/ Acquire(p, "BF", "r1", "r2")
     \/ Acquire(p, "W", "r2", "r3") \/ RbChain(p) \/ RbQueue(p)
     \/ DBegin(p) \/ DBind(p)
@@ -1287,10 +1458,11 @@ Step(p) ==
     \/ Acquire(p, "CS", "f0", "f1") \/ Acquire(p, "BF", "f1", "f2")
     \/ FlRun(p)
     \/ RpStart(p)
-    \/ Finish(p) \/ Publish(p) \/ PublishLocked(p)
+    \/ Finish(p) \/ Publish(p) \/ PublishLocked(p) \/ DetachPub(p)
     \/ (p = "cs" /\ \E x \in Peers : CsHeader(x) \/ CsRollback(x))
     \/ (p = "bf" /\ BfStep)
     \/ (p = "rs" /\ RsStep)
+    \/ (p = "sw" /\ SwStep)
     \/ (p = "ap" /\ (ApStart \/ ApCommit \/ ApLock \/ ApWant \/ ApPublish
                      \/ ApExit))
     \/ (p = "cl" /\ (CloseCur \/ CloseTgt))
@@ -1377,9 +1549,30 @@ ResyncCoalesced == \A x \in Peers : bus.pub[x] <= bus.exp[x] + 1
 \* Literally: "NoSlotOverflow: hist.overflow is FALSE."
 NoSlotOverflow == ~hist.overflow
 
-\* In English: "No resync event is published while a lock is held."
+\* In English: "No event queued on pendingPublishes is published while a
+\* lock is held (the PublishUnderLock mutation breaks this). It held in
+\* every earlier config because the model's peer rollback never published
+\* at all: the inline LocalLedgerRollback resync (F-C1) was missing, so
+\* the only publications were the queued requestChainsyncResync ones."
 \* Literally: "NoPublishUnderLock: hist.pubLocked is FALSE."
 NoPublishUnderLock == ~hist.pubLocked
+
+\* In English: "The peer rollback's LocalLedgerRollback resync is never
+\* published with the intake lock held [F-C1]."
+\* Literally: "ResyncNotUnderIntake: hist.resyncLocked is FALSE."
+ResyncNotUnderIntake == ~hist.resyncLocked
+
+\* In English: "The resync subscriber is never detached by a stalled
+\* publisher: once detached the node stops reacting to every resync."
+\* Literally: "ResyncAttached: hist.detached is FALSE."
+ResyncAttached == ~hist.detached
+
+\* In English: "Every read of the pipeline owner (headerPipelineConnId) is
+\* ordered with its writes [F-C2]: every writer holds BF, so a read made
+\* without BF while another goroutine holds it may observe a write in
+\* flight (ouroboros.ConnectionId is two interface words: a torn read)."
+\* Literally: "OwnerReadOrdered: hist.race is FALSE."
+OwnerReadOrdered == ~hist.race
 
 \* In English: "The order graph: today it must be free of cycles; in the
 \* target every pair goes outward-to-inward by rank and no leaf lock is

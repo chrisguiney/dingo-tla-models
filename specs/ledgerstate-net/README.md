@@ -34,6 +34,7 @@ writer (`transactionEventMutex`), `ls` (the embedded RWMutex).
 | `queuedBlockfetchFlushMu` (FL) | the flush timer record | `queued_blockfetch_flush.go` 64, 106, 125, 142 | nothing (timer Stop only) |
 | `blockfetchContinuationMu` (CONT) | the closed check and `blockfetchContinuationWG.Add` against Close's Wait | `chainsync.go` 8105; `fork_candidate.go` 276; `state.go` 3751 | nothing |
 | `txValidationCommitMutex` (G) | snapshot publication against validation sessions; read side is the header verification generation pin | read: `chainsync.go` 6456 (pin, held across admission), `verify_header.go` 588 (momentary); write: `state.go` 2738 (`publishSnapshotsLocked`, under `ls.Lock`) | |
+| `rollbackMutex` (RB) | serializes every rollback path (`specs/ledgerstate-rollback`) | `state.go` 5513 (peer rollback, under CS), 4564 | GA, BF, W, `ls`; the F-C1 publish |
 | `blockPipelineGatherMutex` (GA) | gathered chain-iterator data against a peer rollback | write: `state.go` 5585 (peer rollback, under CS); read: 7021/7141 (chain iterator) | BF, W |
 
 ### Every place two are held together
@@ -68,7 +69,8 @@ writer (`transactionEventMutex`), `ls` (the embedded RWMutex).
 | BF | blob transaction deleting deferred-header markers (stale batch) | 8213 -> `database/deferred_header_marker.go` 112 |
 | BF | `ls.RLock` (row 5 above) | 7031, 8307 |
 | CS, GA, BF | the writer mutex (W) and chain truncation with its undo events | `state.go` 5628-5650 |
-| none | EventBus publish: every handler queues on `pendingPublishes` and publishes after unlock (`pending_publish.go` 24) | |
+| CS, RB | inline `EventBus.Publish` of the LocalLedgerRollback resync (F-C1); its subscriber takes CS | `state.go` 5296-5298 -> 4584, from `rollbackChainAndStateDeferredDepthIf` 5687 (callers: `chainsync.go` 3878, `fork_candidate.go` 321, `local_sibling.go` 245) |
+| none | every other EventBus publish of a CS handler: queued on `pendingPublishes`, published after unlock (`pending_publish.go` 24) | |
 | none | header verification on a fetched block: BF released first (7254, 7262) | |
 
 ### Goroutines and timers
@@ -137,6 +139,12 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `LsRead` | network handlers read ledger fields under `ls.RLock` (today) |
 | `TrackEdges` | record the lock order graph (needed only by `LockOrder`) |
 | `CloseStopsTimer` | target: `fetch.Queue.Close` stops the watchdog |
+| `LsStay` | reader functions ("mithril", "audit", "switch", "recover") left on `ls.RLock` in a target |
+| `ResyncInline` | the peer rollback publishes LocalLedgerRollback inline under CS and RB (today, and the pure-refactor target) |
+| `Detach` | a publisher blocked by a subscriber that waits for the publisher's own lock times out and detaches it (the bus's policy); FALSE waits forever |
+| `OwnerReadUnderFetch` | the replay reads the pipeline owner under BF (target) |
+| `MaxSwitch` | chain-switch events |
+| `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
 
 | Property | Meaning |
@@ -147,7 +155,9 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `AppliedOnChain` | the apply loop never passes the chain |
 | `OneLiveRequest` | one outstanding request at a time, owned by the running batch; cleared by BatchDone or teardown |
 | `ResyncCoalesced` | one resync publication per peer per coalescing window |
-| `NoPublishUnderLock` | no resync event published with a lock held |
+| `NoPublishUnderLock` | no event queued on `pendingPublishes` is published with a lock held (passed before only because the inline rollback resync was not modelled) |
+| `ResyncNotUnderIntake`, `ResyncAttached` | the LocalLedgerRollback resync is not published under CS; the resync subscriber is never detached (F-C1) |
+| `OwnerReadOrdered` | every pipeline-owner read is ordered with its writers by BF (F-C2) |
 | `LockOrder` | current: the order graph is acyclic; target: every pair goes outward-in by `Rank` and no leaf wraps another lock |
 | `NoTimerAfterClose`, `CloseJoins`, `ContJoined` | no timer fires after Close returns; Close joins every ledger-owned goroutine; no continuation runs after Close |
 | `ObsRefines` | each step changes the observables (headers sent, last handled index per peer and kind, chain, resync publications) only as `ObsNext` allows; both modes refine it |
@@ -170,6 +180,11 @@ decode pipeline and the peer rollback's drain of it are not modelled; the
 fork-candidate worker and timer are not modelled.
 
 ## Results
+
+As first committed (ef3c4c0). Every config was re-run after the
+intake-core changes; the current numbers are in "Intake state and every
+chainsyncMutex site" below (counts grew with RB, the chain-switch process
+and the detach step; every verdict is unchanged).
 
 | Config | Result | Distinct states | Time |
 | --- | --- | --- | --- |
@@ -281,3 +296,391 @@ What the intake-and-fetch phase must keep, and what it must decide:
    behind a continuation's dispatch on the same worker.
 8. The peer rollback holds intake, gather and fetch across the writer mutex
    (rule 4 of the plan does not hold for it until the rollback phase).
+
+## Intake state and every chainsyncMutex site (model-intake-core)
+
+Gates intake-core, which moves `chainsyncMutex` (CS), the state it guards
+and its handlers out of `LedgerState`. Built from the independent lock
+audit (`AUDIT-chainsyncmutex.md`, `tools/lockgraph/`) and re-read at
+`9c3aae104`; where the audit was wrong it is said below. Two parts:
+
+- `LedgerStateNet.tla` gained the rollback lock RB in the order, the
+  LocalLedgerRollback publish of the peer rollback with the bus's
+  detach-on-stall policy (F-C1), the replay goroutine's unordered owner read
+  (F-C2), the chain-switch subscriber (S2), and per-function `ls` readers
+  (`LsStay`) so the F-N1 fix can be checked against each reader (F-C6).
+- `LedgerStateIntake.tla` (new) holds the per-connection state CS guards and
+  every goroutine that takes CS, with three connections and symmetry. Each
+  CS section is one step (nothing in it waits on anything this module
+  models; the waits under CS are `LedgerStateNet`'s); what interleaves is
+  who gets CS next, the steps taken before it (hold flag, the resync
+  handler's hold check, the close handler's coalesce clear) and the
+  block-fetch goroutine, which changes intake state without CS (F-C3). It
+  also records the lock pairs every site makes and checks the combined
+  graph.
+
+### Coverage: every CS acquisition
+
+13 functions, 14 `Lock` calls (378 and 383 are two branches of one
+function), confirmed by grep at base.
+
+| Site | Lock | Goroutine (entry) | Model action |
+| --- | --- | --- | --- |
+| S1 `handleEventChainsync` | `chainsync.go` 378 (bad payload), 383 | chain-sync subscriber (`state.go` 3192) | header path: Net `CsHeader` .. `HdrDone`; Intake `CsHeader`. Rollback: Net `CsRollback`, CS -> RB -> GA -> BF -> W, `RbChain`, `RbQueue`, `RbPub`; Intake `CsRollback` (deferral, counts, loop break). Closed connection 385-398: Intake `CsClosed`. `SessionReopened` 400-414: `CsReopen`. Hold 416: `CsBody` `held` branch. Failed blockfetch peer 419-437: abstracted (a BF-only fence over the same buffer drop as the closed branch; `blockfetch-client` owns failure marking). Opening rollback 439-444: `CsRollback` first disjunct, `CsHeader` resolve. Bad payload 378: abstracted (logs only) |
+| S2 `handleChainSwitchEvent` | 1405 | chain-switch subscriber (3204) | Net `SwStart`, `SwRun` (BF held across the `PrimaryChainTip` read); Intake `SwBody` (live fallback, hand-off, fresh cursor, replay) |
+| S3 `handleConnectionClosedEvent` | 1551 | conn-closed subscriber (3208) | Intake `CcTake` (coalesce clear before CS), `CcBody` |
+| S4 `handleEventChainsyncAwaitReply` | 1619 | await-reply subscriber (3193) | Intake `DispBody("aw")`; its BF/dispatch shape is Net `HdrFetch` |
+| S5 replay closure | 3397 | replay goroutine (3388) | Net `RpStart` (+ owner race); Intake `RpBody` |
+| S6 `RecoverAfterLocalRollback` | 4668 | ouroboros resync subscriber (`ouroboros/chainsync.go` 4203) | Net `RsTake`, `RsRecover`; Intake `RsTake` (hold check before CS), `RsBody` (reset, history replay, dispatch) |
+| S7 `invalidateChainsyncHeaderAdmission` | 4833 | whichever goroutine flushes the `PeerTipAdmission` wrapper (5185-5207), after its unlock | Intake `CsInvWait`, `CsInv` (modelled on the chain-sync subscriber's own flush; from the hold's flush it runs under NH: pair NH -> CS) |
+| S8 `flushQueuedHeadersForHorizonWait` | 5766 | gouroboros chain-sync client goroutine (`AwaitChainsyncHeaderAdmission`) | Intake `DispBody("hz")` |
+| S9 `finishForkCandidate` | `fork_candidate.go` 316 | fork-candidate worker (283) | Intake `FkStart`, `FkBody` (rollback, install, drain on the candidate connection). The fork-candidate timer (192) takes BF only: role of Net `FireWd` |
+| S10 `rejectRecoveryAtMithrilBoundary` | `replay_recovery.go` 2243 | apply loop, or `ApplyTrustedBatch` under `applyMu` | Intake `ApBody` (pair AP -> CS) |
+| S11 `AdoptLocalForgedSibling` | `local_sibling.go` 147 | forge loop | Intake `FgBody` (peer-rollback pairs, chain add CS -> CH, may publish LocalLedgerRollback) |
+| S12 `resetNetworkIngestPipeline` | `network_hold.go` 146 | Mithril coordinator (`HoldNetworkIngest`, its release) | Intake `NhFlag` (flag before CS), `NhDiscard`, `NhRelWait`, `NhRelease` |
+| S13 `flushQueuedBlockfetchAfterWait` | `queued_blockfetch_flush.go` 138 | flush `AfterFunc` callback | Net `FireFl`, `FlRun`; Intake `DispBody("fl")` |
+
+Summary: 13 of 13 sites have an action; two S1 branches (bad payload,
+failed-peer fence) are abstracted for the reasons given. `handleEventBlockfetch`
+and the watchdog never take CS (grep).
+
+### Guarded state and the locks it really lives under
+
+| Field (`state.go`) | Real guard | Model | Moves to |
+| --- | --- | --- | --- |
+| `chainsyncHeaderSessions`, `chainsyncOpeningRollbacks` | CS only | Intake `sess`, `orb` | intake (CS-guarded inner struct) |
+| `freshCursorPeers`, `freshCursorStall*` | CS only; keyed by remote address, kept across reconnects by design | `fresh` | intake |
+| `unrecoverableRollbacks` | CS only; keyed by point, time window | not modelled (logging and a fatal-report threshold; no state another handler reads) | intake |
+| `lastActiveConnId`, `dropRollbackCount` | CS only; log-only | `lastAct` | intake |
+| `peerHeaderHistorySequence` | CS only | abstracted (ordering counter) | intake |
+| `bufferedHeaderEvents` | BH (fetch reaches it without CS) | `buf` | intake leaf (BH) |
+| `peerHeaderHistory*` | PH | `hist` | intake leaf (PH) |
+| `headerMismatchCounts` | HM | `mm` | intake leaf (HM) |
+| `rollbackHistory`, `rollbackCounts` (per connection and point) | RH | `rbc` | intake leaf (RH) |
+| `resyncCoalesce` | RC | `coal` | intake leaf (RC) |
+| `queuedBlockfetchFlush` | FL | Net `t.fl` | intake leaf (FL) |
+| `chainsyncState` | `ls` (written under CS + `ls.Lock`, read under `ls.RLock`) | `css` | stays with the ledger's published state; intake calls a setter |
+| `lastLocalRollbackSeq/Point` | `ls` (written under RB + `ls.Lock`) | Net `"recover"` reader | rollback owner |
+| `headerPipelineConnId` | BF, one unordered read (F-C2) | Net `h.owner`, Intake `owner` | fetch.Queue |
+| selection, batch, fork candidate, requests | BF | `sel`, `batch`, `fc` | fetch.Queue |
+| network hold flag | atomic + `networkHoldState.mu` | `held`, `hph` | ingest.Hold (leaf-clusters) |
+
+### Results
+
+TLC 2.19, `-workers auto`, through `heavy-run` with `-metadir` on its
+temporary directory. Net configs keep two peers; Intake configs use three
+connections with SYMMETRY.
+
+Net configs keep two peers: with three peers `Current` and `Target`
+(NB 2 or 3, one switch) passed 136-150 million states in 15 minutes
+without finishing; `Current3.cfg` and `Target3.cfg` (NB 2) are kept for a
+long run (not yet completed), and three-connection coverage that finished
+is in the Intake configs.
+Intake splits its sites over configs (all-sites-at-once grew past 90
+million states): `Current`/`Target` (three chain-sync events, a switch, two
+closes, replay, invalidation, block-fetch side), `Sites` (S4, S8, S13, S9),
+`Reset` (S10, S11 with the S6 recovery it triggers, S12); `Order` checks
+the fixed lock pairs of every site once (a constant). Net rows were run
+before `ForkMismatch` was added (FALSE in all of them: no behaviour
+change) except `TargetAuditStayBug` and `TargetSwitchStay`.
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateNetCurrent.cfg` | passes | 2,134,605 | 111 | 24s |
+| `LedgerStateNetCurrentClose.cfg` | passes | 684,423 | 63 | 7s |
+| `LedgerStateNetCurrentContGateBug.cfg` | **fails** `ContJoined` | 4,473 | 21 | 1s |
+| `LedgerStateNetCurrentJoinBug.cfg` | **fails** `CloseJoins` | 1,683 | 19 | 0s |
+| `LedgerStateNetCurrentLateTimerBug.cfg` | **fails** `NoTimerAfterClose` | 7,919 | 23 | 1s |
+| `LedgerStateNetCurrentPipelineRaceBug.cfg` | **fails** `OwnerReadOrdered` | 1,434 | 28 | 1s |
+| `LedgerStateNetCurrentPublishUnderLockBug.cfg` | **fails**: deadlock | 1,785 | 28 | 1s |
+| `LedgerStateNetCurrentResyncDeadlockBug.cfg` | **fails**: deadlock | 137,570 | 44 | 2s |
+| `LedgerStateNetCurrentResyncUnderLockBug.cfg` | **fails** `ResyncAttached` | 73,956 | 40 | 2s |
+| `LedgerStateNetCurrentRollback.cfg` | passes | 12,010,283 | 141 | 302s |
+| `LedgerStateNetCurrentSnapshotCycleBug.cfg` | **fails**: deadlock | 94,731 | 48 | 2s |
+| `LedgerStateNetLiveCurrent.cfg` | passes | 12,441 | 49 | 2s |
+| `LedgerStateNetLiveCurrentClose.cfg` | passes | 1,237,645 | 63 | 36s |
+| `LedgerStateNetLiveTarget.cfg` | passes | 13,637 | 57 | 2s |
+| `LedgerStateNetLiveTargetClose.cfg` | passes | 1,793,920 | 75 | 54s |
+| `LedgerStateNetTarget.cfg` | passes | 11,927,794 | 133 | 72s |
+| `LedgerStateNetTargetBusyBug.cfg` | **fails** `OneLiveRequest` | 1,025 | 27 | 1s |
+| `LedgerStateNetTargetClose.cfg` | passes | 4,586,950 | 85 | 24s |
+| `LedgerStateNetTargetHistoryWrapBug.cfg` | **fails** `LockOrder` | 4 | 4 | 1s |
+| `LedgerStateNetTargetLeafWrapBug.cfg` | **fails**: deadlock | 1,294 | 32 | 1s |
+| `LedgerStateNetTargetMithrilStayBug.cfg` | **fails**: deadlock | 97,587 | 48 | 1s |
+| `LedgerStateNetTargetNoCoalesceBug.cfg` | **fails** `ResyncCoalesced` | 1,273 | 26 | 1s |
+| `LedgerStateNetTargetPipelineRead.cfg` | passes | 6,819 | 57 | 1s |
+| `LedgerStateNetTargetReorderBug.cfg` | **fails** `HeadersInOrder` | 3,182 | 37 | 1s |
+| `LedgerStateNetTargetResyncInlineBug.cfg` | **fails** `ResyncAttached` | 6,690 | 46 | 1s |
+| `LedgerStateNetTargetRollback.cfg` | passes | 83,406,113 | 156 | 529s |
+| `LedgerStateNetTargetSnapshotCycleBug.cfg` | **fails**: deadlock | 99,970 | 48 | 2s |
+| `LedgerStateNetTargetSwitchStayOrderBug.cfg` | **fails** `LockOrder` | 31 | 10 | 1s |
+| `LedgerStateNetTargetTimerBug.cfg` | **fails** `NoTimerAfterClose` | 17,252 | 25 | 1s |
+| `LedgerStateNetTargetVerifyUnderFetchBug.cfg` | **fails**: deadlock | 108,992 | 49 | 2s |
+| `LedgerStateIntakeCurrent.cfg` | passes | 10,198,358 | 33 | 27s |
+| `LedgerStateIntakeCurrentClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 3,840 | 10 | 1s |
+| `LedgerStateIntakeCurrentDeferBug.cfg` | **fails** `SessionExclusive` | 9,657 | 9 | 1s |
+| `LedgerStateIntakeCurrentForgetBug.cfg` | **fails** `ClosedClean` | 4,780 | 9 | 0s |
+| `LedgerStateIntakeCurrentHoldBug.cfg` | **fails** `HoldDrains` | 1,866,054 | 16 | 4s |
+| `LedgerStateIntakeCurrentHoldPreBug.cfg` | **fails** `NoAdmitWhileFlagged` | 4,997,104 | 18 | 10s |
+| `LedgerStateIntakeCurrentReset.cfg` | passes | 7,086,060 | 33 | 19s |
+| `LedgerStateIntakeCurrentResidueBug.cfg` | **fails** `NoResidue` | 818 | 8 | 1s |
+| `LedgerStateIntakeTarget.cfg` | passes | 10,198,358 | 33 | 26s |
+| `LedgerStateIntakeTargetFixed.cfg` | passes | 18,469,361 | 38 | 47s |
+| `LedgerStateIntakeTargetHoldBug.cfg` | **fails** `HoldDrains` | 1,969,210 | 15 | 4s |
+| `LedgerStateIntakeTargetReset.cfg` | passes | 7,086,060 | 33 | 19s |
+| `LedgerStateIntakeTargetSites.cfg` | passes | 10,209,614 | 30 | 28s |
+| `LedgerStateNetTargetResyncQueued.cfg` | passes | 62,161 | 84 | 1s |
+| `LedgerStateNetTargetAuditStayBug.cfg` | **fails**: deadlock | 66,455 | 40 | 1s |
+| `LedgerStateNetTargetSwitchStay.cfg` | passes | 34,235,270 | 132 | 180s |
+| `LedgerStateIntakeCurrentOrder.cfg` | passes | 12 | 9 | 0s |
+| `LedgerStateIntakeTargetOrder.cfg` | passes | 12 | 9 | 1s |
+| `LedgerStateIntakeCurrentSites.cfg` | passes | 10,209,614 | 30 | 28s |
+
+Counts at a violation depend on worker timing (they vary between runs);
+every deadlock state was read and is the intended one (F-C1: the rollback
+at `pubL` holding CS and RB, the resync handler waiting for CS; F-N1 and
+its stay variants: pin holder at `hm`, block-fetch at `b2` holding BF, apply
+loop at `a4`).
+
+
+### Findings (FINDINGS.md rows F-C1..F-C8)
+
+- **F-C1 resync-publish-under-lock: reproduced.** `CurrentResyncUnderLockBug`
+  fails `ResyncAttached`: a chain-sync rollback that removed an applied block
+  holds CS and RB and publishes LocalLedgerRollback inline; the resync
+  subscriber already holds an earlier resync and waits for CS, its buffer is
+  full, the delivery times out (5 s) and the bus unsubscribes it for good:
+  from then on no resync is acted on (stale connections stay, the hold
+  release's re-intersect is lost). Without the timeout the same
+  interleaving deadlocks (`CurrentResyncDeadlockBug`). Why the old model
+  passed `NoPublishUnderLock`: its peer rollback (`RbChain`, `RbQueue`)
+  never published anything, so the only publications were the queued ones.
+  Kept by the pure refactor (`TargetResyncInlineBug`); queuing it on
+  `pendingPublishes` passes (`TargetResyncQueued`). Needs 1024 resyncs queued
+  behind one held CS in the code (`BusCap = 0` stands for that).
+- **F-C2 pipeline-conn-race: reproduced.** `CurrentPipelineRaceBug` fails
+  `OwnerReadOrdered`: the replay goroutine reads `headerPipelineConnId`
+  (3406) holding only CS while BatchDone, holding BF, clears it (2303). A
+  torn read can only skip or allow one replay (the replayed headers are
+  re-claimed under BF), so the state stays consistent; it is a data race
+  `-race` would report. The target fixes it by ownership: the field is
+  fetch.Queue's, read through its lock (`TargetPipelineRead`). This is a
+  narrowing in timing only (one more BF acquisition per replay start); the
+  user decides whether it counts as a fix.
+- **F-C3: confirmed** (not a defect): BH, PH, HM, RH, RC state is reached by
+  the block-fetch goroutine without CS; Intake's `BfDone` changes it with no
+  CS and every invariant still holds. `check.Held(&chainsyncMutex)` on
+  `requestChainsyncResync`, `takeBufferedPeerHeaders`,
+  `rejectBufferedHeaderEvents`, `isConnectionLive`, `clearQueuedHeaders`,
+  `startQueuedBlockfetchLocked` would fire.
+- **F-C4 pin-across-selector: settled benign.** The pinned `admit(true)`
+  runs after CS is released (queued by `queuePeerTipAdmission`, 4863) and
+  takes `ChainSelector.mutex`; every selector pin (selector.go 1848, 2047,
+  2066, 4884; eagerness.go 101/116/420/618) is taken before `cs.mutex`,
+  `selector.go` 1460 is dead in node wiring, the callbacks under `cs.mutex`
+  take no G, `ls`, BF or CS, and the ChainSwitch is published after the
+  selector's unlock. Order G(R) -> SEL one way only (Intake `Known`). The
+  only wait under the pin is an ordered-lane enqueue (bounded by the 5 s
+  detach of the ledger's chain-switch subscriber): a stall, not a cycle.
+- **F-C5 chain-publish-in-preflight: settled; it is F-R3, not a publish.**
+  An intent left pending at runtime (preflight failure after
+  `ensureRollbackIntent` 637, or `retainIntent`) makes the next peer
+  rollback's preflight call `RewindPrimaryChainToPoint` inside
+  `RollbackDeferredWithPreflight`, which already holds the chain's
+  `batchCommitMutex` (`chain/chain.go` 2026 -> 2410): a self-deadlock with
+  CS, RB, GA, BF and W held, before `PublishPendingChainUpdates` is reached.
+  That is peer-intent-self-deadlock (F-R3, kept). The publish itself would
+  be a bounded stall (block policy, 100k buffer, `handleEventChainUpdate`
+  takes none of the ledger locks).
+- **F-C6 fetch-ls-readers: settled.** Of the audit's 20 BF -> `ls` sites, 8
+  run inside `withBlockfetchMutexReleased` (BF released: tool artefact), 9
+  are recovery-only (F-R2, fixed in the rollback phase), and the live ones
+  are 4 reader functions: `mithrilLedgerSlotSnapshot`/`mithrilTrustBoundaryPoint`
+  and `validationStateSnapshot` (block-fetch subscriber, fork install),
+  `PrimaryChainTip` (chain switch), plus the peer-rollback preflight's
+  `validateAndEmitRollbackUndoEmitted` (`block_event.go` 585, missed by the
+  list) and `recoverRollbackIntentLocked` 504. Only readers whose BF holder
+  holds no CS can close F-N1, because every goroutine that holds the pin and
+  waits for BF holds CS: `TargetMithrilStayBug` and `TargetAuditStayBug` (a
+  fork header holding the pin, `ForkMismatch`)
+  deadlock, `TargetSwitchStay` passes. The switch, fork-install and
+  preflight readers hold CS, so they are not cycle members, but each still
+  breaks the target order (`TargetSwitchStayOrderBug`).
+- **F-C7 hold-recovery-window (new): reproduced.** The ouroboros resync
+  handler checks the hold (`ouroboros/chainsync.go` 4168) before
+  `RecoverAfterLocalRollback` waits for CS; if `HoldNetworkIngest` sets the
+  flag and runs its discard in between, recovery replays peer header
+  history (not cleared by the discard) into the header queue and starts a
+  block-fetch request while network ingest is held. The fork-candidate
+  worker has the same gap (no hold check at all). `CurrentHoldBug` fails
+  `HoldDrains` through the resync path (forged-sibling rollback publishes
+  the resync, a header is admitted, hold, discard, recovery). Effect: a
+  network request and queued headers during a Mithril import; fetched
+  blocks are dropped by the block-fetch handler's hold check (1293) and the
+  release resets the pipeline, so the damage is wasted work and an
+  outstanding request. Kept by the target (`TargetHoldBug`); re-checking
+  the hold under CS in both passes (`TargetFixed`).
+- **F-C8 closed-candidate-worker (new): reproduced.** The fork-candidate
+  worker started before its connection closed runs after the close handler
+  discarded the candidate: it re-checks only the generation and the chain
+  tip (`fork_candidate.go` 289-321), rolls back, installs, then tries to
+  drain on the dead connection, fails, drops the queue and requests a resync
+  for it (7509-7524), leaving a coalescing window for a closed connection.
+  `CurrentClosedActionBug` fails `NoActionAfterClose`. The rollback and
+  install themselves are of validated blocks, so the chain stays correct;
+  the cost is a dropped tail and a spurious resync. Kept; the fix (drop a
+  candidate whose connection is not live, or that is no longer
+  `ls.forkCandidate`) passes in `TargetFixed`.
+- Probes: `CurrentResidueBug` (state that legitimately survives a close:
+  coalescing window reopened after S3's early clear, `lastActiveConnId`,
+  rollback counts, fresh-cursor records by address) and
+  `CurrentHoldPreBug` (the audit's proposed `check.Pre(!NetworkIngestHeld())`
+  at header admission fires on a legal path: any admission between the
+  flag (71) and the discard (146), from the replay or the recovery path).
+
+Combined lock graph: no cycle through CS, RB, NH or AP in Intake's pairs
+joined with the known pairs of the other ledgerstate models (`LockOrder` in
+`IntakeCurrentOrder`). Cross-check: `lockgraph.py out/edges.tsv --merge-rw
+--drop-try --exclude exclude-edges.tsv --dump-scc` reports one component of
+six locks (`ls`, G, BF, W, `batchCommitMutex`, the local mutex at
+`verify_header.go` 338), CS not in it; that component is F-N1/F-R1..R3 and
+F-H6.
+
+### Target order: the audit's 61 violating sites
+
+| Pair (sites) | Disposition | Why |
+| --- | --- | --- |
+| W -> `ls`(R) (24) | preserved (allowance) | block apply reads through `LedgerView` under the writer and the rollback reads under it; the cycle through it needs a BF -> W holder without CS (recovery: F-R1 kept, F-R2 fixed by the rollback phase). Gone only when apply-loop/rollback read through `tip.Reader` |
+| BF -> `ls`(R) (16) | fixed by the target for the 4 live reader functions (intake-fetch-c atomic reads, which must include `PrimaryChainTip` under BF and the fork-install caller of `validationStateSnapshot`); `block_event.go` 585 and `rollback_intent.go` 504 fixed by the rollback phase (F-R2); 8 impossible (BF released in `withBlockfetchMutexReleased`); recovery-only ones fixed by the rollback phase | `TargetMithrilStayBug`, `TargetAuditStayBug`, `TargetSwitchStayOrderBug` |
+| G(R) -> `ls`(R) (6) | fixed by header-nonce | `calculateStabilityWindow` -> `era.Book.StabilityWindow` reads the published era; `epochNonceHex` moves to a `nonce.Book` leaf (F-H6) |
+| G(R) -> `ls`(W) (5) | fixed by header-nonce (F-H6) | `advanceEpochCacheToSlot` under the pin: a two-lock deadlock with `publishSnapshotsLocked` (ls W -> G W); header-nonce's `HdrLocksTargetVerifyUnderPin` |
+| W -> `ls`(W) (4) | preserved (allowance) for the rollback (`state.go` 5161 under W, M-ROLLBACK's order); fixed by header-nonce for `advanceEpochCacheToSlot` | |
+| BF -> `ls`(W) (4) | impossible for `verify_header.go` 3937/3559 (BF released); fixed by the rollback phase for `heal_truncate_gap_nonce.go` 442 and `state.go` 5161 under recovery | |
+| BF -> G(R) (2) | impossible | `selector.go` 1460 is dead in node wiring; `verify_header.go` 586 runs with BF released (7264) |
+
+New target ranks needed beyond the plan: RB between intake and gather;
+`networkHoldState.mu` and `applyMu` outside intake (NH, AP -> CS); chain
+locks after the writer; selector, peer governor, chain-sync state and
+connmanager callbacks after the chain locks (they are taken under CS and
+under the pin, never the other way). Allowances: CS -> network
+(`RequestRange`), CS/RB -> bus (F-C1), NH -> bus (the hold flush publishes
+its resync under `networkHoldState.mu`), W -> `ls`, RB -> `ls`, the chain
+barrier re-entry (F-R3).
+
+### Invariants, runtime checks and Go tests (for intake-core)
+
+| Invariant (spec) | Go function @ base | Runtime check (form) | Fires on a legal path today? | Go test to add |
+| --- | --- | --- | --- | --- |
+| `SessionExclusive` (Intake) | `resolveOpeningChainsyncRollback` `chainsync_opening_rollback.go` 133 (after 149); `deferOpeningChainsyncRollback` 86 (before 104) | structural: sessions + opening rollbacks in intake's CS-guarded inner struct; `check.Post(sess && !orb)`, `check.Pre(!sess)` (two map lookups, cheap) | no | `TestIntakeSessionExclusive` (`requireSessionExclusive` after every step); `TestIntakeOpeningRollbackNotDeferredWhileStreaming` (mirrors `CurrentDeferBug`) |
+| `ClosedClean` | `handleConnectionClosedEvent` `chainsync.go` 1534 (before 1600) | `check.Slow(func(){ check.Post(...) })` over sessions, opening rollbacks, selected/shadow/owner/candidate, tracked requests; leaf maps read under their own locks. Exclude `activeBlockfetchConnId` without a batch, coalescing, `lastActiveConnId`, rollback counts, fresh-cursor records (`NoResidue`) | no | `TestIntakeClosedConnectionClean` (`requireClosedClean`), `TestIntakeClosedConnectionResidueKept` (pins `CurrentResidueBug`; mirrors `ForgetBug` as an assertion) |
+| `FreshOnce` | `markFreshCursorRequestedLocked` 2152 | `check.Pre(!ls.freshCursorAwaitingHeadersLocked(conn))` (map lookup) | no | `TestChainSwitchFreshCursorOnce` |
+| rollback counts saturate / reset | `recordRollback` 3595; `clearRollbackHistory` 3680 | `check.Post(n == 1 || n == 2)`; `check.Post(len(counts) == 0 && len(history) == 0)` | no | `TestRecordRollbackCountsSaturate`, `TestForkSwitchClearsRollbackHistory` |
+| CS-only helpers | `forgetChainsyncSession` 192, `detectConnectionSwitch` 1682, `markFreshCursorRequestedLocked`, `resetChainsyncResyncState` 4170, `recoverPeerHeaderHistoryFromPointLocked` 4541 | structural first; else, inside intake, `check.Held(&p.mu) // acquired in HandleEvent, CloseConnection, ...` (sites per helper from `out/entry-sets.tsv`) | no | model-only (lock checks) |
+| F-C3 helpers | `requestChainsyncResync` 3077, `takeBufferedPeerHeaders` 3486, `rejectBufferedHeaderEvents` 3497, `isConnectionLive` 483 | none on CS/BF (they take their leaf); `check.Held` on CS **would fire** | yes (fetch calls them without CS) | model-only |
+| `OwnerReadOrdered` (Net, F-C2) | replay closure 3406 | structural: `headerPipelineConnId` in fetch.Queue, read through its locked method; `check.Held(&q.mu) // acquired by the fetch caller` in `clearQueuedHeaders` 2295 | n/a today (unordered read) | `TestReplayReadsPipelineOwnerUnderFetch` (`-race`) |
+| `ResyncNotUnderIntake`, `ResyncAttached` (Net, F-C1 kept) | `publishLocalLedgerRollback` `state.go` 4580 | none possible ("not held" cannot be asserted); trace region `RegionIntakeResyncPublish` | yes (every peer rollback that moves the ledger tip) | `TestPeerRollbackPublishesResyncInlineKept` (pins that the subscriber receives the event before the rollback returns) |
+| `HoldDrains` (Intake, F-C7 kept) | `RecoverAfterLocalRollback` 4656; `finishForkCandidate` `fork_candidate.go` 289 | none while kept (a `check.Pre(!NetworkIngestHeld())` would fire) | yes | `TestRecoverAfterLocalRollbackDuringHoldKept` (pins `CurrentHoldBug`) |
+| `NoActionAfterClose` (Intake, F-C8 kept) | `finishForkCandidate` 289 | none while kept | yes | `TestForkCandidateWorkerAfterCloseKept` (pins `CurrentClosedActionBug`) |
+| `NoAdmitWhileFlagged` (probe) | `handleEventChainsyncBlockHeaderWithPending` 4975 | **do not add** the audit's `check.Pre(!NetworkIngestHeld())`: it fires on a legal path | yes | `TestHeaderAdmittedBeforeHoldDiscardIsDropped` |
+| `LockOrder`, deadlock freedom (both) | | model-only (TLC; `-race`; `check.Held`) | | model-only |
+
+### Trace (BRIEF item 5)
+
+Tasks (one per handler event, started before the CS `Lock` so the wait is
+inside; constants in `internal/tracing`, `dingo.ledger.*` scheme, none at
+base): `TaskHeaderAdmission` (S1, from the refactor branch),
+`TaskChainSwitch` `dingo.ledger.chain_switch` (S2), `TaskConnClosed`
+`dingo.ledger.conn_closed` (S3), `TaskAwaitReply` `dingo.ledger.await_reply`
+(S4), `TaskHeaderReplay` (S5, refactor branch), `TaskLocalRollbackRecovery`
+`dingo.ledger.local_rollback_recovery` (S6), `TaskAdmissionInvalidate`
+`dingo.ledger.admission_invalidate` (S7), `TaskHorizonFlush`
+`dingo.ledger.horizon_flush` (S8), `TaskForkCandidate`
+`dingo.ledger.fork_candidate` (S9), `TaskMithrilReject`
+`dingo.ledger.mithril_reject` (S10), `TaskForgedSibling`
+`dingo.ledger.forged_sibling` (S11), `TaskNetworkHold`
+`dingo.ledger.network_hold` (S12), `TaskQueuedFlush`
+`dingo.ledger.queued_flush` (S13).
+
+Regions: `RegionIntakeLockWait` `dingo.ledger.intake.lock_wait` around each
+of the 14 CS `Lock` calls (start before, end when it returns);
+`RegionFetchLockWait` `dingo.ledger.fetch.lock_wait` around each BF `Lock`
+made under CS (420, 1413, 1553, 1640, 4738, 4804, 5302, 5453, 5768, 3206,
+`fork_candidate.go` 350, 416, `queued_blockfetch_flush.go` 140);
+`RegionIntakePinWait` `dingo.ledger.intake.pin_wait` (pin `RLock` 6456 from
+5069/5165); `RegionHoldLockWait` `dingo.ledger.hold.lock_wait`
+(`networkHoldState.mu`, the one lock outside CS). Blocking call-outs under
+CS: the existing `RegionBlockfetchBatchRequest` (`RequestRange`, 7872-7879),
+`RegionFetchDrainWait` `dingo.ledger.fetch.drain_wait` (10938-10999),
+`RegionIntakeRollback` `dingo.ledger.intake.rollback` (the peer rollback
+calls 3878, `fork_candidate.go` 321, `local_sibling.go` 245),
+`RegionIntakeResyncPublish` `dingo.ledger.intake.resync_publish` (F-C1,
+`state.go` 4584), `RegionIntakeCallback` `dingo.ledger.intake.callback`
+(config callbacks under CS: active connection, peer sync target,
+connection liveness, seen-header clear, peer header lookup),
+`RegionIntakeFlush` `dingo.ledger.intake.flush` (`pendingPublishes.flush`,
+after the unlock; a stall there is back-pressure, not a lock).
+
+### The intake lock in the target: unexported, taken only inside intake
+
+`chainsyncMutex` becomes an unexported field of the intake component: no
+exported `Lock`/`Unlock`/`TryLock`, no `sync.Locker` across packages, tests
+do not reach in. In the target configs every process that "takes CS" is a
+goroutine calling an intake method, never a ledger handler taking the lock:
+a named operation where the hold is one fixed body (`HandleEvent` S1,
+`SwitchChain` S2, `CloseConnection` S3, `AwaitReply` S4, the intake worker's
+replay S5, `RecoverAfterLocalRollback` S6, `InvalidateAdmission` S7,
+`FlushForHorizon` S8, `ResetForMithrilBoundary` S10, `ResetForHold(then)`
+S12, the intake worker's flush S13), and `Do(func(s *state, pub
+*pendingPublishes))` for the two callers outside intake that hold CS across
+other components' work (S9 the fork-candidate finish, S11 the forged-sibling
+adoption). One closure per hold, so every position is today's. `Do` takes
+the lock, runs the closure, unlocks, then flushes `pub` (today's
+"flush registered before Lock" order, and the chain drain), so a closure
+can never publish a queued event under the lock.
+
+Where encapsulation touches a position or a nesting (none changes one
+unless listed as a change):
+
+| Hold | Calls out while held | Calls back into intake? | Consequence for the design |
+| --- | --- | --- | --- |
+| S1 header, S5, S6, S8, S13 | fetch.Queue methods (owner claim, dispatch with BF released around `RequestRange`) | yes: fetch calls intake's resync request and buffer take (F-C3) | those intake methods must take only their leaf lock and never the intake lock, or a closure inside intake's hold self-deadlocks; fetch's two-closure dispatch keeps BF released around the network call while intake stays held (allowance) |
+| S1 rollback, S9, S11 | rollback.Runner (RB, GA, BF, W) and, S9, fetch's install; S11 the chain add | not on the same goroutine; on another one, F-C1: the runner's inline resync publish is consumed by `RecoverAfterLocalRollback`, which needs intake's lock | keep the publish inline in the runner (pure refactor; F-C1 kept). Moving it to `pub` is the fix, a behaviour change. S9: the fetch-owned worker must call `intake.Do` holding no fetch lock (it holds none today) |
+| S12 | the hold's `then` callback runs inside intake's hold while the hold mutex is held by the same goroutine | it sets the hold's atomic flag and the ledger's `chainsyncState` | `then` must touch only atomics and the ledger setter, never the hold mutex (non-reentrant); NH -> CS stays the outer order |
+| S10 | none beyond the reset | no | named operation called under `applyMu` (AP -> CS) |
+| S7 | none beyond the reset; called from a pending flush, possibly under the hold mutex | no | named operation; must not be called from inside `Do` (it takes the lock) |
+| S5 replay owner read | reads `headerPipelineConnId` | it is fetch.Queue's field | **position change**: a fetch-locked read inside the intake hold (CS -> BF), closing F-C2; timing only |
+| `chainsyncState` writes | ledger's `ls.Lock` | no | the setter stays a ledger method called inside the closure (CS -> `ls`(W) kept) |
+
+No other hold spans a call into a component that must take intake's lock on
+the same goroutine (read: the callbacks under CS go to the selector,
+connmanager, chain-sync state and peer governor, none of which calls the
+ledger's intake).
+
+### What intake-core must do differently from the plan
+
+1. The CS-only fields are 15 (sessions, opening rollbacks, fresh cursor,
+   unrecoverable rollbacks, `lastActiveConnId`, drop counts, history
+   sequence). Buffers, history, mismatch, rollback and coalesce maps keep
+   their leaf locks: fetch reaches them without CS (F-C3), so intake's
+   methods for them stay leaves and carry no `check.Held` on intake's lock.
+2. `chainsyncState` is `ls`-guarded; intake keeps calling a setter that
+   takes the ledger's lock (CS -> `ls`(W) is in the order).
+3. RB ranks between intake and gather; the hold mutex and `applyMu` rank
+   outside intake. Add both to the package's lock-order diagram.
+4. `headerPipelineConnId` must be read only through fetch.Queue (closes
+   F-C2 by construction); say so in the phase commit as a timing-only
+   change.
+5. Keep F-C1 (inline resync publish under CS+RB), F-C7 and F-C8 as they are
+   (pure refactor), with the Go tests above pinning them; the queued
+   publish and the two re-checks are ready as `TargetResyncQueued` and
+   `TargetFixed` if the user takes them.
+6. The intake-fetch-c atomic-read change for F-N1 must cover the
+   block-fetch subscriber's readers (`mithrilLedgerSlotSnapshot`,
+   `mithrilTrustBoundaryPoint`, `validationStateSnapshot`); without them
+   the target deadlocks. `PrimaryChainTip` under BF (chain switch) and the
+   preflight readers are order violations only; move them too or list
+   them as allowances.
+7. Do not add `check.Pre(!NetworkIngestHeld())` at header admission, and
+   do not assert full cleanup of a closed connection (`NoResidue`).
+8. `chainsyncMutex` is unexported; outside callers get named operations or
+   `Do` (table above). `check.Held(&p.mu)` lives only inside intake.
