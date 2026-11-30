@@ -116,6 +116,12 @@
 (*        continuing. Begin's guard (Busy, queue.go:145: Ready assigned or *)
 (*        Continuing) and the capacity predicate (BatchIdle, today         *)
 (*        chainsync.go:1820: request bound or Continuing) stay distinct.   *)
+(*   [Q4] fetch.TakeCandidate(ctx) (DESIGN-fetch-queue.md 29.4): the fork *)
+(*        Switcher's Next blocks on a second sync.Cond on the fetch lock   *)
+(*        until a candidate is fetched; the closing step broadcasts it so *)
+(*        a parked take returns ErrClosed and the ledger's group joins the *)
+(*        loop. The candidate's phases are LedgerStateIntake's subject;    *)
+(*        here no candidate is ever fetched, so the take only parks.       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -158,7 +164,11 @@ CONSTANTS
     CloseStep,            \* "none": the fetch worker just exits (earlier
                           \* configs); "locked": the step that observes
                           \* cancellation sets the queue's closed flag under
-                          \* BF [Q1]; "unlocked": mutation
+                          \* BF [Q1]; "unlocked": mutation; "take": "locked"
+                          \* with the fork Switcher's loop parked in
+                          \* TakeCandidate, which the closing step wakes
+                          \* [Q4]; "takenowake": "take" without that wake
+                          \* (mutation)
     Await                 \* "none": no AwaitBatchEnd caller; "end": waiters
                           \* are woken at batch end, teardown, the close and
                           \* by a cancellation callback that takes BF (the
@@ -186,8 +196,11 @@ IsTarget == Mode = "target"
 \* context.AfterFunc runs the cancellation callback on."
 AwOn == IsTarget /\ Await # "none"
 IdleWake == Await \in {"idle", "unlocked"}
+\* In English: "The fork Switcher's loop tk is modelled (target only)."
+TakeOn == IsTarget /\ CloseStep \in {"take", "takenowake"}
 Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "sw", "iw", "fw"}
                           \cup (IF AwOn THEN {"wt", "cx"} ELSE {})
+                          \cup (IF TakeOn THEN {"tk"} ELSE {})
          ELSE {"cs", "bf", "rs", "ap", "cl", "sw", "c1", "c2", "rp", "wd", "fl"}
 ContSlots == {"c1", "c2"}
 
@@ -214,7 +227,7 @@ Rank(l) == CASE l = "CS" -> 1 [] l = "RB" -> 2 [] l = "GA" -> 3 [] l = "LS" -> 4
 \* Literally: "Home(p) is idle for the five fixed goroutines, loop for the
 \* two workers and off for an on-demand slot."
 Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl", "sw", "wt"} -> "idle"
-             [] p \in {"iw", "fw"} -> "loop"
+             [] p \in {"iw", "fw", "tk"} -> "loop"
              [] OTHER -> "off"
 
 \* In English: "The per-goroutine scratch record: the event's peer x, the
@@ -400,6 +413,11 @@ Stopped == f.closed \/ sig.ctx
 \* Wait takes a newer ticket)."
 Wake(ss) == IF AwOn THEN [ss EXCEPT !.bc = @ \/ pc["wt"] = "cw"] ELSE ss
 
+\* In English: "candidateFetched.Broadcast() from the closing step: a parked
+\* TakeCandidate gets a pending notification (not with "takenowake")."
+WakeTake(ss) == IF CloseStep = "take" THEN [ss EXCEPT !.kb = @ \/ pc["tk"] = "kw"]
+                ELSE ss
+
 \* In English: "A dispatch to y must first wait for y's earlier requests to
 \* leave the request table [N15]: one a fork restart tore down but did not
 \* release, or (only modelled when StartOver > 0, so earlier configs keep
@@ -432,7 +450,7 @@ Init ==
     /\ pend = [p \in Procs |-> <<>>]
     /\ closed = FALSE
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE,
-              bc |-> FALSE, ctx |-> FALSE, aw |-> 0]
+              bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
                race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE]
@@ -1357,8 +1375,9 @@ FwLoop ==
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 
 \* In English: "The Next step that observes cancellation [Q1]: under BF,
-\* set the queue's closed flag and wake every AwaitBatchEnd waiter; it
-\* returns ErrClosed and the caller's loop ends. With CloseStep =
+\* set the queue's closed flag and wake every AwaitBatchEnd waiter and a
+\* parked TakeCandidate [Q4]; it returns ErrClosed and the caller's loop
+\* ends. With CloseStep =
 \* "unlocked" (mutation) the flag is set without BF, so it can land
 \* between another hold's stopped(ctx) check and its begin."
 \* Literally: "FwExit: pc[fw] = "x0", BF free unless the mutation; f.closed
@@ -1366,7 +1385,7 @@ FwLoop ==
 FwExit ==
     /\ pc["fw"] = "x0" /\ (CloseStep = "unlocked" \/ own["BF"] = None)
     /\ f' = [f EXCEPT !.closed = TRUE]
-    /\ sig' = Wake(sig)
+    /\ sig' = WakeTake(Wake(sig))
     /\ pc' = [pc EXCEPT !["fw"] = "exit"]
     /\ UNCHANGED <<arg, own, g, edges, h, t, c, bus, pend, closed, hist>>
 
@@ -1451,6 +1470,43 @@ CxRun ==
     /\ sig' = Wake(sig)
     /\ pc' = [pc EXCEPT !["cx"] = "off"]
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+-----------------------------------------------------------------------------
+\* TakeCandidate [Q4], target only (TakeOn): the fork Switcher's loop tk,
+\* owned and joined by the ledger. Its context is not modelled: it stops
+\* only on ErrClosed (see the README on context.AfterFunc).
+
+\* In English: "Switcher.Next calls TakeCandidate: take BF; a closed queue
+\* returns ErrClosed and the loop ends; otherwise (no candidate is ever
+\* fetched here) wait, still holding BF."
+TkCall ==
+    /\ pc["tk"] = "loop" /\ own["BF"] = None
+    /\ IF f.closed
+       THEN /\ pc' = [pc EXCEPT !["tk"] = "exit"] /\ UNCHANGED own
+       ELSE /\ own' = [own EXCEPT !["BF"] = "tk"]
+            /\ pc' = [pc EXCEPT !["tk"] = "ke"]
+    /\ UNCHANGED <<arg, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "candidateFetched.Wait(): ticket and unlock in one step,
+\* then park; a broadcast releases it; it retakes BF and returns
+\* ErrClosed if the queue closed, else waits again."
+TkWait ==
+    /\ pc["tk"] = "ke"
+    /\ own' = [own EXCEPT !["BF"] = None]
+    /\ pc' = [pc EXCEPT !["tk"] = "kw"]
+    /\ UNCHANGED <<arg, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+TkWake ==
+    /\ pc["tk"] = "kw" /\ sig.kb
+    /\ sig' = [sig EXCEPT !.kb = FALSE]
+    /\ pc' = [pc EXCEPT !["tk"] = "kr"]
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+TkRecheck ==
+    /\ pc["tk"] = "kr" /\ own["BF"] = None
+    /\ IF f.closed
+       THEN /\ pc' = [pc EXCEPT !["tk"] = "exit"] /\ UNCHANGED own
+       ELSE /\ own' = [own EXCEPT !["BF"] = "tk"]
+            /\ pc' = [pc EXCEPT !["tk"] = "ke"]
+    /\ UNCHANGED <<arg, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
 
 -----------------------------------------------------------------------------
 \* The chain-switch subscriber [S2: handleChainSwitchEvent chainsync.go:1387]
@@ -1767,6 +1823,7 @@ CloseTgt ==
           /\ pc' = [pc EXCEPT !["cl"] = "t4"]
           /\ UNCHANGED <<t, closed>>
        \/ /\ pc["cl"] = "t4" /\ pc["fw"] = "exit"
+          /\ (TakeOn => pc["tk"] = "exit")   \* the group joins the Switcher too
           /\ pc' = [pc EXCEPT !["cl"] = "t4s"]
           /\ UNCHANGED <<t, closed>>
        \/ /\ pc["cl"] = "t4s" /\ own["BF"] = None
@@ -1839,12 +1896,14 @@ Step(p) ==
     \/ (p = "fw" /\ (FwLoop \/ FwExit))
     \/ (p = "wt" /\ (AwCall \/ AwWait \/ AwWake \/ AwRecheck))
     \/ (p = "cx" /\ CxRun)
+    \/ (p = "tk" /\ (TkCall \/ TkWait \/ TkWake \/ TkRecheck))
 
 \* In English: "Nothing left to do: every goroutine is at rest."
 \* Literally: "Quiet holds when every pc[p] is one of idle, off, loop,
 \* exit, stopped or done."
-Quiet == \A p \in Procs : pc[p] \in {"idle", "off", "loop", "exit", "stopped",
-                                     "done"}
+Quiet == \A p \in Procs : \/ pc[p] \in {"idle", "off", "loop", "exit", "stopped",
+                                        "done"}
+                         \/ (p = "tk" /\ pc[p] = "kw")   \* no candidate yet
 
 \* In English: "A step: some goroutine steps, a timer fires, a window
 \* expires, or (only when quiet) nothing changes, so that TLC reports every
@@ -1982,6 +2041,14 @@ NoBeginAfterClosed == ~hist.beginClosed
 NoLostWakeup ==
     AwOn /\ pc["wt"] = "cw" /\ own["BF"] = None /\ ~sig.bc
         => ~(BatchIdle \/ f.closed \/ (sig.ctx /\ pc["cx"] = "off"))
+
+\* In English: "The closing step wakes a parked TakeCandidate [Q4]: whenever
+\* BF is free and the Switcher is parked with nothing pending to release
+\* it, the queue is not closed. Without it the ledger's Close hangs at its
+\* join of the Switcher's loop (the close/join property: CloseJoins cannot
+\* fail as an invariant, because Close waits for the join)."
+CloseWakesTake ==
+    TakeOn /\ pc["tk"] = "kw" /\ own["BF"] = None /\ ~sig.kb => ~f.closed
 
 \* In English: "When Close has returned, every goroutine the ledger owns
 \* has exited (the resync subscriber belongs to the ouroboros package, the

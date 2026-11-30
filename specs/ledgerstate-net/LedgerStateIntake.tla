@@ -60,18 +60,22 @@
 (* construction; the modes differ only in the lock pairs recorded and the *)
 (* order rule LockOrder applies to them.                                  *)
 (*                                                                         *)
-(* Fork candidate hand-off (DESIGN-fetch-queue.md section 23), with Inbox: *)
-(* fetch.Queue submits a fetch.ForkCandidate into the one-slot inbox of   *)
-(* fork.Switcher (Submit, never blocking, check.Pre slot empty), and only *)
-(* while Switcher.Idle(): Submit clears Idle and the switcher sets it     *)
-(* again when the candidate is finished (Install or Drop in P4d), so no   *)
-(* second candidate is submitted meanwhile ("handed off"). The switcher's *)
-(* Next(ctx) step receives, then runs [S9] under CS. Shutdown: the        *)
-(* context is cancelled, fetch.Queue's closing Next step sets closed      *)
-(* under the fetch lock so no Submit follows, the switcher's loop ends on *)
-(* the context and its caller joins it. Today                             *)
-(* (Inbox = "none") the queue spawns a goroutine per finished candidate    *)
-(* (fork_candidate.go:245, 283).                                           *)
+(* Fork candidate hand-off as a pull (M5; DESIGN-fetch-queue.md 29.4,    *)
+(* DESIGN-intake.md 29 and 47.4), with Fork # "none": the candidate is a  *)
+(* fetch variable with three phases, none, requested and fetched, all     *)
+(* under the fetch lock. FetchCandidate is accepted only in none; the     *)
+(* range's terminal event moves requested to fetched (complete) or none   *)
+(* (incomplete, failed or timed out); fork.Switcher's Next takes it with  *)
+(* fetch.TakeCandidate, which sets the phase back to none at the take as  *)
+(* fork_candidate.go:226 does today, and then runs [S9] (Pipeline's       *)
+(* SwitchFork) under CS. One Switcher, so two candidates are never        *)
+(* validated at once. The two unlocked generation reads before CS         *)
+(* (fork_candidate.go:260, 279) are dropped (decision R3); the tip check  *)
+(* under CS and the rollback guard under RB (297: tip and generation)     *)
+(* stay. The Switcher's wait and its close are LedgerStateNet's subject   *)
+(* ([Q4]). Today (Fork = "none") the queue spawns a goroutine per         *)
+(* finished candidate (fork_candidate.go:245, 283) and the model does not *)
+(* track the generation.                                                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -88,21 +92,30 @@ CONSTANTS
     DeferStreaming,   \* mutation: defer an opening rollback while streaming
     TrackEdges,       \* record the lock order graph (LockOrder needs it)
     TrackLastAct,     \* record lastActiveConnId (only NoResidue reads it)
-    Inbox             \* "none": a goroutine per candidate (today);
-                      \* "handoff": the consumer-owned inbox with the
-                      \* handed-off state; "nohandoff": the inbox without it
-                      \* (mutation)
+    Fork              \* "none": a goroutine per candidate (today); "pull":
+                      \* fetch.TakeCandidate and one fork.Switcher (M5);
+                      \* mutations of "pull": "overwrite" (FetchCandidate
+                      \* accepted while a fetched candidate waits),
+                      \* "twotakers" (two Switcher loops), "guardnogen" (the
+                      \* rollback guard re-checks the tip, not the
+                      \* generation)
 
 None == "none"
 IsTarget == Mode = "target"
+Pull == Fork # "none"
+GuardGen == Fork # "guardnogen"
 
 \* In English: "The goroutines: the chain-sync, chain-switch,
 \* connection-closed and await-reply subscribers; the replay goroutine; the
 \* resync handler; the fork-candidate worker; the Mithril coordinator
 \* (hold); the flush timer callback; the gouroboros client in the horizon
-\* wait; the apply loop at the Mithril boundary; the forge loop."
-\* Literally: "Procs is the set of those twelve names."
+\* wait; the apply loop at the Mithril boundary; the forge loop. With
+\* Fork = "twotakers" a second Switcher loop, fk2."
+\* Literally: "Procs is the set of those twelve names and Takers, the
+\* Switcher loops."
+Takers == IF Fork = "twotakers" THEN {"fk", "fk2"} ELSE {"fk"}
 Procs == {"cs", "sw", "cc", "aw", "rp", "rs", "fk", "nh", "fl", "hz", "ap", "fg"}
+         \cup Takers
 
 VARIABLES
     pc, arg, csh,      \* goroutine positions, scratch, CS holder
@@ -117,15 +130,13 @@ VARIABLES
     held, hph,         \* networkHold.held; hold phase none / flag / disc
     css, n,            \* chainsyncState (written under ls); counters
     edges, fl,         \* lock pairs seen; history flags
-    ib                 \* the fork inbox: slot, candidate phase, candidates
-                       \* fetched, context cancelled, fetch closed
+    cand                 \* the pulled candidate (Fork # "none"): its phase in
+                       \* fetch, how stale it is, candidates requested, and
+                       \* how stale each Switcher's taken candidate is
 
 vars == <<pc, arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
           rbc, coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph, css,
-          n, edges, fl, ib>>
-
-InboxOn == Inbox # "none"
-Handoff == Inbox \in {"handoff", "unlocked"}
+          n, edges, fl, cand>>
 
 -----------------------------------------------------------------------------
 \* Lock pairs. Names: NH networkHoldState.mu, AP externalIngestState.applyMu,
@@ -200,12 +211,13 @@ Allow == {<<"CS", "NET">>, <<"CS", "BUS">>, <<"RB", "BUS">>, <<"NH", "BUS">>,
 
 -----------------------------------------------------------------------------
 NoFl == [admDisc |-> FALSE, dispDisc |-> FALSE, admFlag |-> FALSE,
-         actClosed |-> FALSE, freshDup |-> FALSE, submitFull |-> FALSE,
-         submitClosed |-> FALSE]
+         actClosed |-> FALSE, freshDup |-> FALSE, staleSw |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> "idle"]
-    /\ arg = [p \in Procs |-> None]
+    \* cs's scratch is an event record from its first take on; it starts as
+    \* one too, so liveness checking never compares a string with a record.
+    /\ arg = [p \in Procs |-> IF p = "cs" THEN [x |-> None, k |-> None] ELSE None]
     /\ csh = None
     /\ live = [x \in Peers |-> TRUE]
     /\ done = [x \in Peers |-> FALSE]
@@ -221,8 +233,7 @@ Init ==
     /\ n = [ev |-> 0, sw |-> 0, ran |-> {}]
     /\ edges = {}
     /\ fl = NoFl
-    /\ ib = [slot |-> None, ph |-> "idle", k |-> 0, stop |-> FALSE,
-             fq |-> FALSE]
+    /\ cand = [ph |-> "none", st |-> "ok", k |-> 0, ts |-> [p \in Takers |-> "ok"]]
 
 AddE(s) == IF TrackEdges THEN edges \cup SiteE(s) ELSE edges
 
@@ -250,13 +261,34 @@ Rs(x) == /\ buf' = [buf EXCEPT ![x] = FALSE]
          /\ mm' = [mm EXCEPT ![x] = FALSE]
          /\ coal' = [coal EXCEPT ![x] = TRUE]
 
+\* In English: "How stale a candidate is against the ledger it was
+\* requested at: "ok"; "gen", the snapshot generation moved with the tip
+\* point unchanged (an epoch transition, or a rollback re-applied to the
+\* same point); "tip", the tip moved (the generation with it)."
+Worse(a, b) == IF "tip" \in {a, b} THEN "tip"
+               ELSE IF "gen" \in {a, b} THEN "gen" ELSE "ok"
+
+\* In English: "The ledger moved (s is "gen" or "tip"): the candidate in
+\* fetch, if any, and every taken one not yet switched to are that stale.
+\* A no-op unless Fork # "none", so today's configs keep their states."
+Moved(cv, s) ==
+    IF ~Pull THEN cv
+    ELSE [cv EXCEPT !.st = IF cv.ph = "none" THEN "ok" ELSE Worse(@, s),
+                    !.ts = [p \in Takers |->
+                              IF pc[p] \in {"w", "b"} THEN Worse(@[p], s) ELSE @[p]]]
+
+\* In English: "A reset or the candidate's connection closing discards the
+\* candidate in fetch (ls.fetch.Fork = nil today): the phase is none. A
+\* taken candidate is not in fetch and is not touched."
+Discard(cv) == IF ~Pull THEN cv ELSE [cv EXCEPT !.ph = "none", !.st = "ok"]
+
 \* In English: "p, at "w", takes CS when it is free."
 TakeCS(p) ==
     /\ pc[p] = "w" /\ csh = None
     /\ csh' = p /\ pc' = [pc EXCEPT ![p] = "b"]
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 
 \* In English: "End of a CS section: release CS and go idle."
 Rel(p) == /\ csh' = None /\ pc' = [pc EXCEPT ![p] = "idle"]
@@ -272,7 +304,7 @@ Emit(x, k) ==
     /\ n' = [n EXCEPT !.ev = @ + 1]
     /\ UNCHANGED <<pc, arg, csh, live, done, ccq, rsq, sess, orb, buf, hist, mm,
                    rbc, coal, fresh, lastAct, q, owner, sel, batch, fc, held,
-                   hph, css, edges, fl, ib>>
+                   hph, css, edges, fl, cand>>
 
 \* In English: "Connection x closes: connmanager marks it dead, then the
 \* node publishes ledger.conn_closed."
@@ -282,7 +314,7 @@ CloseConn(x) ==
     /\ ccq' = Append(ccq, x)
     /\ UNCHANGED <<pc, arg, csh, done, evq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 
 -----------------------------------------------------------------------------
 \* [S1] the chain-sync subscriber
@@ -294,7 +326,7 @@ CsTake ==
     /\ pc' = [pc EXCEPT !["cs"] = "w"]
     /\ UNCHANGED <<csh, live, done, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 
 \* In English: "An event from a connection that is no longer live: its
 \* buffer, pipeline ownership, header history and session go (385-398)."
@@ -304,7 +336,7 @@ CsClosed(x) ==
     /\ owner' = IF owner = x THEN None ELSE owner
     /\ hist' = [hist EXCEPT ![x] = FALSE]
     /\ sess' = [sess EXCEPT ![x] = FALSE] /\ orb' = [orb EXCEPT ![x] = FALSE]
-    /\ UNCHANGED <<mm, rbc, coal, fresh, lastAct, sel, batch, fc, css, fl, rsq, ib>>
+    /\ UNCHANGED <<mm, rbc, coal, fresh, lastAct, sel, batch, fc, css, fl, rsq, cand>>
 
 \* In English: "SessionReopened (400-414): forget the session, clear the
 \* coalescing window, drop buffered headers and the mismatch count."
@@ -312,7 +344,7 @@ CsReopen(x) ==
     /\ sess' = [sess EXCEPT ![x] = FALSE] /\ orb' = [orb EXCEPT ![x] = FALSE]
     /\ coal' = [coal EXCEPT ![x] = FALSE]
     /\ buf' = [buf EXCEPT ![x] = FALSE] /\ mm' = [mm EXCEPT ![x] = FALSE]
-    /\ UNCHANGED <<hist, rbc, fresh, lastAct, q, owner, sel, batch, fc, css, fl, rsq, ib>>
+    /\ UNCHANGED <<hist, rbc, fresh, lastAct, q, owner, sel, batch, fc, css, fl, rsq, cand>>
 
 \* In English: "A rollback (438-444, chainsync_opening_rollback.go): before
 \* the session's first header it may be deferred (the point is on our
@@ -326,7 +358,7 @@ CsRollback(x) ==
     \/ /\ ~sess[x] \/ DeferStreaming
        /\ orb' = [orb EXCEPT ![x] = TRUE]
        /\ UNCHANGED <<sess, buf, hist, mm, rbc, coal, fresh, lastAct, q, owner,
-                      sel, batch, fc, css, fl, rsq, ib>>
+                      sel, batch, fc, css, fl, rsq, cand>>
     \/ /\ orb' = [orb EXCEPT ![x] = FALSE]
        /\ LET c == IF rbc[x] < 2 THEN rbc[x] + 1 ELSE 2 IN
           \/ /\ c = 2   \* skipped: loop broken
@@ -334,13 +366,15 @@ CsRollback(x) ==
              /\ q' = 0 /\ owner' = None /\ sel' = None /\ batch' = None
              /\ fc' = None /\ css' = "sync"
              /\ coal' = [coal EXCEPT ![x] = TRUE]
-             /\ UNCHANGED <<sess, hist, fresh, lastAct, fl, rsq, ib>>
+             /\ cand' = Discard(cand)
+             /\ UNCHANGED <<sess, hist, fresh, lastAct, fl, rsq>>
           \/ /\ rbc' = [rbc EXCEPT ![x] = c]
              /\ q' = 0 /\ owner' = None /\ css' = "rb"
-             /\ \/ rsq' = rsq   \* ledger tip not moved
+             /\ \/ rsq' = rsq /\ UNCHANGED cand   \* ledger tip not moved
                 \/ /\ Len(rsq) < 1 /\ rsq' = Append(rsq, "L")
+                   /\ cand' = Moved(cand, "tip")
              /\ UNCHANGED <<sess, buf, hist, mm, coal, fresh, lastAct, sel, batch,
-                            fc, fl, ib>>
+                            fc, fl>>
 
 \* In English: "A header (445): its session starts (resolveOpening... 144,
 \* dropping any deferred rollback), detectConnectionSwitch records the
@@ -359,17 +393,17 @@ CsHeader(x) ==
     /\ fresh' = [fresh EXCEPT ![x] = FALSE]
     /\ \/ /\ owner \notin {None, x}
           /\ buf' = [buf EXCEPT ![x] = TRUE]
-          /\ UNCHANGED <<hist, mm, coal, q, owner, sel, batch, fl, ib>>
+          /\ UNCHANGED <<hist, mm, coal, q, owner, sel, batch, fl, cand>>
        \/ /\ hist' = [hist EXCEPT ![x] = TRUE]
           /\ owner' = x /\ q' = IF q < 2 THEN q + 1 ELSE 2
-          /\ \/ /\ UNCHANGED <<sel, batch, ib>> /\ fl' = Adm(fl)
+          /\ \/ /\ UNCHANGED <<sel, batch, cand>> /\ fl' = Adm(fl)
              \/ /\ batch = None
                 /\ batch' = x /\ sel' = x /\ fl' = Disp(Adm(fl), x)
-          /\ UNCHANGED <<buf, mm, coal, ib>>
+          /\ UNCHANGED <<buf, mm, coal, cand>>
        \/ /\ hist' = [hist EXCEPT ![x] = TRUE]
           /\ q' = 0 /\ owner' = None /\ Rs(x)
-          /\ UNCHANGED <<sel, batch, fl, ib>>
-    /\ UNCHANGED <<rbc, fc, css, rsq, ib>>
+          /\ UNCHANGED <<sel, batch, fl, cand>>
+    /\ UNCHANGED <<rbc, fc, css, rsq, cand>>
 
 CsBody ==
     /\ pc["cs"] = "b"
@@ -378,7 +412,7 @@ CsBody ==
        IN CASE ~live[x] -> CsClosed(x)
             [] e.k = "reopen" -> CsReopen(x)
             [] held -> UNCHANGED <<sess, orb, buf, hist, mm, rbc, coal, fresh,
-                                   lastAct, q, owner, sel, batch, fc, css, fl, rsq, ib>>
+                                   lastAct, q, owner, sel, batch, fc, css, fl, rsq, cand>>
             [] e.k = "rb" -> CsRollback(x)
             [] OTHER -> CsHeader(x)
     /\ edges' = AddE(IF arg["cs"].k = "rb" THEN "rb" ELSE "hdr")
@@ -387,29 +421,30 @@ CsBody ==
     /\ \/ Rel("cs")
        \/ /\ arg["cs"].k = "hdr" /\ live[arg["cs"].x] /\ "inv" \notin n.ran
           /\ csh' = None /\ pc' = [pc EXCEPT !["cs"] = "iw"]
-    /\ UNCHANGED <<arg, live, done, evq, ccq, held, hph, n, ib>>
+    /\ UNCHANGED <<arg, live, done, evq, ccq, held, hph, n>>
 
 \* [S7] invalidateChainsyncHeaderAdmission (4828): drops x's history,
 \* resets the pipeline and requests a resync for x.
 CsInvWait ==
     /\ pc["cs"] = "iw" /\ csh = None
-    /\ csh' = "cs" /\ pc' = [pc EXCEPT !["cs"] = "ib"]
+    /\ csh' = "cs" /\ pc' = [pc EXCEPT !["cs"] = "cand"]
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 CsInv ==
-    /\ pc["cs"] = "ib"
+    /\ pc["cs"] = "cand"
     /\ LET x == arg["cs"].x IN
        /\ hist' = [hist EXCEPT ![x] = FALSE]
        /\ buf' = [ResetBuf EXCEPT ![x] = FALSE]
        /\ mm' = ResetMm /\ rbc' = ResetRbc
        /\ coal' = [coal EXCEPT ![x] = TRUE]
     /\ q' = 0 /\ owner' = None /\ sel' = None /\ batch' = None /\ fc' = None
+    /\ cand' = Discard(cand)
     /\ n' = [n EXCEPT !.ran = @ \cup {"inv"}]
     /\ edges' = AddE("inv")
     /\ Rel("cs")
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, fresh, lastAct,
-                   held, hph, css, fl, ib>>
+                   held, hph, css, fl>>
 
 -----------------------------------------------------------------------------
 \* [S2] chain switch to y
@@ -420,7 +455,7 @@ SwStart(y) ==
     /\ pc' = [pc EXCEPT !["sw"] = "w"]
     /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, edges, fl, ib>>
+                   css, edges, fl, cand>>
 
 \* In English: "Under CS and BF: nothing while held (1410); a target that
 \* is not live is replaced by a live active connection, else the switch is
@@ -434,7 +469,7 @@ SwBody ==
     /\ \E a \in Peers \cup {None} :
        LET y == IF live[arg["sw"]] THEN arg["sw"] ELSE a IN
        IF held \/ y = None \/ ~live[y]
-       THEN /\ UNCHANGED <<buf, mm, coal, fresh, q, owner, sel, fl, arg, ib>>
+       THEN /\ UNCHANGED <<buf, mm, coal, fresh, q, owner, sel, fl, arg, cand>>
             /\ pc' = [pc EXCEPT !["sw"] = "idle"]
        ELSE LET drop == owner \notin {None, y} /\ batch = None /\ q > 0 /\ buf[y]
                 q1 == IF drop \/ ~live[arg["sw"]] THEN 0 ELSE q
@@ -443,11 +478,11 @@ SwBody ==
             IN /\ sel' = y /\ q' = q1 /\ owner' = o1
                /\ \/ /\ q1 = 0 /\ ~buf[y]   \* peer ahead: fresh cursor
                      /\ fl' = [fl EXCEPT !.freshDup = @ \/ fresh[y]]
-                     /\ IF fresh[y] THEN UNCHANGED <<buf, mm, coal, fresh, ib>>
+                     /\ IF fresh[y] THEN UNCHANGED <<buf, mm, coal, fresh, cand>>
                         ELSE /\ Rs(y) /\ fresh' = [fresh EXCEPT ![y] = TRUE]
                      /\ UNCHANGED arg
                      /\ pc' = [pc EXCEPT !["sw"] = "idle"]
-                  \/ /\ UNCHANGED <<buf, mm, coal, fresh, fl, ib>>
+                  \/ /\ UNCHANGED <<buf, mm, coal, fresh, fl, cand>>
                      /\ IF rep /\ pc["rp"] = "idle"
                         THEN /\ arg' = [arg EXCEPT !["rp"] = y]
                              /\ pc' = [pc EXCEPT !["rp"] = "w", !["sw"] = "idle"]
@@ -456,7 +491,7 @@ SwBody ==
     /\ edges' = AddE("sw")
     /\ csh' = None
     /\ UNCHANGED <<live, done, evq, ccq, rsq, sess, orb, hist, rbc, lastAct, batch,
-                   fc, held, hph, css, n, ib>>
+                   fc, held, hph, css, n, cand>>
 
 -----------------------------------------------------------------------------
 \* [S3] connection closed
@@ -469,7 +504,7 @@ CcTake ==
     /\ pc' = [pc EXCEPT !["cc"] = "w"]
     /\ UNCHANGED <<csh, live, done, evq, rsq, sess, orb, buf, hist, mm, rbc,
                    fresh, lastAct, q, owner, sel, batch, fc, held, hph, css, n,
-                   edges, fl, ib>>
+                   edges, fl, cand>>
 
 \* In English: "Under CS and BF (1551-1604): release x's requests and a
 \* batch on x, its fork candidate, its selection, its buffer, history,
@@ -480,6 +515,7 @@ CcBody ==
        /\ done' = [done EXCEPT ![x] = TRUE]
        /\ batch' = IF batch = x THEN None ELSE batch
        /\ fc' = IF fc = x THEN None ELSE fc
+       /\ cand' = IF fc = x THEN Discard(cand) ELSE cand
        /\ sel' = IF sel = x THEN None ELSE sel
        /\ buf' = [buf EXCEPT ![x] = FALSE]
        /\ hist' = [hist EXCEPT ![x] = FALSE]
@@ -491,7 +527,7 @@ CcBody ==
     /\ edges' = AddE("cc")
     /\ Rel("cc")
     /\ UNCHANGED <<arg, live, evq, ccq, rsq, rbc, coal, fresh, lastAct, held, hph,
-                   css, n, fl, ib>>
+                   css, n, fl>>
 
 -----------------------------------------------------------------------------
 \* Once-only CS sections: [S4] await reply, [S8] horizon flush, [S13]
@@ -506,7 +542,7 @@ OnceStart(p) ==
     /\ pc' = [pc EXCEPT ![p] = "w"]
     /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, edges, fl, ib>>
+                   css, edges, fl, cand>>
 
 \* In English: "Dispatch the queued headers to a live connection when no
 \* batch runs: await reply on the active connection y (1619-1650); the
@@ -520,11 +556,11 @@ DispBody(p) ==
                   [] OTHER -> IF a # None THEN a ELSE owner
        IN IF y # None /\ live[y] /\ batch = None /\ q > 0
           THEN /\ batch' = y /\ sel' = y /\ fl' = Disp(fl, y)
-          ELSE UNCHANGED <<batch, sel, fl, ib>>
+          ELSE UNCHANGED <<batch, sel, fl, cand>>
     /\ edges' = AddE(p)
     /\ Rel(p)
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
-                   coal, fresh, lastAct, q, owner, fc, held, hph, css, n, ib>>
+                   coal, fresh, lastAct, q, owner, fc, held, hph, css, n, cand>>
 
 \* In English: "[S10] resetChainsyncResyncState and chainsyncState back to
 \* syncing (2243-2246); [S11] a rollback to the forged block's parent and
@@ -533,20 +569,22 @@ ApBody ==
     /\ pc["ap"] = "b"
     /\ buf' = ResetBuf /\ mm' = ResetMm /\ rbc' = ResetRbc
     /\ q' = 0 /\ owner' = None /\ sel' = None /\ batch' = None /\ fc' = None
+    /\ cand' = Discard(cand)
     /\ css' = "sync"
     /\ edges' = AddE("ap")
     /\ Rel("ap")
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, hist, coal, fresh,
-                   lastAct, held, hph, n, fl, ib>>
+                   lastAct, held, hph, n, fl>>
 FgBody ==
     /\ pc["fg"] = "b"
     /\ q' = 0 /\ owner' = None /\ css' = "rb"
     /\ \/ rsq' = rsq
        \/ /\ Len(rsq) < 1 /\ rsq' = Append(rsq, "L")
+    /\ cand' = Moved(cand, "tip")   \* the tip is now the local block
     /\ edges' = AddE("fg")
     /\ Rel("fg")
     /\ UNCHANGED <<arg, live, done, evq, ccq, sess, orb, buf, hist, mm, rbc, coal,
-                   fresh, lastAct, sel, batch, fc, held, hph, n, fl, ib>>
+                   fresh, lastAct, sel, batch, fc, held, hph, n, fl>>
 
 -----------------------------------------------------------------------------
 \* [S5] replay of y's buffer: no hold check, no liveness check; the owner
@@ -560,11 +598,11 @@ RpBody ==
             /\ hist' = [hist EXCEPT ![y] = TRUE]
             /\ owner' = y /\ q' = 1
             /\ fl' = Adm(fl)
-       ELSE UNCHANGED <<buf, hist, owner, q, fl, ib>>
+       ELSE UNCHANGED <<buf, hist, owner, q, fl, cand>>
     /\ edges' = AddE("rp")
     /\ Rel("rp")
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, mm, rbc, coal, fresh,
-                   lastAct, sel, batch, fc, held, hph, css, n, ib>>
+                   lastAct, sel, batch, fc, held, hph, css, n, cand>>
 
 -----------------------------------------------------------------------------
 \* [S6] the resync handler for LocalLedgerRollback: checks the hold before
@@ -576,7 +614,7 @@ RsTake ==
     /\ pc' = [pc EXCEPT !["rs"] = IF held THEN "idle" ELSE "w"]
     /\ UNCHANGED <<arg, csh, live, done, evq, ccq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 
 \* In English: "Under CS: reset ([RS]), then replay header history of some
 \* connection y that has any (recoverPeerHeaderHistoryFromPointLocked 4541)
@@ -585,8 +623,9 @@ RsTake ==
 RsBody ==
     /\ pc["rs"] = "b"
     /\ IF RecheckHold /\ held
-       THEN UNCHANGED <<buf, mm, rbc, q, owner, sel, batch, fc, fl, ib>>
+       THEN UNCHANGED <<buf, mm, rbc, q, owner, sel, batch, fc, fl, cand>>
        ELSE /\ mm' = ResetMm /\ rbc' = ResetRbc /\ fc' = None
+            /\ cand' = Discard(cand)
             /\ buf' = ResetBuf /\ owner' = None
             /\ \/ /\ q' = 0 /\ sel' = None /\ batch' = None /\ UNCHANGED fl
                \/ \E y \in Peers :
@@ -596,129 +635,132 @@ RsBody ==
     /\ edges' = AddE("rs")
     /\ Rel("rs")
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, hist, coal, fresh,
-                   lastAct, held, hph, css, n, ib>>
+                   lastAct, held, hph, css, n>>
 
 -----------------------------------------------------------------------------
-\* [S9] fork candidate: the block-fetch side records a candidate for live
-\* x and, once its blocks arrived, starts the worker (283), which re-checks
-\* only the generation and the chain tip (289-321), not the connection or
-\* ls.forkCandidate.
+\* [S9] fork candidate. Today (Fork = "none") the block-fetch side records
+\* a candidate for live x and, once its blocks arrived, starts the worker
+\* (283), which re-checks only the generation and the chain tip (289-321),
+\* not the connection or ls.forkCandidate. With the pull the Switcher loop
+\* p takes it (TkTake below) and runs the same body.
 
 FkStart(x) ==
-    /\ ~InboxOn /\ "fk" \in Once /\ "fk" \notin n.ran /\ pc["fk"] = "idle"
+    /\ ~Pull /\ "fk" \in Once /\ "fk" \notin n.ran /\ pc["fk"] = "idle"
     /\ live[x] /\ fc = None
     /\ fc' = x /\ arg' = [arg EXCEPT !["fk"] = x]
     /\ n' = [n EXCEPT !.ran = @ \cup {"fk"}]
     /\ pc' = [pc EXCEPT !["fk"] = "w"]
     /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, held, hph, css,
-                   edges, fl, ib>>
+                   edges, fl, cand>>
 
 \* In English: "Under CS: roll back to the ancestor, install the candidate,
 \* clear rollback and mismatch history (359-361), queue the tail and drain
 \* it on x (ensureBlockfetchDrainingQueuedHeaders 7484). On a connection
 \* already closed the request fails: the queue is dropped and x gets a
 \* resync request (7523-7524), which leaves a coalescing window for x.
-\* With the inbox, finishing is the report back (Install, or Drop for a
-\* candidate it rejects): it ends the handed-off state, so fetch may
-\* fetch the next candidate."
-FkBody ==
-    /\ pc["fk"] = "b"
-    /\ LET x == arg["fk"]
-           skip == (CandChecksLive /\ ~live[x]) \/ (RecheckHold /\ held)
+\* With the pull, a candidate the ledger moved past is dropped first: the
+\* tip check under CS and the rollback guard under RB catch a moved tip,
+\* only the guard's generation re-check catches a moved generation (the
+\* tip, the guard and the switch are one CS step here, so the window
+\* between them is not modelled). The switch moves the tip, and its reset
+\* discards any candidate requested since the take."
+\* Literally: "FkBody(p): p holds CS at "b"; x is its candidate; it is
+\* skipped by the fixes or, with the pull, when stale; otherwise the
+\* switch, recording a switch to a stale candidate."
+FkBody(p) ==
+    /\ pc[p] = "b"
+    /\ LET x == arg[p]
+           ts == cand.ts[p]
+           stale == ts = "tip" \/ (GuardGen /\ ts = "gen")
+           skip == (CandChecksLive /\ ~live[x]) \/ (RecheckHold /\ held) \/ stale
+           f0 == [fl EXCEPT !.staleSw = @ \/ ts # "ok"]
        IN IF skip
-          THEN UNCHANGED <<buf, mm, rbc, coal, q, owner, sel, batch, fc, css, fl, rsq>>
+          THEN /\ UNCHANGED <<buf, mm, rbc, coal, q, owner, sel, batch, fc, css, fl, rsq>>
+               /\ cand' = [cand EXCEPT !.ts[p] = "ok"]
           ELSE /\ mm' = ResetMm /\ rbc' = ResetRbc /\ fc' = None /\ css' = "rb"
                /\ owner' = None
+               /\ cand' = [Moved(Discard(cand), "tip") EXCEPT !.ts[p] = "ok"]
                /\ \/ rsq' = rsq
                   \/ /\ Len(rsq) < 1 /\ rsq' = Append(rsq, "L")
                /\ IF live[x] /\ batch = None
                   THEN /\ q' = 1 /\ batch' = x /\ sel' = x
-                       /\ fl' = Disp(Adm(fl), x)
+                       /\ fl' = Disp(Adm(f0), x)
                        /\ UNCHANGED <<buf, coal>>
                   ELSE /\ q' = 0 /\ UNCHANGED <<sel, batch>>
                        /\ buf' = [buf EXCEPT ![x] = FALSE]
                        /\ coal' = [coal EXCEPT ![x] = TRUE]
-                       /\ fl' = [fl EXCEPT !.actClosed = @ \/ done[x],
+                       /\ fl' = [f0 EXCEPT !.actClosed = @ \/ done[x],
                                            !.dispDisc = @ \/ hph = "disc"]
-    /\ ib' = IF Handoff THEN [ib EXCEPT !.ph = "idle"] ELSE ib
+    /\ arg' = IF Pull THEN [arg EXCEPT ![p] = None] ELSE arg
     /\ edges' = AddE("fk")
-    /\ Rel("fk")
-    /\ UNCHANGED <<arg, live, done, evq, ccq, sess, orb, hist, fresh, lastAct,
+    /\ Rel(p)
+    /\ UNCHANGED <<live, done, evq, ccq, sess, orb, hist, fresh, lastAct,
                    held, hph, n>>
 
 -----------------------------------------------------------------------------
-\* The fork candidate hand-off through the consumer-owned inbox (Inbox #
-\* "none"; DESIGN-fetch-queue.md section 23). Two candidates may be fetched
-\* in all. fetch's steps here are each one fetch hold; the submit's hold is
-\* split at its stopped(ctx) check so the closing step can be placed
-\* against it.
+\* The pull (Fork # "none"; DESIGN-fetch-queue.md 29.4). Each fetch step
+\* is one fetch hold. Two candidates may be requested in all. The
+\* Switcher's wait in TakeCandidate, and its wake at close, are
+\* LedgerStateNet's ([Q4]); here a take is enabled once a candidate is
+\* fetched.
 
 Others == <<pc, arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
             rbc, coal, fresh, lastAct, q, owner, sel, batch, held, hph, css,
             n, edges>>
 
-\* In English: "FetchCandidate for live x (fork_candidate.go:85): refused
-\* while a candidate is in progress or handed off (at most one runs) and
-\* once the queue is closed."
+\* In English: "FetchCandidate for live x (fork_candidate.go:85, from the
+\* header site under CS): accepted only while the phase is none, which
+\* moves to requested. With "overwrite" (mutation) it is also accepted
+\* while a fetched candidate waits, which loses that one."
 FkFetch(x) ==
-    /\ InboxOn /\ ib.ph = "idle" /\ ib.k < 2 /\ ~ib.fq /\ live[x]
+    /\ Pull /\ cand.k < 2 /\ live[x]
+    /\ \/ cand.ph = "none"
+       \/ Fork = "overwrite" /\ cand.ph = "fetched"
     /\ fc' = x
-    /\ ib' = [ib EXCEPT !.ph = "fetch", !.k = @ + 1]
+    /\ cand' = [cand EXCEPT !.ph = "req", !.st = "ok", !.k = @ + 1]
     /\ UNCHANGED <<Others, fl>>
 
-\* In English: "The candidate's blocks have arrived (RangeDone): the hold
-\* starts with stopped(ctx); a closed queue, or a candidate a close or
-\* reset discarded, submits nothing."
+\* In English: "The candidate range's terminal event (RangeDone): complete
+\* and without error, the phase becomes fetched and candidateFetched is
+\* broadcast; incomplete, failed or timed out, it goes straight back to
+\* none (fork_candidate.go:227-243; the candidate timer is stopped at the
+\* terminal event, 223-225, so a fetched candidate has no timeout)."
 FkDone ==
-    /\ InboxOn /\ ib.ph = "fetch"
-    /\ ib' = [ib EXCEPT !.ph = IF ib.fq \/ fc = None THEN "idle" ELSE "submit"]
-    /\ UNCHANGED <<Others, fc, fl>>
+    /\ Pull /\ cand.ph = "req"
+    /\ \/ /\ cand' = [cand EXCEPT !.ph = "fetched"]
+          /\ UNCHANGED fc
+       \/ /\ cand' = Discard(cand)
+          /\ fc' = None
+    /\ UNCHANGED <<Others, fl>>
 
-\* In English: "Still in that hold: Switcher.Submit. It never blocks; it
-\* is made only into an empty slot (SubmitIntoEmpty: a full slot is
-\* recorded and the candidate lost). With the handed-off state (Idle()
-\* false until the switcher finishes the candidate) fetch submits nothing
-\* more; without it (mutation) fetch is free to fetch another at once."
-FkSubmit ==
-    /\ ib.ph = "submit"
-    /\ ib' = [ib EXCEPT !.slot = IF @ = None THEN fc ELSE @,
-                        !.ph = IF Handoff /\ fc # None THEN "handed" ELSE "idle"]
-    /\ fl' = [fl EXCEPT !.submitFull = @ \/ (fc # None /\ ib.slot # None),
-                        !.submitClosed = @ \/ ib.fq]
-    /\ UNCHANGED <<Others, fc>>
+\* In English: "Switcher.Next: TakeCandidate returns the fetched candidate
+\* and the phase is none again (fork_candidate.go:226); the Switcher then
+\* validates it with no lock held (not modelled: it reads nothing here)
+\* and goes for CS, Pipeline.SwitchFork [S9]. No generation is read before
+\* CS (decision R3)."
+TkTake(p) ==
+    /\ Pull /\ pc[p] = "idle" /\ cand.ph = "fetched"
+    /\ arg' = [arg EXCEPT ![p] = fc]
+    /\ fc' = None
+    /\ cand' = [cand EXCEPT !.ph = "none", !.st = "ok", !.ts[p] = cand.st]
+    /\ pc' = [pc EXCEPT ![p] = "w"]
+    /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
+                   coal, fresh, lastAct, q, owner, sel, batch, held, hph, css,
+                   n, edges, fl>>
 
-\* In English: "The switcher's Next(ctx) step receives the candidate from
-\* its unexported slot and goes for CS [S9]."
-FkRecv ==
-    /\ InboxOn /\ pc["fk"] = "idle" /\ ib.slot # None
-    /\ arg' = [arg EXCEPT !["fk"] = ib.slot]
-    /\ ib' = [ib EXCEPT !.slot = None]
-    /\ pc' = [pc EXCEPT !["fk"] = "w"]
-    /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
-                   rbc, coal, fresh, lastAct, q, owner, sel, batch, held, hph,
-                   css, n, edges, fc, fl>>
-
-\* In English: "Shutdown: the ledger cancels the context both Next loops
-\* share; fetch.Queue's step that observes it sets closed under the fetch
-\* lock, so it waits for a Submit's hold to end (with Inbox = "unlocked",
-\* a mutation, it does not); the switcher's Next returns ErrClosed (a
-\* select with the slot, so either may win) and the ledger's group joins
-\* both loops. The slot is never closed."
-FkCancel ==
-    /\ InboxOn /\ ~ib.stop
-    /\ ib' = [ib EXCEPT !.stop = TRUE]
-    /\ UNCHANGED <<Others, fc, fl>>
-FqExit ==
-    /\ ib.stop /\ ~ib.fq /\ (Inbox = "unlocked" \/ ib.ph # "submit")
-    /\ ib' = [ib EXCEPT !.fq = TRUE]
-    /\ UNCHANGED <<Others, fc, fl>>
-FkExit ==
-    /\ InboxOn /\ pc["fk"] = "idle" /\ ib.stop
-    /\ pc' = [pc EXCEPT !["fk"] = "exit"]
-    /\ UNCHANGED <<arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
-                   rbc, coal, fresh, lastAct, q, owner, sel, batch, held, hph,
-                   css, n, edges, fc, fl, ib>>
+\* In English: "The ledger publishes a new snapshot generation with the tip
+\* point unchanged (an epoch transition, or a rollback re-applied to the
+\* same point; the apply loop, no CS). Once, and only while a candidate is
+\* in fetch or taken."
+GenMove ==
+    /\ Pull /\ "gen" \notin n.ran
+    /\ cand.ph # "none" \/ \E p \in Takers : pc[p] \in {"w", "b"}
+    /\ n' = [n EXCEPT !.ran = @ \cup {"gen"}]
+    /\ cand' = Moved(cand, "gen")
+    /\ UNCHANGED <<pc, arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist,
+                   mm, rbc, coal, fresh, lastAct, q, owner, sel, batch, fc, held,
+                   hph, css, edges, fl>>
 
 -----------------------------------------------------------------------------
 \* [S12] the Mithril coordinator's network-ingest hold
@@ -732,30 +774,32 @@ NhFlag ==
     /\ pc' = [pc EXCEPT !["nh"] = "w"]
     /\ UNCHANGED <<arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
                    rbc, coal, fresh, lastAct, q, owner, sel, batch, fc, css,
-                   edges, fl, ib>>
+                   edges, fl, cand>>
 NhDiscard ==
     /\ pc["nh"] = "b"
     /\ buf' = ResetBuf /\ mm' = ResetMm /\ rbc' = ResetRbc
     /\ q' = 0 /\ owner' = None /\ sel' = None /\ batch' = None /\ fc' = None
+    /\ cand' = Discard(cand)
     /\ hph' = "disc"
     /\ edges' = AddE("nh")
     /\ csh' = None /\ pc' = [pc EXCEPT !["nh"] = "rw"]
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, hist, coal, fresh,
-                   lastAct, held, css, n, fl, ib>>
+                   lastAct, held, css, n, fl>>
 NhRelWait ==
     /\ pc["nh"] = "rw" /\ csh = None
     /\ csh' = "nh" /\ pc' = [pc EXCEPT !["nh"] = "rb"]
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph,
-                   css, n, edges, fl, ib>>
+                   css, n, edges, fl, cand>>
 NhRelease ==
     /\ pc["nh"] = "rb"
     /\ buf' = ResetBuf /\ mm' = ResetMm /\ rbc' = ResetRbc
     /\ q' = 0 /\ owner' = None /\ sel' = None /\ batch' = None /\ fc' = None
+    /\ cand' = Discard(cand)
     /\ held' = FALSE /\ hph' = "none" /\ css' = "sync"
     /\ Rel("nh")
     /\ UNCHANGED <<arg, live, done, evq, ccq, rsq, sess, orb, hist, coal, fresh,
-                   lastAct, n, edges, fl, ib>>
+                   lastAct, n, edges, fl>>
 
 -----------------------------------------------------------------------------
 \* [BF] the block-fetch subscriber, without CS: a batch ends (BatchDone or
@@ -771,30 +815,29 @@ BfDone ==
                   /\ buf[y] /\ pc["rp"] = "idle"
                   /\ arg' = [arg EXCEPT !["rp"] = y]
                   /\ pc' = [pc EXCEPT !["rp"] = "w"]
-             /\ UNCHANGED <<buf, mm, coal, ib>>
+             /\ UNCHANGED <<buf, mm, coal, cand>>
           \/ /\ q' = 0 /\ owner' = None /\ Rs(x)
-             /\ UNCHANGED <<pc, arg, ib>>
-          \/ /\ UNCHANGED <<q, owner, buf, mm, coal, pc, arg, ib>>
+             /\ UNCHANGED <<pc, arg, cand>>
+          \/ /\ UNCHANGED <<q, owner, buf, mm, coal, pc, arg, cand>>
     /\ edges' = AddE("bf")
     /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, hist, rbc, fresh,
-                   lastAct, sel, fc, held, hph, css, n, fl, ib>>
+                   lastAct, sel, fc, held, hph, css, n, fl, cand>>
 
 -----------------------------------------------------------------------------
 Bodies ==
     \/ CsBody \/ CsInvWait \/ CsInv \/ SwBody \/ CcBody \/ RpBody \/ RsBody
-    \/ FkBody \/ NhDiscard \/ NhRelWait \/ NhRelease \/ ApBody \/ FgBody
+    \/ (\E p \in Takers : FkBody(p)) \/ NhDiscard \/ NhRelWait \/ NhRelease \/ ApBody \/ FgBody
     \/ \E p \in {"aw", "hz", "fl"} : DispBody(p)
 
-\* In English: "Every goroutine is idle (or the fork worker has exited):
-\* only then may nothing happen, so TLC still reports a goroutine stuck
-\* anywhere else as a deadlock."
-Quiet == \A p \in Procs : pc[p] \in {"idle", "exit"}
+\* In English: "Every goroutine is idle: only then may nothing happen, so
+\* TLC still reports a goroutine stuck anywhere else as a deadlock."
+Quiet == \A p \in Procs : pc[p] = "idle"
 
 Next ==
     \/ \E p \in Procs : TakeCS(p)
     \/ Bodies
     \/ CsTake \/ CcTake \/ RsTake \/ NhFlag \/ BfDone
-    \/ FkDone \/ FkSubmit \/ FkRecv \/ FkCancel \/ FqExit \/ FkExit
+    \/ FkDone \/ GenMove \/ \E p \in Takers : TkTake(p)
     \/ \E y \in Peers : SwStart(y) \/ FkStart(y) \/ FkFetch(y)
     \/ \E p \in {"aw", "hz", "fl", "ap", "fg"} : OnceStart(p)
     \/ \E x \in Peers : \/ CloseConn(x)
@@ -802,6 +845,11 @@ Next ==
     \/ (Quiet /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars
+
+\* In English: "Weak fairness on every step that is not a stutter. Every
+\* environment action is bounded, so this only rules out stopping while
+\* some goroutine can still move."
+LiveSpec == Spec /\ WF_vars(Next)
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -850,13 +898,27 @@ NoAdmitWhileFlagged == ~fl.admFlag
 \* peer whose earlier request has not been answered by a header."
 FreshOnce == ~fl.freshDup
 
-\* In English: "Switcher.Submit is only ever made into an empty slot:
-\* the check.Pre in Submit never fires."
-SubmitIntoEmpty == ~fl.submitFull
+\* In English: "M5: a fetched candidate leaves fetch only by being taken,
+\* by a reset, by its connection closing (each sets the phase to none;
+\* a fetched candidate has no timeout) or not at all: no step moves a
+\* fetched candidate to requested or replaces it."
+\* Literally: "always, a step that starts in fetched ends in fetched with
+\* the same connection, or in none."
+CandidateNotLost ==
+    [][cand.ph = "fetched" => \/ cand'.ph = "fetched" /\ fc' = fc
+                            \/ cand'.ph = "none"]_<<cand, fc>>
 
-\* In English: "No candidate is submitted after fetch.Queue's closing step set
-\* closed."
-NoSubmitAfterClosed == ~fl.submitClosed
+\* In English: "M5: at most one candidate is between TakeCandidate and the
+\* end of Switcher.Next (taken, waiting for or holding CS)."
+OneSwitchAtATime == Cardinality({p \in Takers : pc[p] \in {"w", "b"}}) <= 1
+
+\* In English: "M5: no switch to a candidate the ledger moved past since it
+\* was requested (tip or generation): the stale-switch property the
+\* dropped early generation checks lean on the guard for."
+NoStaleSwitch == ~fl.staleSw
+
+\* In English: "M5 liveness: a fetched candidate is taken or discarded."
+FetchedEventuallyTaken == [](cand.ph = "fetched" => <>(cand.ph # "fetched"))
 
 \* In English: "The order graph: today CS, RB, NH and AP are on no cycle of
 \* this module's pairs joined with the known ones (the known cycle among

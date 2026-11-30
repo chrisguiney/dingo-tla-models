@@ -152,8 +152,8 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `StartOver` | same-connection fork restarts allowed (`HdrRestart`); 0 in every config before M-N6, which also leaves the drain wait unmodelled there |
 | `Reserve` | `"none"` (today and the pure refactor); `"restart"`: a fork restart defers to a pending continuation (probe); `"full"`: also a dispatch waiting for its drain is a reservation `Busy` counts (the F-N6 fix) |
 | `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
-| `Inbox` | Intake: `"none"` (a goroutine per finished fork candidate, today); `"handoff"`: `fork.Switcher` with the handed-off state (fetch-queue design step 0, since superseded by a pull); `"nohandoff"`, `"unlocked"`: mutations (see "Fetch queue API") |
-| `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation |
+| `Fork` | Intake: `"none"` (a goroutine per finished fork candidate, today); `"pull"`: `fetch.TakeCandidate` and one `fork.Switcher` (M5); `"overwrite"`, `"twotakers"`, `"guardnogen"`: mutations of `"pull"` (see "Fork hand-off as a pull") |
+| `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation; `"take"`: `"locked"` with the Switcher's loop parked in `TakeCandidate`, woken by the closing step; `"takenowake"`: mutation |
 | `Await` | target: `"none"` (no AwaitBatchEnd caller); `"end"`, `"idle"`, `"unlocked"`: the condition-variable wait and where it is woken (see "Fetch queue API") |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
@@ -175,7 +175,11 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `ObsRefines` | each step changes the observables (headers sent, last handled index per peer and kind, chain, resync publications) only as `ObsNext` allows; both modes refine it |
 | `NoBeginAfterClosed` | no batch begins after the queue's closing step set closed |
 | `NoLostWakeup` | an AwaitBatchEnd waiter is never parked, with BF free and no broadcast pending, while the batch is idle, the queue is closed or its cancelled context's callback has run |
-| `SubmitIntoEmpty`, `NoSubmitAfterClosed` | Intake: the fork switcher's slot is submitted into only when empty, and never after the queue's closing step |
+| `CandidateNotLost` | Intake (action property): a fetched candidate leaves fetch only by being taken, a reset or its connection closing |
+| `OneSwitchAtATime` | Intake: at most one candidate is between `TakeCandidate` and the end of `Switcher.Next` |
+| `NoStaleSwitch` | Intake: no switch to a candidate whose tip or generation the ledger moved past since it was requested |
+| `CloseWakesTake` | Net: a parked `TakeCandidate` is never left parked, with BF free and no broadcast pending, once the queue is closed |
+| `FetchedEventuallyTaken` | Intake liveness: a fetched candidate is taken or discarded |
 | `AllFetched`, `RequestsClear`, `CloseReturns`, `AwaitReturns` | liveness |
 
 `ObsRefines` is the refinement argument: the observable variables of either
@@ -192,7 +196,9 @@ call instead of re-taking BF to bind the request ID; the replay slot, watchdog s
 callback at a time (a second start while one runs is dropped); the flush
 timer fires once rather than re-arming for the idle cutoff; the apply loop's
 decode pipeline and the peer rollback's drain of it are not modelled; the
-fork-candidate worker and timer are not modelled.
+fork-candidate worker and timer are not modelled (Net has only the
+Switcher's wait in `TakeCandidate`, with no candidate; the candidate is
+Intake's).
 
 ## Results
 
@@ -905,7 +911,8 @@ and the names settled since: the worker lifecycle is a pull step
 `Next(ctx) ([]event.Event, error)` that the caller loops on a goroutine
 it owns, and the fork hand-off is `fork.Switcher` with
 `Submit(fetch.ForkCandidate)`, `Idle()` and `Next(ctx)`) for P4d and step
-0. Every item is behind a constant (`Inbox` in Intake; `CloseStep`,
+0. Every item is behind a constant (`Inbox` in Intake, since removed by
+M-FORKPULL; `CloseStep`,
 `Await` in Net) that is `"none"` in every earlier config, so those keep
 their exact state counts and verdicts. Steps 3-6 (chain-owned
 generation, delivery split, owner to intake, delivery stage) and the
@@ -914,23 +921,10 @@ modelled here.
 
 ### What each item adds
 
-1. **Fork hand-off through `fork.Switcher`, superseded.** This models a hand-off the design has since replaced with a pull (`fetch.TakeCandidate(ctx)`, a blocking take over a cond var, the candidate a fetch variable whose phase is freed at the take as `fork_candidate.go:226` does); model step M5 replaces it, around `CandidateNotLost` and `OneSwitchAtATime`. (Step 0, section 23; Intake,
-   `Inbox = "handoff"`.) `FkFetch` is `FetchCandidate`: refused while a
-   candidate is in progress or handed off, and once the queue is closed.
-   `FkDone` is the start of the candidate's RangeDone hold
-   (stopped(ctx); a candidate a close or reset discarded submits
-   nothing); `FkSubmit` is `Switcher.Submit` in the same hold. The
-   candidate stays `"handed"` (`Idle()` false) until the switcher
-   finishes it: `FkRecv` (its `Next` step's receive) then `FkBody` ([S9]
-   under CS, `Install` or `Drop` in P4d) sets `Idle()` again. Shutdown:
-   `FkCancel` (the shared context), `FqExit` (fetch.Queue's step that
-   observes it sets closed; it waits for a Submit's hold to end),
-   `FkExit` (the switcher's `Next` returns `ErrClosed`). The slot is never
-   closed. Two candidates may be fetched in all. `Inbox = "nohandoff"`
-   drops the handed-off state (fetch is free again at the Submit);
-   `Inbox = "unlocked"` sets closed without waiting for the Submit's hold.
-   Intake models this because `FkStart`/`FkBody` live there; the Net
-   model has no fork candidate.
+1. **Fork hand-off through `fork.Switcher`: removed.** The push inbox
+   (`Inbox`, `Submit`, `Idle`) was replaced by the pull in M-FORKPULL;
+   see "Fork hand-off as a pull". Its constants, actions, invariants
+   (`SubmitIntoEmpty`, `NoSubmitAfterClosed`) and five configs are gone.
 2. **The closing step and `closed`** (section 24 with `Next(ctx)`; Net,
    `CloseStep = "locked"`). What existed: `FwLoop` exits on cancellation,
    `CloseTgt` waits for it, and the watchdog stop after that wait
@@ -1051,35 +1045,62 @@ modelled here.
 
 ### Design method -> model action
 
-P4d `fetch.Queue` (section 20.2, as amended: `Received`/`RangeDone` for
-`Block`/`Done`, `AwaitBatchEnd` for `Capacity`, `Next(ctx)` for
-`Start`/`Close`, `Candidates()` replaced by submitting to
-`fork.Switcher`).
+The accepted APIs: `fetch.Queue` (DESIGN-fetch-queue.md 29.3 and 31) and
+the site methods of `intake.Pipeline` (DESIGN-intake.md Part IV). Every
+`fetch` method that can give up, fence or drain returns `(Outcome, error)`;
+`Outcome.Events()` is published after the caller's outermost unlock (item
+4). `Outcome`'s facts and the settle without the intake lock (MF) are not
+modelled: the reactions still run where today's code runs them.
 
-| Method | Model actions | Covered |
+| `fetch.Queue` method | Model actions | Covered |
 | --- | --- | --- |
-| `Received` | Net `BfTake`, `BfBlock`, `BfVerify`, `BfQueue` (`BfDiscard`, `BfStale` for a stale block) | yes |
-| `RangeDone` | Net `BfTake`, `BfDone`, `BfDiscard`, `BfStale`; Intake `BfDone`, and `FkDone`+`FkSubmit` for a candidate's range | yes |
-| `Claim` | Net `Claim` (`ClaimLeafA`/`B` mutation) | yes |
-| `Owner` | Net `RpStart`'s owner read with `OwnerReadUnderFetch` | yes |
-| `Fenced` | none: S1's failed-peer fence is abstracted | **no** |
-| `Fetch` | Net `HdrFetch` -> `DBegin` (`DWait`/`DWake`/`DTimeout`) -> `DBind` -> `HdrDone`; `FlRun`'s continuation start; Intake batch starts in `CsHeader`, `DispBody`, `RsBody`, `FkBody` | yes |
-| `Refetch` | Net `HdrRestart` (`StartOver > 0`) | yes |
-| `Drop` | Net `Mismatch`'s queue clear; Intake `CsClosed`, `CsInv`, `FkBody`'s failed-drain branch | yes |
-| `Reset` | Net `RsRecover`; Intake `RsBody`, `ApBody`, `NhDiscard`, `NhRelease`, `CsRollback`'s loop break | yes |
-| `Adopt`, `Deselect` | Intake `FgBody` (S11); selection cleared by the reset paths | Intake only |
-| `Switch` | Net `SwStart`, `SwRun`; Intake `SwBody` | yes |
-| `ConnClosed` | Intake `CcBody` | Intake only |
-| `AwaitBatchEnd` | Net `AwCall`, `AwWait`, `AwWake`, `AwRecheck`, `AwCancel`, `CxRun`; `Wake` at every site in item 3 | yes |
-| `FetchCandidate` | Intake `FkFetch` (`FkStart` today) | yes |
-| `Install` | Intake `FkBody` (install and drain; ends the handed-off state) | Intake only; no Net lock steps |
-| `Rollback` | Net `CsRollback` .. `RbQueue` (BF held by the peer rollback); recovery rewinds are `specs/ledgerstate-rollback`'s | peer path only |
-| `Stats` | none (reads) | **no** |
-| `Next(ctx)` (worker step) | Net `FwLoop` and the job it picks, `FwExit` for the closing step, `CloseTgt` `t4`/`t4s`; Intake `FkCancel`, `FqExit` | yes |
-| internal continuation | Net `ContStart`, `FwLoop`, `ContRun` | yes |
-| internal watchdog | Net `FireWd`, `FwLoop`, `WdRun` | yes |
-| internal candidate timeout (`fork_candidate.go:171`) | none | **no** |
-| `fork.Switcher` `Submit`, `Idle`, `Next` | Intake `FkSubmit`; `ib.ph` (`Idle()` is `ph # "handed"`); `FkRecv`, `FkBody`, `FkExit` | yes |
+| `Next(ctx) (Outcome, error)` | Net `FwLoop` and the job it picks (`ContRun`, `WdRun`); `FwExit`, the closing step (closed under BF, wakes `batchEnded` and `candidateFetched`); `CloseTgt` `t4`/`t4s` | yes |
+| `Received(ctx, b) (Outcome, error)` | Net `BfTake`, `BfBlock`, `BfVerify`, `BfQueue` (`BfDiscard`, `BfStale` for a stale block) | yes |
+| `RangeDone(ctx, r) (Outcome, error)` | Net `BfTake`, `BfDone`, `BfDiscard`, `BfStale`; Intake `BfDone`; Intake `FkDone` for a candidate's range | yes |
+| `Fetch(ctx, c) (Outcome, error)` | Net `HdrFetch` -> `DBegin` (`DWait`/`DWake`/`DTimeout`) -> `DBind` -> `HdrDone`; `FlRun`'s continuation start; Intake batch starts in `CsHeader`, `DispBody`, `RsBody`, `FkBody` | yes |
+| `Refetch(ctx, c, fallback) (Outcome, error)` | Net `HdrRestart` (`StartOver > 0`) | yes |
+| `Fenced(id)` | none: S1's failed-peer fence is abstracted | **no** |
+| `Active()` | Net `RpStart`'s owner read with `OwnerReadUnderFetch` | yes |
+| `Select(c)` | Net `Claim` (`ClaimLeafA`/`B` mutation) | yes |
+| `Supersede()` | Intake `FgBody` (S11) | Intake only |
+| `Switch(s) Handoff` | Net `SwStart`, `SwRun`; Intake `SwBody` | yes |
+| `ConnClosed(c) []event.Event` | Intake `CcBody` (also discards a candidate in fetch on that connection) | Intake only |
+| `Drop() []event.Event` | Net `Mismatch`'s queue clear; Intake `CsClosed`, `CsInv`, `FkBody`'s failed-drain branch | yes |
+| `Install` | Intake `FkBody` (install and drain) | Intake only; no Net lock steps |
+| `AwaitBatchEnd(ctx) (bool, error)` | Net `AwCall`, `AwWait`, `AwWake`, `AwRecheck`, `AwCancel`, `CxRun`; `Wake` wherever `Idle()` turns true (`Await = "idle"`) | yes |
+| `FetchCandidate(ctx, r) error` | Intake `FkFetch` (`FkStart` today) | yes |
+| `TakeCandidate(ctx) (ForkCandidate, error)` | Intake `TkTake`; Net `TkCall`, `TkWait`, `TkWake`, `TkRecheck` (the wait and its wake at close) | yes |
+| `Stats()` | none (reads) | **no** |
+| the queue's part of a reset (selection, batch, candidate) | Net `RsRecover`; Intake `RsBody`, `ApBody`, `NhDiscard`, `NhRelease`, `CsInv`, `CsRollback`'s loop break (each discards a candidate in fetch) | yes |
+| internal continuation, watchdog | Net `ContStart`/`FireWd`, `FwLoop`, `ContRun`/`WdRun` | yes |
+| internal candidate timeout (`fork_candidate.go:171`) | Intake `FkDone`'s none branch (a requested candidate; the timer stops at the terminal event) | yes |
+
+| `intake.Pipeline` method (site) | Model actions | Covered |
+| --- | --- | --- |
+| `Header` (S1 header, reopen, closed; S7 from its flush) | Intake `CsTake`, `CsBody` (`CsHeader`, `CsReopen`, `CsClosed`), `CsInvWait`, `CsInv`; Net `CsHeader`, `Claim`, `PinAdd`, `PinFork`, `Mismatch`, `HdrRelease`, `HdrFetch` | yes |
+| `Rollback` (S1 rollback) | Intake `CsRollback`; Net `CsRollback` .. `RbQueue` (BF held by the peer rollback); recovery rewinds are `specs/ledgerstate-rollback`'s | peer path only |
+| `SwitchChain` (S2) | Intake `SwStart`, `SwBody`; Net `SwStart`, `SwRun` | yes |
+| `CloseConnection` (S3) | Intake `CcTake`, `CcBody` | Intake only |
+| `AwaitReply` (S4) | Intake `OnceStart("aw")`, `DispBody("aw")` | Intake only |
+| `FlushForHorizon` (S8; `AwaitAdmission` in the latest naming) | Intake `OnceStart("hz")`, `DispBody("hz")` | Intake only |
+| `Recover` (S6) | Intake `RsTake`, `RsBody`; Net `RsTake`, `RsRecover` | yes |
+| `SwitchFork` (S9) | Intake `FkBody(p)` after `TkTake` (tip check, guard, install) | Intake only |
+| `ResetAtBoundary` (S10) | Intake `ApBody` | Intake only |
+| `AdoptSibling` (S11) | Intake `FgBody` | Intake only |
+| `Hold` (S12 discard) | Intake `NhFlag` (raised by `ingest.Hold` before the wait, MS-b), `NhDiscard` | Intake only |
+| `Resume` (S12 release) | Intake `NhRelWait`, `NhRelease` | Intake only |
+| `Next` (replay slot S5, flush deadline S13) | Intake `RpBody`, `DispBody("fl")`; Net `IwLoop`, `RpStart`, `FlRun` | yes |
+| `Settle` (no intake lock) | Intake `BfDone`'s follow-ups (replay start, resync request), made today under BF without CS (F-C3); MF not modelled | today's positions |
+
+- **MP (single `Pipeline`): no model change.** Every site is one intake
+  hold at today's position, and each names its `Pipeline` method above.
+  The spec's sites already are one CS step each, so no action, lock pair
+  or count changes; Part III's "fronts" and "components" have no
+  counterpart in the model.
+- **MS-b (`ingest.Hold` raises its own flag): no model change.** The flag
+  is raised before the wait for the intake lock, which is `NhFlag`'s
+  position (before `NhRelWait`/`TakeCS`), unchanged; `TargetReset` covers
+  it.
 
 ### Results
 
@@ -1088,11 +1109,6 @@ spec directory.
 
 | Config | Result | Distinct states | Depth | Time |
 | --- | --- | --- | --- | --- |
-| `LedgerStateIntakeTargetInbox.cfg` | passes | 879,426 | 31 | 04s |
-| `LedgerStateIntakeTargetInboxFixed.cfg` | passes | 47,232,205 | 40 | 03min 46s |
-| `LedgerStateIntakeTargetInboxSubmitBug.cfg` | **fails** `SubmitIntoEmpty` | 222 | 11 | 00s |
-| `LedgerStateIntakeTargetInboxExitBug.cfg` | **fails** `NoSubmitAfterClosed` | 212 | 11 | 00s |
-| `LedgerStateIntakeTargetInboxClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 18,290 | 11 | 00s |
 | `LedgerStateNetTargetCloseStep.cfg` | passes | 3,916,351 | 82 | 38s |
 | `LedgerStateNetTargetCloseStepBug.cfg` | **fails** `NoBeginAfterClosed` | 833 | 14 | 00s |
 | `LedgerStateNetTargetAwait.cfg` | passes | 4,742,369 | 77 | 51s |
@@ -1103,15 +1119,6 @@ spec directory.
 
 Traces (each read):
 
-- `IntakeTargetInboxSubmitBug`: candidate 1 fetched, its range done,
-  submitted (fetch free again); candidate 2 fetched and submitted while
-  the switcher has not received candidate 1.
-- `IntakeTargetInboxExitBug`: the candidate's RangeDone hold passes
-  stopped(ctx); the context is cancelled and the closing step sets
-  closed inside that hold; the Submit follows.
-- `IntakeTargetInboxClosedActionBug`: the candidate is submitted and
-  received; its connection closes and S3 runs; the switcher takes CS and
-  acts for the closed connection (F-C8, kept by the hand-off).
 - `TargetCloseStepBug`: a header path takes BF and passes stopped; Close
   cancels; the worker's closing step sets closed without BF; the header
   path begins a batch.
@@ -1139,23 +1146,180 @@ Traces (each read):
    wakeup the code has. Rule for P4d: broadcast wherever `Idle()` can turn
    true, i.e. in the shell after any core transition that clears the
    batch, `continuing` or a reservation; `Await = "idle"` passes.
-2. **What ends the handed-off state when the candidate is discarded.**
-   The model ends it only when the switcher finishes the candidate
-   (`Idle()` set again in its CS hold, where P4d's `Install`/`Drop` run).
-   A close or reset that discards the candidate while it is handed off
-   (`fc = None`) leaves `Idle()` false until then; fetch must not fetch a
-   new candidate on the strength of the discard alone. With `nohandoff`
-   that is exactly the submit-into-full trace.
-3. **F-C8 is kept by the hand-off** (`IntakeTargetInboxClosedActionBug`):
-   the Submit happens while the connection is live, and the close lands
-   between the receive and the switcher's CS hold. The existing fix
-   (`CandChecksLive`) still works with it (`IntakeTargetInboxFixed`).
+2. The push hand-off's two gaps (what ends the handed-off state on a
+   discard; F-C8 kept by the hand-off) went with it. Their pull
+   counterparts are under "Fork hand-off as a pull".
 
 ### Invariants, runtime checks and Go tests
 
 | Invariant (spec) | Runtime check | Go test |
 | --- | --- | --- |
-| `SubmitIntoEmpty` (Intake) | `check.Pre(len(s.slot) == 0)` in `Switcher.Submit`; `check.Pre(sw.Idle())` in fetch before it submits; `check.Post(!s.Idle())` after `Submit` | `TestSwitcherSubmitIntoEmpty` (two candidates, slow switcher: the second is not submitted until the first is finished); `TestFetchCandidateRefusedWhileHandedOff` |
-| `NoSubmitAfterClosed` (Intake), `NoBeginAfterClosed` (Net) | `stopped(ctx)` first in every hold, returning `ErrClosed`; `check.Pre(!st.closed)` in the core's `Begin` and before `Submit`; `check.Held(&q.mu)` in the closing step that sets `closed` | `TestNextClosedRefusesFetch` (Fetch after the closing `Next` gets `ErrClosed`, no request made); `TestNextClosedNoSubmit`; `TestNextClosingWaitsForHold` (a hook inside the begin hold: the closing step blocks until it ends) |
+| `NoBeginAfterClosed` (Net) | `stopped(ctx)` first in every hold, returning `ErrClosed`; `check.Pre(!st.closed)` in the core's `Begin`; `check.Held(&q.mu)` in the closing step that sets `closed` | `TestNextClosedRefusesFetch` (Fetch after the closing `Next` gets `ErrClosed`, no request made); `TestNextClosingWaitsForHold` (a hook inside the begin hold: the closing step blocks until it ends) |
 | `NoLostWakeup` (Net) | core transitions that can make `Idle()` true say so and the shell broadcasts: `check.Post(st.Idle() == wasIdle \|\| woke)` before the shell's unlock; `check.Held(&q.mu)` in the AfterFunc callback before `Broadcast` | `TestAwaitBatchEndWakesOnContinuationIdle` (pins `TargetAwaitEndBug`'s trace: continuation clears with an empty queue, the waiter returns); `TestAwaitBatchEndCancelBetweenCheckAndWait` (a hook after the predicate check cancels the context: the call returns `ctx.Err()`); `TestAwaitBatchEndClosed` (a parked waiter gets `ErrClosed`) |
 | `AwaitReturns` (Net, liveness) | model-only (fairness); the tests above bound each call with a deadline | as above |
+
+## Fork hand-off as a pull (M-FORKPULL)
+
+Models design step M5 as accepted (DESIGN-intake.md 29, 34, 47.4 and 48;
+DESIGN-fetch-queue.md 29.4, 30 and 31), and the AwaitBatchEnd wake-site
+fix of DESIGN-fetch-queue.md section 30. It replaces the push inbox of
+M-FETCH-API item 1. New behaviour is behind `Fork` (Intake) and two new
+values of `CloseStep` (Net); every earlier config sets `Fork = "none"` or
+keeps its `CloseStep`, and keeps its exact counts.
+
+### What the model adds
+
+1. **The candidate is a fetch variable** (Intake, `Fork = "pull"`):
+   `cand.ph` is none, requested or fetched, with `fc` its connection.
+   `FkFetch` is `FetchCandidate`: accepted only in none. `FkDone` is the
+   range's terminal event: complete, the phase is fetched; incomplete,
+   failed or timed out, straight back to none. `TkTake(p)` is
+   `TakeCandidate` in the Switcher loop `p`: it copies the candidate,
+   sets the phase to none (as `fork_candidate.go:226` frees
+   `ls.fetch.Fork` today) and goes for CS, where `FkBody(p)` is
+   `Pipeline.SwitchFork`. A reset (`CsRollback`'s loop break, `CsInv`,
+   `RsBody`, `ApBody`, `NhDiscard`, `NhRelease`, the switch's own reset)
+   or `CcBody` for the candidate's connection discards a candidate in
+   fetch; a taken one is not in fetch and is not touched.
+2. **No early generation reads** (decision R3). Today's two unlocked
+   reads before CS (`fork_candidate.go:260`, `279`) are gone. The ledger's
+   moves are tracked per candidate as `"ok"`, `"gen"` (the snapshot
+   generation moved with the tip point unchanged: an epoch transition, or
+   a rollback re-applied to the same point; `GenMove`, once) or `"tip"`
+   (the tip moved: an applied peer rollback, `FgBody`, a switch). At
+   `FkBody` the tip check under CS and the guard under RB drop a `"tip"`
+   candidate; only the guard's generation re-check drops a `"gen"` one.
+   `Fork = "guardnogen"` removes that re-check.
+3. **One Switcher.** `Takers` is `{fk}`; `Fork = "twotakers"` adds `fk2`.
+4. **The take's wait and its close** (Net, `CloseStep = "take"`): the
+   Switcher loop `tk` calls `TakeCandidate` (`TkCall`, BF), parks on
+   `candidateFetched` (`TkWait`, ticket and unlock in one step), is
+   woken (`TkWake`) and re-checks under BF (`TkRecheck`). Net has no
+   candidate, so the take only returns `ErrClosed`. The closing step
+   (`FwExit`) broadcasts `candidateFetched` with `batchEnded`; Close's
+   group joins `tk` after the fetch worker. `"takenowake"` drops that
+   broadcast. A parked take with no candidate is a rest state.
+5. **AwaitBatchEnd broadcast wherever `Idle()` turns true**:
+   `TargetAwaitEndFixed` is `TargetAwaitEndBug`'s environment with
+   `Await = "idle"`.
+
+Drift from the design and the code, each deliberate:
+
+| Code or design | Model | Why |
+| --- | --- | --- |
+| tip check under CS, guard under RB, install: three steps | one CS step `FkBody(p)`; `GenMove` needs no CS, so it can land while the Switcher holds CS | the window between the CS check and the RB guard is where only the guard can see a move, and `GenMove` reaches it |
+| the Switcher validates the candidate with no lock held | not modelled | it reads nothing this model tracks |
+| the candidate timer | folded into `FkDone`'s none branch, requested phase only | the timer is stopped at the terminal event (`fork_candidate.go:223-225`), so a fetched candidate has no timeout |
+| the Switcher's context is the ledger's, and `TakeCandidate` registers `context.AfterFunc` | Net's `tk` stops only on `ErrClosed` | see design gap 3 |
+| `cs`'s scratch starts as `"none"` | starts as an empty event record | liveness checking compares the scratch across steps and TLC cannot compare a string with a record; a bijection, so every count is unchanged |
+
+### Results
+
+TLC 2.19, `-workers 6`, through `heavy-run`.
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateIntakeTargetPull.cfg` | passes | 3,562,461 | 29 | 23s |
+| `LedgerStateIntakeTargetPullFixed.cfg` | passes | 212,244 | 27 | 02s |
+| `LedgerStateIntakeLiveTargetPull.cfg` | passes `FetchedEventuallyTaken` | 3,030,269 | 28 | 01min 46s |
+| `LedgerStateIntakeTargetCandidateOverwriteBug.cfg` | **fails** `CandidateNotLost` | 74 | 8 | 00s |
+| `LedgerStateIntakeTargetTwoTakersBug.cfg` | **fails** `OneSwitchAtATime` | 121 | 8 | 00s |
+| `LedgerStateIntakeTargetGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 282 | 12 | 00s |
+| `LedgerStateIntakeTargetPullHoldBug.cfg` | **fails** `HoldDrains` | 325 | 10 | 00s |
+| `LedgerStateIntakeTargetPullClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 20,227 | 10 | 00s |
+| `LedgerStateNetTargetTake.cfg` | passes | 1,442,519 | 77 | 18s |
+| `LedgerStateNetTargetTakeAfterCloseBug.cfg` | **fails** `CloseWakesTake` | 377 | 9 | 00s |
+| `LedgerStateNetTargetAwaitEndFixed.cfg` | passes | 246,226 | 70 | 04s |
+
+`IntakeTargetPullFixed` first had one chain-sync event; it was stopped
+past 11M distinct states, still growing, and runs without one. Every
+earlier config was re-run on this spec: every verdict and every passing
+count is unchanged (counts at a violation vary with worker timing).
+
+Traces (each read):
+
+- `IntakeTargetCandidateOverwriteBug`: candidate 1 requested on p1 and
+  fetched; the generation moves; `FetchCandidate` is accepted again and
+  the fetched candidate is replaced by a requested one.
+- `IntakeTargetTwoTakersBug`: candidate 1 fetched and taken by `fk`; the
+  phase is none, so candidate 2 is requested, fetched and taken by `fk2`
+  while `fk` waits for CS.
+- `IntakeTargetGuardNoGenBug`: candidate fetched and taken; `fk` takes CS;
+  the generation moves with the tip unchanged (the apply loop, no CS);
+  the guard checks only the tip and the switch starts a batch on p1.
+- `IntakeTargetPullHoldBug`: the hold's flag is raised; a candidate is
+  requested, fetched and taken; the hold's discard runs (it moves neither
+  tip nor generation); the switch passes the guard and starts a batch
+  while network ingest is held (F-C7).
+- `IntakeTargetPullClosedActionBug`: a candidate is taken while its
+  connection is live; the connection closes and S3 runs; the switch acts
+  for the closed connection (F-C8).
+- `NetTargetTakeAfterCloseBug`: the Switcher takes BF and finds nothing
+  fetched; Close cancels; the fetch worker reaches its closing step; the
+  Switcher parks; the closing step sets closed and does not broadcast.
+  The Switcher stays parked and Close stops at its join of it.
+
+### Design gaps
+
+1. **The guard does not reject a taken candidate after an intake-only
+   reset.** DESIGN-intake.md 29.1 says a candidate already taken "is
+   caught by the generation check and the guard", and DESIGN-fetch-queue.md
+   31 asks M5 to show the guard rejects it after a reset. That holds only
+   for resets that move the ledger (an applied rollback, the forged
+   sibling, a switch). The hold's discard, the Mithril-boundary rejection,
+   an admission invalidation, the rollback-loop break and recovery's
+   reset move neither tip nor generation (the generation is the ledger
+   snapshot's, `headerCryptoVerificationGenerationCurrent`), so the switch
+   goes ahead. After the hold's discard that is F-C7
+   (`IntakeTargetPullHoldBug`); after the others the switch applies a
+   candidate the ledger still matches, as today. The pull does free
+   nothing extra on such a reset: the phase was already none at the take.
+2. **`CloseJoins` cannot fail on a missed close wake.** Close waits for
+   its group, so a Switcher that is never woken is a hang at that join
+   (a deadlock at quiescence), not a joined-too-early state. The named
+   property is `CloseWakesTake`, the safety form `NoLostWakeup` already
+   uses.
+3. **The closing broadcast is needed only if the Switcher's context
+   outlives Close's cancellation.** If `Switcher.Next` gets the ledger's
+   run context, `TakeCandidate`'s `context.AfterFunc` callback already
+   wakes a parked take when Close cancels, before the fetch worker's
+   closing step. Keep the broadcast (29.7 has it): it is what makes the
+   take return `ErrClosed` rather than `ctx.Err()`, and it covers a
+   caller that passes a context Close does not cancel.
+4. **Fetched candidates have no timeout.** DESIGN-fetch-queue.md 29.4's
+   table lists the candidate timeout among the ways to none; the timer is
+   stopped at the terminal event, so it applies to a requested candidate
+   only. A fetched candidate waits for the Switcher, a reset or its
+   connection's close. `FetchedEventuallyTaken` holds because the one
+   Switcher always comes back for it.
+5. **Dropping the early generation reads leans on the guard's generation
+   re-check, and on nothing else.** With them gone and the guard intact,
+   `NoStaleSwitch` holds (`IntakeTargetPull`, `IntakeTargetPullFixed`); a
+   stale candidate costs one validation. Without the re-check a
+   generation-only move is switched to (`IntakeTargetGuardNoGenBug`).
+6. **`AwaitBatchEnd`'s wake sites** (DESIGN-fetch-queue.md 30):
+   `TargetAwaitEndFixed` passes and `TargetAwaitEndBug` still fails.
+
+### Removed
+
+`Inbox` and its values; the `ib` record (slot, handed-off phase, cancel,
+fetch-closed); `FkDone`'s submit phase, `FkSubmit`, `FkRecv`,
+`FkCancel`, `FqExit`, `FkExit`; `SubmitIntoEmpty`, `NoSubmitAfterClosed`
+and their two history flags; `LedgerStateIntakeTargetInbox`,
+`...InboxFixed`, `...InboxSubmitBug`, `...InboxExitBug`,
+`...InboxClosedActionBug`. Coverage moved to: `IntakeTargetPull`,
+`IntakeTargetPullFixed`, `IntakeTargetCandidateOverwriteBug`,
+`NetTargetTakeAfterCloseBug` (the closed queue against the Switcher, in
+place of the submit after close), `IntakeTargetPullClosedActionBug`.
+
+### Invariants, runtime checks and Go tests
+
+| Invariant (spec) | Runtime check | Go test |
+| --- | --- | --- |
+| `CandidateNotLost` (Intake, action property) | `candidate.fetched()`: `check.Pre(c.phase == requested)`; `FetchCandidate`: `check.Pre(c.phase == none)` on the accepting path, after the refusal; `TakeCandidate`: `check.Post(c.phase == none)` | `TestFetchCandidateRefusedWhileOneWaits` (mirrors `IntakeTargetCandidateOverwriteBug` as an assertion) |
+| `OneSwitchAtATime` (Intake) | a `switching` flag in `Switcher.Next`: `check.Pre(!s.switching)` (a second concurrent `Next` is a caller bug) | `TestSecondNextIsRefused` |
+| `NoStaleSwitch` (Intake) | none: a stale candidate is legal and the guard returns the stale error; the guard's generation re-check stays in the rollback's guard under RB | `TestSwitchForkRejectsGenerationMovedAfterTake` (pins `IntakeTargetGuardNoGenBug`: take, move the generation with the tip unchanged, nothing is switched) |
+| `CloseWakesTake` (Net) | `check.Held(&q.mu)` in the closing step before `candidateFetched.Broadcast()` | `TestTakeCandidateReturnsOnClose` (a parked take, a context Close does not cancel: `ErrClosed`) |
+| `FetchedEventuallyTaken` (Intake, liveness) | model-only (fairness) | |
+| `HoldDrains`, `NoActionAfterClose` under the pull (F-C7, F-C8 kept) | none while kept | `TestSwitchForkAfterHoldDiscardKept`, `TestSwitchForkAfterConnCloseKept` (pin `IntakeTargetPullHoldBug`, `IntakeTargetPullClosedActionBug`) |
+| `NoLostWakeup` (Net), idle wake sites | as M-FETCH-API | `TestAwaitBatchEndWakesOnContinuationIdle` (pins `TargetAwaitEndBug`; passes as `TargetAwaitEndFixed`) |
