@@ -79,6 +79,7 @@ joined by Close (3839-3841). The stability goroutine (11750) is in no group.
 | `HdrMarkers` | deferred markers: admission, bound, apply, AfterCommit delete, crash, rollback | `HdrMarkers`; Bug: `DeleteBeforeCommit`, `DelBeforeFloor`, `ResidualPin`, `NoRestore` |
 | `HdrEra` | trigger evaluation goroutines, generation, Close | `Current`, `Target`, `CurrentLive`, `TargetLive`; Bug: `CurrentHfiAfterClose`, `CurrentStaleCommit`, `TargetStaleCommit`, `TargetCloseHoldsLs`, `TargetJoinBeforeCancel`, `TargetNoRerun` |
 | `HdrNonce` | tip nonce and epoch cache writers, the two-store publication, the rollback heal | `Current`, `Target`, `TargetAtomic`, `TargetGuarded`; Bug: `CurrentGapWindow`, `CurrentTornRead`, `CurrentEagerStale`, `TargetEagerStale`, `TargetNoHeal`, `TargetRestoreEarly`, `TargetRolloverNoCache` |
+| `HdrNonceReady` | the `nextNonceReadyEpoch` gate: slot-tick Load/read/Store against the rollback's reset and publish, and the leader schedule consumer | `Current`, `Locked`, `Keyed`; Bug: `CurrentGate`, `CurrentSchedule`, `CurrentStaleEvent`, `CurrentBelowCutoff`, `CasGate`, `KeyedStaleEvent`, `KeyedBelowCutoff` |
 
 Current-versus-target mapping. `Mode = "current"` is the code; `"target"` is
 the plan. The target keeps every action of the current model and changes only
@@ -111,6 +112,20 @@ after Close returns no evaluation reads the database; no evaluation goroutine
 outlives Close; a request that arrives during a flight is evaluated; every
 started evaluation finishes.
 
+`GateFresh`, `ScheduleFresh`, `NoStaleEvent`, `NoEventBelowCutoff`, `NoStaleSchedule`
+(`HdrNonceReady`): once the rollback and the replay are done and a tick has run
+again, the gate is stamped with the post-rollback nonce and the next epoch's
+schedule is the post-rollback one; no ready event is published after the
+rollback on pre-rollback data, or while the tip is below the cutoff; a held
+schedule is never from the pre-rollback nonce. `GateFresh`, `ScheduleFresh`,
+`NoStaleEvent` and `NoEventBelowCutoff` fail in the code (F-H4); `NoStaleSchedule`
+holds, because the consumer reads the nonce when it computes and drops a result
+of an older schedule generation. `CasGate` shows that replacing the Store with a
+CompareAndSwap does not help (the reset is a no-op when the gate is already 0);
+`Locked` (the tick holds a mutex from its snapshot load to the publish, the
+rollback from the reset to the publish) and `Keyed` (the gate stores the nonce it
+emitted for, no reset, tip gate re-read with the nonce) pass.
+
 `PairedConsistent`, `NonceRepairedBeforeRestore` (`HdrNonce`): a paired reader
 sees the cache cover the tip's epoch; the restore event is emitted only after
 the published nonce is the tip's. `PublishedNonceMatchesTip`, `UnpairedConsistent`
@@ -122,7 +137,8 @@ and `EagerFresh` fail in the code.
 `Limit` (marker cap), `MaxAdm`, `MaxCrash`, `MaxRb`; `HdrEra`: `MaxSites`,
 `MaxEpoch`, `CloseOn`, `JobNever`; `HdrNonce`: `NT` tips, `EL` tips per epoch,
 `MaxEp`, `MaxRb`, `Gap` (a rollback may leave the nonce empty),
-`UnpairedOn`, `Atomic`, `EagerGuard`.
+`UnpairedOn`, `Atomic`, `EagerGuard`; `HdrNonceReady`: `Mode`, `RestoreOn`,
+`MaxTicks`.
 
 ## What the models say
 
@@ -148,6 +164,17 @@ and `EagerFresh` fail in the code.
    it in a second publication after `ls` is released (F-H2); the restore event
    waits for the repair. A pure move keeps both publications, so a reader in
    between sees an empty tip nonce.
+
+5. **Ready gate (F-H4).** The rollback's reset (5252) precedes its publish
+   (5256) and neither is serialized with the tick, which holds no lock: a tick
+   that runs between them, or that straddles the reset, stores the gate for the
+   pre-rollback nonce (or below the cutoff) and publishes an event; the gate then
+   suppresses the ready event for the rest of the epoch. The event carries epoch
+   numbers only and the consumer reads the nonce when it computes, so no stale
+   nonce is used (`NoStaleSchedule` holds); the loss is the next epoch's schedule
+   precompute, which the epoch transition and the on-demand compute still do.
+   `ConsensusStateRestored` re-queues the ready epoch only when the tip is
+   already at the cutoff, which a deep rollback is not.
 
 Not modelled: `ConsensusStateRestoredFunc` consumers, the verdict cache (a
 function of its key), the `epochNonceHexCache` value (a pure function of the
