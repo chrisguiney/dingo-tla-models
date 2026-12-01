@@ -53,7 +53,7 @@ EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS
     Owner,          \* "ledger" (9c3aae104) | "gate" (plan)
     Order,          \* "LsFirst": publisher takes ls then fence; "FenceFirst": fence then ls
-    Mut,            \* set of mutations; each one backs a *Bug.cfg
+    Mut,            \* set of mutations, each backing a *Bug.cfg, and the Await variant
     Writers, Sessions, Pinners,
     BareWriters,    \* writers that publish with no Begin/finish bracket and no commit
     Rounds          \* transitions per writer
@@ -221,8 +221,17 @@ SStale(s) ==
     /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
+\* In English: Repin waits through Generations.AwaitSettled(ctx) (the P5
+\* design, DESIGN-header.md 4.1) instead of selecting on a channel it took
+\* before its pin attempt. AwaitSettled takes the channel itself, after the
+\* failed attempt, so it must re-read the generation after taking it: a
+\* transition that settled in between closed an older channel. ctx only adds
+\* an exit and is not modelled.
+\* Literally: Awaits holds when Mut has Await or AwaitNoRecheck.
+Awaits == Has("Await") \/ Has("AwaitNoRecheck")
+
 \* ---- header pinners (pinSettledHeaderAdmission) ----
-\* pc: Try, Wait, Held, Later, Done
+\* pc: Try, [Await, Check], Wait, Held, Later, Done
 \* A pinner reads the current generation (0 while a transition runs), and
 \* tries to pin it; on failure it waits for the settled channel it obtained
 \* before the attempt.
@@ -235,11 +244,34 @@ PTry(p) ==
               /\ fr' = fr \cup {p}
               /\ ppc' = [ppc EXCEPT ![p] = "Held"]
               /\ UNCHANGED <<pseq>>
-         ELSE /\ pseq' = [pseq EXCEPT ![p] = seq]
-              /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
-              /\ UNCHANGED <<pinGen, fr>>
+         ELSE IF Awaits
+           THEN /\ ppc' = [ppc EXCEPT ![p] = "Await"]
+                /\ UNCHANGED <<pseq, pinGen, fr>>
+           ELSE /\ pseq' = [pseq EXCEPT ![p] = seq]
+                /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
+                /\ UNCHANGED <<pinGen, fr>>
     /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
                    snapGen, snapDur, rounds>>
+
+\* In English: AwaitSettled takes the current settled channel.
+\* Literally: the pinner records seq and goes to re-check the generation;
+\* under AwaitNoRecheck it goes straight to the wait.
+PAwait(p) ==
+    /\ ppc[p] = "Await"
+    /\ pseq' = [pseq EXCEPT ![p] = seq]
+    /\ ppc' = [ppc EXCEPT ![p] = IF Has("AwaitNoRecheck") THEN "Wait" ELSE "Check"]
+    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   snapGen, snapDur, pinGen, rounds>>
+
+\* In English: AwaitSettled returns at once if a generation is current now
+\* (Now() is not 0), else waits on the channel it took.
+\* Literally: with no transition open the pinner retries its pin, else it
+\* waits.
+PCheck(p) ==
+    /\ ppc[p] = "Check"
+    /\ ppc' = [ppc EXCEPT ![p] = IF trans = 0 THEN "Try" ELSE "Wait"]
+    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the settled channel closes: a new generation of seq
 PWake(p) ==
@@ -292,7 +324,8 @@ Next ==
                           \/ WP2(w) \/ WFinish(w) \/ WNotify(w)
     \/ \E s \in Sessions : SSnap(s) \/ SLock(s) \/ SLockLs(s) \/ SCheck(s) \/ SMut(s)
                            \/ SStale(s)
-    \/ \E p \in Pinners : PTry(p) \/ PWake(p) \/ PHeld(p) \/ PLater(p)
+    \/ \E p \in Pinners : PTry(p) \/ PAwait(p) \/ PCheck(p) \/ PWake(p) \/ PHeld(p)
+                          \/ PLater(p)
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars

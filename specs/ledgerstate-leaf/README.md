@@ -31,7 +31,7 @@ stops new `RLock` calls.
 | --- | --- |
 | `Owner` | `"ledger"` (9c3aae104) or `"gate"` (plan); the protocol is identical, the file records both |
 | `Order` | `"LsFirst"` (publisher takes `ls`, then the fence; today) or `"FenceFirst"` |
-| `Mut` | mutations, one per `*Bug.cfg` |
+| `Mut` | mutations, one per `*Bug.cfg`, and the `Await` variant (`TargetAwait`, `TargetAwaitLive`) |
 | `BareWriters` | writers that publish with no transition bracket (publish sites that are not between Begin and finish) |
 
 | Property | Meaning |
@@ -57,6 +57,14 @@ Findings from the model, stated as rules the move must keep:
   the store under its pin. The plan's `tip.Store` write lock is "top of the
   order", which is `LsFirst`; keep it, and keep pinners off store locks.
 - Notify after the change: `NotifyEarly` strands a waiter.
+- `Repin` waiting through `Generations.AwaitSettled(ctx)` instead of a select on
+  a channel taken before the pin attempt (`Mut = {"Await"}`): the method takes
+  the channel after the failed attempt, so it must re-read the generation
+  (`Now()`) after taking it and return at once if one is current.
+  `TargetAwait` and `TargetAwaitLive` pass; without the re-read
+  (`TargetAwaitNoRecheck`) a transition that settles between the attempt and
+  the channel read strands the waiter (`NoStrandedWaiter`). `ctx` only adds an
+  exit and is not modelled.
 
 Abstracted: `leiosSelectionMu`, `transactionEventMutex` (see
 `ledgerstate-write`), validation, the header chain add, the epoch tick.
