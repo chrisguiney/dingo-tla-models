@@ -1338,7 +1338,7 @@ earlier config keeps its counts and verdicts.
 
 ### Q1: fork candidates, base against the take window
 
-`LedgerStateForkConc.tla` models the fork candidate's life alone: the
+`LedgerStateForkCandidates.tla` models the fork candidate's life alone: the
 request rules, the range's terminal event, the hand-off to a validation
 goroutine, the switch under the intake lock with its stale guard, and the
 environment steps that touch a candidate (a tip move, a generation move,
@@ -1368,7 +1368,7 @@ candidates already give both orders of that race (`BaseOvertakeBug`); a
 third adds only more orders of the same pairwise race. The configs allow
 three requests in all, so up to three are pending at once.
 
-**Refinement, checked.** `LedgerStateForkConcRefines.tla` instantiates
+**Refinement, checked.** `LedgerStateForkCandidatesRefinement.tla` instantiates
 the module in base mode with `rq <- rq`, `wk <- wk \cup Range(fe)`,
 `fe <- <<>>` (a fetched, untaken candidate is a base goroutine spawned
 and not yet at CS) and the flags base never sets hidden.
@@ -1514,32 +1514,32 @@ directory. Bug traces were read from single-worker reruns (shortest).
 
 | Config | Result | Distinct states | Depth | Time |
 | --- | --- | --- | --- | --- |
-| `LedgerStateForkConcBaseClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 1,701 | 6 | 00s |
-| `LedgerStateForkConcBaseConcurrentBug.cfg` | **fails** `OneSwitchAtATime` | 870 | 6 | 00s |
-| `LedgerStateForkConcBaseFixed.cfg` | passes | 1,350,132 | 19 | 02s |
-| `LedgerStateForkConcBaseGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 1,356 | 6 | 00s |
-| `LedgerStateForkConcBaseHoldBug.cfg` | **fails** `HoldDrains` | 5,767 | 7 | 00s |
-| `LedgerStateForkConcBaseOvertakeBug.cfg` | **fails** `NoOvertake` | 3,329 | 7 | 00s |
-| `LedgerStateForkConcBase.cfg` | passes | 1,900,808 | 19 | 03s |
-| `LedgerStateForkConcBaseReplaceBug.cfg` | **fails** `NoReplace` | 42 | 3 | 00s |
-| `LedgerStateForkConcBaseTailBug.cfg` | **fails** `NoTail` | 158 | 5 | 00s |
-| `LedgerStateForkConcPullBug.cfg` | **fails** `BaseRefined` | 30 | 3 | 00s |
-| `LedgerStateForkConcPull.cfg` | passes | 965,184 | 21 | 01s |
-| `LedgerStateForkConcPullRefusalBug.cfg` | **fails** `NoRefusal` | 40 | 3 | 00s |
-| `LedgerStateForkConcTakeInflightBug.cfg` | **fails** `BaseRefined` | 224 | 5 | 00s |
-| `LedgerStateForkConcTakeInflightLostBug.cfg` | **fails** `NotLostToRequest` | 371 | 5 | 00s |
-| `LedgerStateForkConcTakeInflight.cfg` | passes | 3,191,516 | 22 | 05s |
-| `LedgerStateForkConcTakeRefuseBug.cfg` | **fails** `BaseRefined` | 234 | 5 | 00s |
-| `LedgerStateForkConcTakeRefuseManyBug.cfg` | **fails** `BaseRefined` | 230 | 6 | 00s |
-| `LedgerStateForkConcTakeRefuse.cfg` | passes | 2,935,284 | 24 | 04s |
-| `LedgerStateForkConcTakeSlotsClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 5,040 | 7 | 00s |
-| `LedgerStateForkConcTakeSlotsDiscardBug.cfg` | **fails** `BaseRefined` | 261 | 6 | 00s |
-| `LedgerStateForkConcTakeSlotsFixed.cfg` | passes | 3,267,836 | 22 | 21s |
-| `LedgerStateForkConcTakeSlotsGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 5,109 | 7 | 00s |
-| `LedgerStateForkConcTakeSlotsHoldBug.cfg` | **fails** `HoldDrains` | 15,551 | 8 | 00s |
-| `LedgerStateForkConcTakeSlotsOne.cfg` | passes | 2,276,744 | 22 | 10s |
-| `LedgerStateForkConcTakeSlotsOvertakeBug.cfg` | **fails** `NoOvertake` | 44,123 | 9 | 00s |
-| `LedgerStateForkConcTakeSlots.cfg` | passes | 4,177,592 | 22 | 24s |
+| `LedgerStateForkCandidatesBaseClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 1,701 | 6 | 00s |
+| `LedgerStateForkCandidatesBaseConcurrentBug.cfg` | **fails** `OneSwitchAtATime` | 870 | 6 | 00s |
+| `LedgerStateForkCandidatesBaseFixed.cfg` | passes | 1,350,132 | 19 | 02s |
+| `LedgerStateForkCandidatesBaseGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 1,356 | 6 | 00s |
+| `LedgerStateForkCandidatesBaseHoldBug.cfg` | **fails** `HoldDrains` | 5,767 | 7 | 00s |
+| `LedgerStateForkCandidatesBaseOvertakeBug.cfg` | **fails** `NoOvertake` | 3,329 | 7 | 00s |
+| `LedgerStateForkCandidatesBase.cfg` | passes | 1,900,808 | 19 | 03s |
+| `LedgerStateForkCandidatesBaseReplaceBug.cfg` | **fails** `NoReplace` | 42 | 3 | 00s |
+| `LedgerStateForkCandidatesBaseTailBug.cfg` | **fails** `NoTail` | 158 | 5 | 00s |
+| `LedgerStateForkCandidatesPullBug.cfg` | **fails** `BaseRefined` | 30 | 3 | 00s |
+| `LedgerStateForkCandidatesPull.cfg` | passes | 965,184 | 21 | 01s |
+| `LedgerStateForkCandidatesPullRefusalBug.cfg` | **fails** `NoRefusal` | 40 | 3 | 00s |
+| `LedgerStateForkCandidatesTakeInflightBug.cfg` | **fails** `BaseRefined` | 224 | 5 | 00s |
+| `LedgerStateForkCandidatesTakeInflightLostBug.cfg` | **fails** `NotLostToRequest` | 371 | 5 | 00s |
+| `LedgerStateForkCandidatesTakeInflight.cfg` | passes | 3,191,516 | 22 | 05s |
+| `LedgerStateForkCandidatesTakeRefuseBug.cfg` | **fails** `BaseRefined` | 234 | 5 | 00s |
+| `LedgerStateForkCandidatesTakeRefuseManyBug.cfg` | **fails** `BaseRefined` | 230 | 6 | 00s |
+| `LedgerStateForkCandidatesTakeRefuse.cfg` | passes | 2,935,284 | 24 | 04s |
+| `LedgerStateForkCandidatesTakeSlotsClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 5,040 | 7 | 00s |
+| `LedgerStateForkCandidatesTakeSlotsDiscardBug.cfg` | **fails** `BaseRefined` | 261 | 6 | 00s |
+| `LedgerStateForkCandidatesTakeSlotsFixed.cfg` | passes | 3,267,836 | 22 | 21s |
+| `LedgerStateForkCandidatesTakeSlotsGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 5,109 | 7 | 00s |
+| `LedgerStateForkCandidatesTakeSlotsHoldBug.cfg` | **fails** `HoldDrains` | 15,551 | 8 | 00s |
+| `LedgerStateForkCandidatesTakeSlotsOne.cfg` | passes | 2,276,744 | 22 | 10s |
+| `LedgerStateForkCandidatesTakeSlotsOvertakeBug.cfg` | **fails** `NoOvertake` | 44,123 | 9 | 00s |
+| `LedgerStateForkCandidatesTakeSlots.cfg` | passes | 4,177,592 | 22 | 24s |
 | `LedgerStateNetLiveTargetAwaitCapCall.cfg` | passes | 576,358 | 74 | 33s |
 | `LedgerStateNetTargetAwaitCapCallDelayBug.cfg` | **fails** `CallerWakes` | 4,346 | 22 | 00s |
 | `LedgerStateNetTargetAwaitCapCallNoCancel.cfg` | passes | 288,184 | 74 | 03s |
@@ -1568,9 +1568,9 @@ neither config sets.
 
 | Invariant (spec) | Runtime check | Go test |
 | --- | --- | --- |
-| `BaseRefined` (ForkConc) | model-only | `TestForkCandidatesValidateConcurrently` (two candidates fetched and taken before either switches; the first to switch wins, the other is dropped as stale) |
-| `NotLostToRequest` (ForkConc) | `requestForkCandidateLocked`: `check.Post(len(fetched) == before)` (a request touches `Requested` only) | `TestFetchCandidateWhileOneWaitsStartsNew` (mirrors `TakeInflightLostBug` and `TakeRefuseManyBug`: a fetched candidate waits, a new request is accepted, both are validated) |
-| `NotLostToReset` (ForkConc) | the reset and close paths: `check.Post(len(fetched) == before)` | `TestResetKeepsFetchedCandidate` (mirrors `TakeSlotsDiscardBug`) |
-| `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkConc) | none: witnesses that base has these behaviours | |
+| `BaseRefined` (ForkCandidates) | model-only | `TestForkCandidatesValidateConcurrently` (two candidates fetched and taken before either switches; the first to switch wins, the other is dropped as stale) |
+| `NotLostToRequest` (ForkCandidates) | `requestForkCandidateLocked`: `check.Post(len(fetched) == before)` (a request touches `Requested` only) | `TestFetchCandidateWhileOneWaitsStartsNew` (mirrors `TakeInflightLostBug` and `TakeRefuseManyBug`: a fetched candidate waits, a new request is accepted, both are validated) |
+| `NotLostToReset` (ForkCandidates) | the reset and close paths: `check.Post(len(fetched) == before)` | `TestResetKeepsFetchedCandidate` (mirrors `TakeSlotsDiscardBug`) |
+| `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkCandidates) | none: witnesses that base has these behaviours | |
 | `CallerWakes` (Net) | `AwaitBatchEnd(ctx, seen)`: `check.Held(&q.mu)` where `ends` is incremented, before `Broadcast` | `TestAwaitBatchEndSeenAfterInterveningBatch` (mirrors `TargetAwaitCapCallDelayBug`: read `seen`, end a batch and begin another, the call returns at once) |
 | `NoSpin` (Net) | none | `TestAwaitBatchEndSeenWaitsWhileIdle` (mirrors `TargetAwaitHzCallBug`: idle batch, current `seen`: blocks until a batch end or ctx) |

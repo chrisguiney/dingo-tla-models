@@ -1,4 +1,4 @@
-------------------------- MODULE LedgerStateForkConc -------------------------
+------------------------- MODULE LedgerStateForkCandidates -------------------------
 (***************************************************************************)
 (* Fork-candidate concurrency: today's shape against the take window      *)
 (* (M-FORKCONC).                                                           *)

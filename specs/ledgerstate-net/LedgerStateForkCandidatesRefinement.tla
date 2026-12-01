@@ -1,7 +1,7 @@
---------------------- MODULE LedgerStateForkConcRefines ---------------------
+--------------------- MODULE LedgerStateForkCandidatesRefinement ---------------------
 (***************************************************************************)
 (* The take window against base (M-FORKCONC): a take configuration of     *)
-(* LedgerStateForkConc refines the same module in base mode. A fetched     *)
+(* LedgerStateForkCandidates refines the same module in base mode. A fetched     *)
 (* candidate nobody has taken maps to a base validation goroutine that has *)
 (* been spawned and has not reached CS yet, so the take is a stutter, and  *)
 (* every other step must be a base step on the mapped state: the same     *)
@@ -10,9 +10,9 @@
 (* request or a reset, an overwritten slot) are hidden; they are checked   *)
 (* as invariants instead.                                                  *)
 (***************************************************************************)
-EXTENDS LedgerStateForkConc
+EXTENDS LedgerStateForkCandidates
 
-Base == INSTANCE LedgerStateForkConc
+Base == INSTANCE LedgerStateForkCandidates
             WITH Mode <- "base", Window <- "slots", Validators <- "many",
                  FetchedDiscard <- FALSE,
                  fe <- <<>>, wk <- wk \cup Range(fe),
