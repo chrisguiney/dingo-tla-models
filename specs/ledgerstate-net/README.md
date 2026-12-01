@@ -1924,8 +1924,8 @@ worker, before (HEAD `c6a7b81`) and after:
 
 | Config | Before (HEAD c6a7b81) | After |
 | --- | --- | --- |
-| `LedgerStateNetTargetDogBlock.cfg` | passes, 5,795,412 / 82 | not run |
-| `LedgerStateNetLiveTargetDogBlock.cfg` | passes, 620,585 / 71 | not run |
+| `LedgerStateNetTargetDogBlock.cfg` | passes, 5,795,412 / 82 | passes, 5,795,412 / 82 |
+| `LedgerStateNetLiveTargetDogBlock.cfg` | passes, 620,585 / 71 | passes, 620,585 / 71 |
 | `LedgerStateNetTargetDogLockedBug.cfg` | **fails**: deadlock, 125,821 / 27 | **fails**: deadlock, 125,821 / 27 |
 | `LedgerStateNetTargetDogNoJoinBug.cfg` | **fails** `NoTimerAfterClose`, 163,922 / 28 | **fails** `NoTimerAfterClose`, 163,922 / 28 |
 | `LedgerStateNetTargetDogInlineBug.cfg` | **fails**: deadlock, 24,900 / 29 | **fails**: deadlock, 24,900 / 29 |
@@ -1940,8 +1940,12 @@ worker, before (HEAD `c6a7b81`) and after:
 | `LedgerStateNetTargetTake.cfg` | passes, 1,442,519 / 77 | passes, 1,442,519 / 77 |
 | `LedgerStateNetLiveTargetClose.cfg` | passes, 1,020,504 / 69 | passes, 1,020,504 / 69 |
 | `LedgerStateNetTargetClose.cfg` | passes, 2,941,689 / 81 | passes, 2,941,689 / 81 |
-| `LedgerStateNetTargetCloseStep.cfg` | passes, 3,916,351 / 82 | not run |
+| `LedgerStateNetTargetCloseStep.cfg` | passes, 3,916,351 / 82 | passes, 3,916,351 / 82 |
+| `LedgerStateNetLiveTargetDog.cfg` | passes, 4,974,118 / 76 | passes, 4,974,118 / 76 |
+| `LedgerStateNetTargetDog.cfg` | passes, 13,300,504 / 88 | passes, 13,300,504 / 88 |
 
+`TargetDog`'s before value is the one M-DOG recorded at this HEAD
+(above, four workers); its one-worker rerun was stopped to save an hour.
 The other Net configs were not re-run: no step they reach changed, and
 the new `sig` fields (`fc`, `oc`, `op`, `kc`) are constant there.
 `LedgerStateIntake.tla` and `LedgerStateForkCandidates*.tla` are
