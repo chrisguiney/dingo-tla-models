@@ -2180,3 +2180,75 @@ candidate recycle maps to a base step base never takes in that state.
    (`CandCloseRecycle`, `TargetCandBlock`, `LiveTargetCandBlock`): Close
    recycles the connection of the unbound request it discards.
 
+
+### Fork switch after Close (DESIGN-fetch-queue.md 35.20 #3)
+
+A fork switch is now three steps for intake: `InTake` (the worker takes
+the fork and validates it), `InReset` (the freshness check and the
+rollback, one hold) and Install (`InReplace`, `InFlush`). "Closed" is
+`cq.closed`, set by Close's first step in both modes (base's
+`ls.closed`). `SwitchRefuse` places the refusal: `"none"` (base),
+`"check"` (35.20 #3: in the rollback's hold, before it), `"split"` (the
+check a step ahead of the rollback) and `"install"` (mutation). History:
+`rbClose` (a rollback once closed), `rbDrop` (a rollback whose Install
+then refused). Invariants `NoRollbackAfterClosed` and `RollbackInstalls`;
+target pass configs take `"check"` and hold both.
+
+`NoInstallAfterSealed` and Install's refusal after Seal (35.16 #10) are
+kept. With the check before the rollback, a switch that passed it before
+Close starts can still meet Seal between its rollback and its Install,
+which then drops the fork (`TargetSealMidSwitchBug`). The target configs
+therefore take the correction `SealAfterSwitch = TRUE`: Close's Seal
+waits for a switch past its check to install. `TargetInstallAfterSealBug`
+takes `SealAfterSwitch = FALSE` so that Install can still be reached
+sealed and the mutation still fails `NoInstallAfterSealed`.
+
+Not modelled: the pipeline `Switch` refusal (no `Switch` in this spec;
+Net's switch is covered by its own `closed` gate, as for 35.16 #10), and
+the shared Close deadline (35.20 #4: no timeouts here).
+
+| Config | Result | Distinct states | Depth |
+| --- | --- | --- | --- |
+| `LedgerStateBlocksTargetRefuseAtInstallBug.cfg` | **fails** `RollbackInstalls` | 3,714 | 14 |
+| `LedgerStateBlocksTargetSwitchSplitBug.cfg` | **fails** `NoRollbackAfterClosed` | 3,713 | 14 |
+| `LedgerStateBlocksTargetSealMidSwitchBug.cfg` | **fails** `RollbackInstalls` | 7,867 | 16 |
+| `LedgerStateBlocksBaseRollbackAfterCloseBug.cfg` | **fails** `NoRollbackAfterClosed` (expected difference) | 742 | 11 |
+
+Every config with `ForkOn = TRUE` re-run, before (HEAD `548ffe1`) and
+after. Configs with `ForkOn = FALSE` cannot reach the new steps.
+
+| Config | Before | After |
+| --- | --- | --- |
+| `Base` | passes, 3,013,359 / 61 | passes, 3,211,529 / 62 |
+| `TargetArrivals` | passes, 4,851,577 / 62 | passes, 5,336,465 / 64 |
+| `TargetRefinement` | passes, 562,309 / 63 | passes, 591,205 / 64 |
+| `TargetReleasedBlock` | passes, 2,852,838 / 71 | passes, 2,759,057 / 72 |
+| `LiveTargetReleasedBlock` | passes, 867,346 / 59 | passes, 843,380 / 60 |
+| `TargetInstallAfterSealBug` | fails `NoInstallAfterSealed`, 5,738 / 15 | the same, 8,208 / 16 |
+| `BaseInstallAfterCloseBug` | fails `NoInstallAfterSealed`, 742 / 11 | the same, 1,150 / 12 |
+| `InstallSplitBug` | fails `InstallAtomic`, 7,731 / 21 | the same, 9,487 / 22 |
+| `TargetReleasedBlockBug` | deadlock, 190,944 / 30 | deadlock, 257,392 / 32 |
+| `BaseReleasedBlockBug` | deadlock, 84,808 / 36 | deadlock, 93,920 / 37 |
+
+The take step adds states and one step of depth. `TargetReleasedBlock`
+and `LiveTargetReleasedBlock` drop because Seal now waits for a switch in
+flight: with `SealAfterSwitch = FALSE` (and without the two new
+invariants, which it fails) `TargetReleasedBlock` gives 2,978,416 / 72.
+
+#### Findings
+
+1. **The check must be serialised with Close's store of `closed`**
+   (`TargetSwitchSplitBug`, depth 14): the worker's check passes, Close
+   sets `closed`, then the rollback runs. Base's preflight runs under
+   `rollbackMutex` and `ls.RLock`; Close stores `ls.closed` under
+   `closeMu` (`ledger/state.go:3604`), so in base's lock layout the check
+   and the store do not exclude each other. 35.20 #3 holds only if the
+   check reads `closed` under a lock Close takes to set it.
+2. **Seal between a switch's rollback and its Install drops the fork**
+   (`TargetSealMidSwitchBug`, depth 16): a switch that passed the check
+   before Close rolls back; Close discards the candidates and seals;
+   Install refuses (35.16 #10). This is the outcome 35.20 #3 rejects for an
+   Install-only refusal. Passing fix: Seal after the in-flight switch
+   finishes (`SealAfterSwitch`), or Install does not refuse a switch that
+   passed the check. With 35.20 #4's deadline, a Close that stops waiting
+   reopens it; not modelled.

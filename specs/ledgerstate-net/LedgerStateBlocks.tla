@@ -98,6 +98,17 @@ CONSTANTS
                     \* before intake stops)
     SealRefuses,    \* 35.16 #10, #11: a direct start (Fetch, Refetch) and
                     \* Install refuse after Seal (FALSE: base, F-C9)
+    SwitchRefuse,   \* 35.20 #3, where a fork switch refuses once Close has
+                    \* started: "none" (base: it rolls back and installs);
+                    \* "check" (the freshness check before the rollback, in
+                    \* the rollback's hold); "split" (the check one step
+                    \* ahead of the rollback, so Close can start between:
+                    \* base's preflight reads under rollbackMutex, Close
+                    \* stores closed under closeMu); "install" (at Install
+                    \* only: mutation)
+    SealAfterSwitch, \* correction: Close's Seal waits for a switch past its
+                    \* check to install (FALSE: Seal ahead of the intake
+                    \* stop, as T5 orders it)
     CapNote,        \* "unlock" (as designed), "mid" (a note inside the
                     \* hold), "late" (the subscriber notes after its unlock)
     FlushBy,        \* what a flush inserts of the held blocks: "ticket" (the
@@ -179,7 +190,8 @@ NoHist == [lapsed |-> FALSE, lost |-> FALSE, misroute |-> FALSE,
            staleExp |-> FALSE, candRcy |-> FALSE, mid |-> FALSE,
            older |-> FALSE, late |-> FALSE, overflow |-> FALSE,
            pre |-> FALSE, lapBegin |-> FALSE, beginSealed |-> FALSE,
-           cfor |-> FALSE, candRet |-> FALSE, instSealed |-> FALSE]
+           cfor |-> FALSE, candRet |-> FALSE, instSealed |-> FALSE,
+           rbClose |-> FALSE, rbDrop |-> FALSE]
 
 \* In English: "The start: nothing requested, claimed, fetched or held;
 \* every connection open."
@@ -1156,29 +1168,51 @@ InForget2 ==
     /\ UNCHANGED <<hold, srv, up, env>>
 
 \* In English: "A fetched fork is taken and switched to [B8, 35.8]: the
-\* rollback to its ancestor bumps the generation and Pump.Reset drops the
-\* batch and the header queue (one hold); then Install, one hold across
-\* two buffer calls: Replace with the fork's blocks, then Flush at the
-\* current generation. Base holds BF across both, so no block is queued
-\* between them; the target's Deliver takes no pump lock."
-\* Literally: "InReset: in idle, ForkOn, a fork parked, P free: fe lowered,
-\* gen raised, the batch and queue cleared, "ib". InReplace: "ib", P free:
-\* held is the fork's block, P held, "ic". InFlush: "ic": Ins inserted,
-\* mixed recorded, P released, home."
-InReset ==
-    /\ ForkOn /\ pc["in"] = "idle" /\ cq.fe > 0 /\ hold = None
+\* worker takes it and validates it; the freshness check; the rollback to
+\* its ancestor bumps the generation and Pump.Reset drops the batch and the
+\* header queue (one hold); then Install, one hold across two buffer
+\* calls: Replace with the fork's blocks, then Flush at the current
+\* generation. Base holds BF across both, so no block is queued between
+\* them; the target's Deliver takes no pump lock. Close having started
+\* (cq.closed, set by Close's first step in both modes) counts as stale
+\* where SwitchRefuse puts the check (35.20 #3), and Install refuses once
+\* sealed with SealRefuses (35.16 #10). A refused Install leaves the
+\* chain rolled back without the fork."
+\* Literally: "InTake: in idle, ForkOn, a fork parked: fe lowered, "ia".
+\* InCheck ("split" only): "ia": home if closed, else "ir". InReset: "ia"
+\* (or "ir" with "split"), P free: home if "check" and closed; else gen
+\* raised, the batch and queue cleared, rbClose records closed, "ib".
+\* InReplace: "ib", P free: home with rbDrop if refused, else held is the
+\* fork's block, P held, "ic". InFlush: "ic": Ins inserted, mixed
+\* recorded, P released, home."
+InTake ==
+    /\ ForkOn /\ pc["in"] = "idle" /\ cq.fe > 0
     /\ cq' = [cq EXCEPT !.fe = @ - 1]
-    /\ LET r == Rec(tbl, pm, ar)
-           t1 == IF r.m.on THEN TearT(r.t, r.m) ELSE r.t
-       IN /\ PSet(t1, [TearM(r.m, FALSE) EXCEPT !.hq = 0, !.cont = FALSE], hist)
-          /\ ar' = [r.a EXCEPT !.held = {}, !.gen = @ + 1]
-    /\ Go("in", "ib")
-    /\ UNCHANGED <<arg, hold, srv, up, env>>
+    /\ Go("in", "ia")
+    /\ UNCHANGED <<arg, hold, tbl, pm, ar, cap, srv, up, env, hist>>
+InCheck ==
+    /\ SwitchRefuse = "split" /\ pc["in"] = "ia"
+    /\ IF cq.closed THEN GoHome("in") ELSE Go("in", "ir") /\ UNCHANGED arg
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+InReset ==
+    /\ pc["in"] = IF SwitchRefuse = "split" THEN "ir" ELSE "ia"
+    /\ hold = None
+    /\ IF SwitchRefuse = "check" /\ cq.closed
+       THEN /\ GoHome("in")
+            /\ UNCHANGED <<tbl, pm, ar, cap, hist>>
+       ELSE LET r == Rec(tbl, pm, ar)
+                t1 == IF r.m.on THEN TearT(r.t, r.m) ELSE r.t
+            IN /\ PSet(t1, [TearM(r.m, FALSE) EXCEPT !.hq = 0, !.cont = FALSE],
+                       [hist EXCEPT !.rbClose = @ \/ cq.closed])
+               /\ ar' = [r.a EXCEPT !.held = {}, !.gen = @ + 1]
+               /\ Go("in", "ib") /\ UNCHANGED arg
+    /\ UNCHANGED <<cq, hold, srv, up, env>>
 InReplace ==
     /\ pc["in"] = "ib" /\ hold = None
-    /\ IF SealRefuses /\ pm.sealed
+    /\ IF (SealRefuses /\ pm.sealed) \/ (SwitchRefuse = "install" /\ cq.closed)
        THEN /\ GoHome("in")
-            /\ UNCHANGED <<ar, hold, hist>>
+            /\ hist' = [hist EXCEPT !.rbDrop = TRUE]
+            /\ UNCHANGED <<ar, hold>>
        ELSE /\ ar' = [ar EXCEPT !.held = {[tk |-> 0, g |-> ar.gen]}]
             /\ hold' = "in"
             /\ hist' = [hist EXCEPT !.instSealed = @ \/ pm.sealed]
@@ -1259,6 +1293,7 @@ CloseT ==
                         THEN cq.rq.c ELSE None)
           /\ Go("cl", "k1") /\ UNCHANGED <<pm, cap, hist, ar>>
        \/ /\ pc["cl"] = "k1" /\ pc["ex"] = "exit" /\ hold = None
+          /\ SealAfterSwitch => pc["in"] \notin {"ir", "ib", "ic"}
           /\ LET r == Rec(tbl, pm, ar) IN
              /\ PSet(r.t, [r.m EXCEPT !.sealed = TRUE], hist)
              /\ ar' = r.a
@@ -1333,7 +1368,8 @@ Step(p) ==
     \/ (p \in {"in", "fw", "dg"} /\ Dispatch(p))
     \/ (p = "in" /\ (InHdr \/ (\E x \in Conns : InReq(x) \/ InForget(x))
                      \/ InForget2 \/ QWait \/ QFail \/ QBegin \/ QSend \/ QUnblock
-                     \/ QBind \/ InReset \/ InReplace \/ InFlush))
+                     \/ QBind \/ InTake \/ InCheck \/ InReset \/ InReplace
+                     \/ InFlush))
     \/ (p = "sub" /\ ((\E x \in Conns : SubTake(x)) \/ SubPump \/ SubMid \/ SubLate
                       \/ SubDeliver \/ SubArrived \/ SubCand \/ SubBase \/ SubVerify
                       \/ SubQueue))
@@ -1584,6 +1620,14 @@ NoTimerAfterClose == ~hist.late
 \* NoInstallAfterSealed: hist.instSealed is FALSE."
 NoBeginAfterClosed == ~hist.beginSealed
 NoInstallAfterSealed == ~hist.instSealed
+
+\* In English: "NoRollbackAfterClosed: no fork switch rolls the chain back
+\* once Close has started (35.20 #3; base fails it). RollbackInstalls: no
+\* switch rolls back and then drops its fork."
+\* Literally: "NoRollbackAfterClosed: hist.rbClose is FALSE;
+\* RollbackInstalls: hist.rbDrop is FALSE."
+NoRollbackAfterClosed == ~hist.rbClose
+RollbackInstalls == ~hist.rbDrop
 
 CloseJoins ==
     CloseOn /\ pc["cl"] = "done" =>
