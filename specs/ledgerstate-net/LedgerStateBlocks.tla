@@ -1,0 +1,1530 @@
+--------------------------- MODULE LedgerStateBlocks ---------------------------
+(***************************************************************************)
+(* The blocks/ decomposition of fetch.Queue (DESIGN-fetch-queue.md 35):   *)
+(* requests.Table, batches.Pump with batches.Capacity, candidates.Queue    *)
+(* and arrivals.Buffer, against base, where one lock (BF) guards all of    *)
+(* it.                                                                     *)
+(*                                                                         *)
+(* No Cardano reference: Dingo's own locking (UNSOURCED). Base is read     *)
+(* from the refactor at a596ccd4c (ledger/), the target from the design:   *)
+(*  [B1] chainsync.go:7154, 10238-10305: a batch start on a connection     *)
+(*       with any outstanding request waits (BF released) until it drains, *)
+(*       then begins under BF; it discards nothing.                        *)
+(*  [B2] chainsync.go:10308-10325: RequestRange with BF released; the     *)
+(*       request ID is bound after it returns. An event can come first.    *)
+(*  [B3] candidate.go:48-53, fork_candidate.go:199-210: an event goes to   *)
+(*       the fork candidate when the connection matches, either ID is     *)
+(*       zero or they are equal, and the ID is not a released one.         *)
+(*  [B4] fork_candidate.go:125-140: a candidate request on a connection   *)
+(*       the batch uses tears the batch down (Teardown, ClearActive) and   *)
+(*       begins, in one BF hold. The candidate timer is armed at the bind  *)
+(*       and only discards (172-193).                                      *)
+(*  [B5] forget.go teardown, requests.go Release: a teardown releases its  *)
+(*       entries ahead of their terminal events; a late one is stale.      *)
+(*  [B6] the watchdog (refactor 10327): a stale generation does nothing;   *)
+(*       a primary whose RequestRange has not returned is recycled; else  *)
+(*       tear down and retry the range on another connection, inline.      *)
+(*  [B7] chainsync.go:7254: a block is verified with BF released, then    *)
+(*       queued under BF; BatchDone flushes the queued blocks under BF.    *)
+(*  [B8] fork_candidate.go:357-363: the install drops the pending blocks   *)
+(*       and flushes the fork's, in one BF hold, after the rollback.       *)
+(*                                                                         *)
+(* Target (DESIGN-fetch-queue.md 35.5-35.8):                               *)
+(*  [T1] requests.Table, a leaf: per connection the current claim; per    *)
+(*       request its owner, bound ID and deadline; released IDs. Claim by *)
+(*       Candidates lapses a Batches claim and releases its requests in   *)
+(*       the same leaf hold and wakes the stall goroutine; Begin refuses a *)
+(*       lapsed claim; Owner(conn, id) routes an event before any lock.   *)
+(*  [T2] the pump (lock P): Fetch is AwaitIdle with no lock, then begin   *)
+(*       (reconcile, Claim, Begin), RequestRange with no lock, then bind;  *)
+(*       every hold starts with reconcile and ends by publishing the       *)
+(*       capacity Reading; the stall goroutine and the batch loop are the  *)
+(*       pump's; the retry is a continuation on the batch loop.            *)
+(*  [T3] the candidate queue (lock Q, never held with P): Request claims, *)
+(*       waits for idle, begins, dispatches and binds (the deadline is    *)
+(*       armed at the bind); its expiry goroutine only discards.           *)
+(*  [T4] arrivals.Buffer: Deliver holds a block with no pump lock;         *)
+(*       Replace and Flush run under the pump lock.                        *)
+(*  [T5] Close: candidates.Close joins the expiry goroutine; Seal; the     *)
+(*       intake and the subscriber stop; Pump.Close joins the batch loop, *)
+(*       then cancels and joins the stall goroutine.                       *)
+(*                                                                         *)
+(* Abstractions: each lock hold is one step (nothing inside it blocks),   *)
+(* except where a mutation splits one or the install holds P across       *)
+(* Replace and Flush. One range of headers at a time (hq is 0 or 1); a   *)
+(* request is answered by one block and its terminal event, which the     *)
+(* peer queues at the RequestRange (srv). A stalled connection (stuck)     *)
+(* blocks every RequestRange on it until it is recycled (Stall = "block") *)
+(* or leaves every request on it unanswered ("mute"). Intake's calls      *)
+(* (a header's Fetch, a candidate's Request, a close's Forget, a fork's   *)
+(* reset and install) are one goroutine, "in": the intake lock serialises *)
+(* them. Base's watchdog and candidate timer callbacks are atomic steps,  *)
+(* not goroutines, except the inline retry, which runs on the "dg" slot.  *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+CONSTANTS
+    Conns,          \* connections, interchangeable (SYMMETRY)
+    Mode,           \* "base" (one lock, BF) or "target" (35.5-35.8)
+    Rank,           \* target, a Batches claim on a connection a candidate
+                    \* holds: "rank" waits until the candidate's claim and
+                    \* requests are gone (the correction); "idle" is K1 as
+                    \* worded (granted once the connection is idle);
+                    \* "symmetric" takes it at once (mutation)
+    Route,          \* target: "conn" routes an unbound ID to the oldest
+                    \* unbound request on the connection (K2 corrected);
+                    \* "id" routes by ID only (K2 as settled)
+    BeginChecks,    \* the candidate's begin re-checks its claim (FALSE: mutation)
+    ReleaseOnClaim, \* Claim by Candidates releases the batch's requests
+    LapseWake,      \* Claim by Candidates wakes the stall goroutine
+    Reconcile,      \* every pump hold starts with reconcile
+    TicketCheck,    \* the stall reaction ignores an expiry of a non-primary ticket
+    CandRecycle,    \* mutation: the candidate's expiry recycles its connection
+    CapNote,        \* "unlock" (as designed), "mid" (a note inside the
+                    \* hold), "late" (the subscriber notes after its unlock)
+    FlushBy,        \* what a flush inserts of the held blocks: "ticket" (the
+                    \* flushing batch's, at the current generation), "gen"
+                    \* (any at the current generation: Flush(at) as
+                    \* written), "none" (all: mutation)
+    Shadow,         \* the bind may begin a shadow request on a second connection
+    Stall,          \* one connection may be stalled from the start: "none";
+                    \* "block": RequestRange on it blocks until it is
+                    \* recycled; "mute": RequestRange returns but the peer
+                    \* never answers
+    CandStall,      \* a candidate may be requested on the stalled connection
+    KeepUnbound,    \* fix: a released batch request whose RequestRange has
+                    \* not returned keeps its deadline, and its expiry
+                    \* recycles the connection
+    ForgetFirst,    \* target, a closed connection's handler: "cand"
+                    \* (Queue.Forget, then Pump.Forget), "pump" (the
+                    \* reverse) or "either"
+    CapOn,          \* model one capacity waiter
+    CloseOn,        \* the ledger's Close runs
+    ForkOn,         \* a fetched fork is installed (reset, Replace, Flush)
+    MaxRange,       \* header ranges intake queues, in all
+    MaxCand,        \* candidate requests intake makes, in all
+    MaxExpire       \* deadlines that may pass (a blocked request's always may)
+
+None == "none"
+
+\* In English: "The model is the target."
+\* Literally: "IsTarget is Mode equal to "target"."
+IsTarget == Mode = "target"
+
+\* In English: "The goroutines: intake (its calls, serialised by the intake
+\* lock), the block-fetch subscriber, the pump's stall goroutine (base: the
+\* slot an inline watchdog retry runs on), the batch loop (base: the
+\* continuation goroutine), the candidate queue's expiry goroutine, and,
+\* when modelled, the capacity waiter and Close."
+\* Literally: "Procs is the set of in, sub, dg, fw and ex, with wt if CapOn
+\* and cl if CloseOn."
+Procs == {"in", "sub", "dg", "fw", "ex"}
+         \cup (IF CapOn THEN {"wt"} ELSE {}) \cup (IF CloseOn THEN {"cl"} ELSE {})
+
+\* In English: "Where each goroutine rests."
+\* Literally: "Home(p) is loop for dg, fw and ex, idle otherwise."
+Home(p) == IF p \in {"dg", "fw", "ex"} THEN "loop" ELSE "idle"
+
+\* In English: "Scratch: the connection and ticket a call works on, a
+\* shadow's, the event in hand and its route, the expiry in hand, a stamp,
+\* the end count a waiter saw, and a reading the subscriber still owes."
+\* Literally: "NoArg is the record with every field at its empty value."
+NoRd == [e |-> 0, i |-> TRUE]
+NoArg == [c |-> None, tk |-> 0, c2 |-> None, sk |-> 0, id |-> 0, k |-> "",
+          o |-> "", st |-> FALSE, lap |-> FALSE, z |-> FALSE, g |-> 0, e |-> 0,
+          rd |-> NoRd]
+
+\* In English: "No candidate requested."
+\* Literally: "NoQ is the record with no connection, phase or ticket."
+NoQ == [c |-> None, ph |-> None, tk |-> 0, bd |-> FALSE, got |-> FALSE]
+
+VARIABLES
+    pc,    \* per goroutine: where it is
+    arg,   \* per goroutine: scratch
+    hold,  \* the goroutine holding P (base: BF) across steps, or None
+    tbl,   \* requests.Table (base: the fetch request table)
+    pm,    \* the pump's batch state
+    cq,    \* the candidate queue: requested slot, fetched forks, closed
+    ar,    \* arrivals: held blocks, generation, blocks on the chain
+    cap,   \* batches.Capacity: the reading, a broadcast pending
+    srv,   \* per connection: the peer's answers not yet taken
+    up,    \* per connection: open
+    env,   \* environment counters and Close's cancellations
+    hist   \* history flags the invariants read
+
+vars == <<pc, arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "No history flag set."
+\* Literally: "NoHist is the record with every history flag FALSE."
+NoHist == [lapsed |-> FALSE, lost |-> FALSE, misroute |-> FALSE,
+           foreign |-> FALSE, stale |-> FALSE, mixed |-> FALSE,
+           staleExp |-> FALSE, candRcy |-> FALSE, mid |-> FALSE,
+           older |-> FALSE, late |-> FALSE, overflow |-> FALSE,
+           pre |-> FALSE, lapBegin |-> FALSE, beginSealed |-> FALSE,
+           cfor |-> FALSE]
+
+\* In English: "The start: nothing requested, claimed, fetched or held;
+\* every connection open."
+\* Literally: "Init: every goroutine at home with empty scratch, no lock
+\* held, an empty table and batch, no candidate, an empty buffer, an idle
+\* reading, no answers queued, every connection open, the environment
+\* counters at zero with stuck one connection (or none), and no flag set."
+Init ==
+    /\ pc = [p \in Procs |-> Home(p)]
+    /\ arg = [p \in Procs |-> NoArg]
+    /\ hold = None
+    /\ tbl = [cl |-> [x \in Conns |-> "N"], rq |-> {}, rel |-> {},
+              lap |-> FALSE, nx |-> 0, zom |-> {}]
+    /\ pm = [on |-> FALSE, c |-> None, tk |-> 0, sh |-> None, shk |-> 0,
+             cont |-> FALSE, hq |-> 0, sealed |-> FALSE, ends |-> 0,
+             got |-> FALSE]
+    /\ cq = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
+    /\ ar = [held |-> {}, gen |-> 0, n |-> 0]
+    /\ cap = [now |-> NoRd, bc |-> FALSE]
+    /\ srv = [x \in Conns |-> <<>>]
+    /\ up = [x \in Conns |-> TRUE]
+    /\ env \in {[rng |-> 0, cand |-> 0, due |-> 0, rcq |-> {}, fg |-> {},
+                 stuck |-> s, nrc |-> 0, rsy |-> 0, dgc |-> FALSE,
+                 fwc |-> FALSE, exc |-> FALSE] :
+                s \in IF Stall # "none" THEN Conns ELSE {None}}
+    /\ hist = NoHist
+
+-----------------------------------------------------------------------------
+\* The table [T1]
+
+\* In English: "The requests outstanding on x; x has none."
+\* Literally: "OnConn(t, x) is the set of r in t.rq with r.c = x; Idle(t, x)
+\* is that set empty."
+OnConn(t, x) == {r \in t.rq : r.c = x}
+Idle(t, x) == OnConn(t, x) = {}
+
+\* In English: "Remove the requests R ahead of their terminal events,
+\* remembering each bound ID as released (an unbound one is remembered at
+\* its Bind). With KeepUnbound a batch request whose dispatch has not
+\* returned keeps its deadline in zom: only its expiry can still get the
+\* connection recycled if that RequestRange is blocked."
+\* Literally: "Drop(t, R) is t with R taken out of rq, [id, o] of each
+\* bound r in R added to rel, and with KeepUnbound each unbound B request
+\* added to zom with its deadline (an expiry already delivered to the
+\* stall goroutine still finds it there)."
+Drop(t, R) ==
+    [t EXCEPT !.rq = @ \ R,
+              !.rel = @ \cup {[id |-> r.id, o |-> r.o] : r \in {s \in R : s.bd}},
+              !.zom = @ \cup IF ~KeepUnbound THEN {}
+                             ELSE {[id |-> r.id, c |-> r.c, dl |-> r.dl] :
+                                   r \in {s \in R : s.o = "B" /\ ~s.bd}}]
+
+\* In English: "A new request by o on x, with a deadline or not."
+\* Literally: "Begun(t, x, o, d) is t with request nx + 1 added and nx
+\* raised."
+NewReq(t, x, o, d) == [id |-> t.nx + 1, c |-> x, o |-> o, bd |-> FALSE,
+                       dl |-> IF d THEN "on" ELSE "off"]
+Begun(t, x, o, d) == [t EXCEPT !.rq = @ \cup {NewReq(t, x, o, d)}, !.nx = @ + 1]
+
+\* In English: "Bind ID id: mark its request bound, arming its deadline if
+\* asked; a request released in the meantime is remembered as released."
+\* Literally: "Bound(t, id, o, d): if some r in rq has r.id = id, it is
+\* replaced by r with bd TRUE (and dl "on" if d); otherwise [id, o] is
+\* added to rel."
+Bound(t, id, o, d) ==
+    IF \E z \in t.zom : z.id = id
+    THEN [t EXCEPT !.zom = {z \in @ : z.id # id}, !.rel = @ \cup {[id |-> id, o |-> o]}]
+    ELSE IF \E r \in t.rq : r.id = id
+    THEN LET r == CHOOSE r \in t.rq : r.id = id IN
+         [t EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.bd = TRUE,
+                                                     !.dl = IF d THEN "on" ELSE @]}]
+    ELSE [t EXCEPT !.rel = @ \cup {[id |-> id, o |-> o]}]
+
+\* In English: "End the request with ID id (its terminal event, or its
+\* dispatch failed)."
+\* Literally: "Ended(t, id) is t with every r of that id taken out of rq."
+Ended(t, id) == [t EXCEPT !.rq = {r \in @ : r.id # id}, !.zom = {z \in @ : z.id # id}]
+
+\* In English: "Owner(conn, id) [T1]: a bound ID goes to its owner; a
+\* released one to its owner, stale; otherwise (unbound or unknown) the
+\* owner of the connection's oldest unbound request, else Batches. With
+\* Route = "id" (K2 as settled) the fallback is always Batches."
+\* (CHOOSE picks one element; each set here has at most one, or one
+\* least, so the choice is forced.)
+\* Literally: "OwnerOf(x, id) is a record [o, st] by those cases."
+OwnerOf(x, id) ==
+    LET B == {r \in tbl.rq : r.id = id /\ r.bd}
+        R == {r \in tbl.rel : r.id = id}
+        U == {r \in tbl.rq : r.c = x /\ ~r.bd}
+    IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE]
+         [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE]
+         [] Route = "conn" /\ U # {} ->
+              [o |-> (CHOOSE r \in U : \A s \in U : r.id <= s.id).o, st |-> FALSE]
+         [] OTHER -> [o |-> "B", st |-> FALSE]
+
+\* In English: "Base's routing [B3], on a candidate that has begun: the
+\* candidate when the connection matches, its ID is unbound or equal, and
+\* the ID is not a released one."
+\* Literally: "C5(x, id) is "C" under those conditions, else "B"."
+C5(x, id) ==
+    IF /\ cq.rq # NoQ /\ cq.rq.ph = "bg" /\ cq.rq.c = x
+       /\ (~cq.rq.bd \/ cq.rq.tk = id)
+       /\ ~\E r \in tbl.rel : r.id = id
+    THEN "C" ELSE "B"
+
+-----------------------------------------------------------------------------
+\* The pump [T2]
+
+\* In English: "The reading a capacity caller acts on: the end count, and
+\* whether it need not wait (no batch, none continuing)."
+\* Literally: "Snap(m) is [e |-> m.ends, i |-> ~m.on /\ ~m.cont]."
+Snap(m) == [e |-> m.ends, i |-> ~m.on /\ ~m.cont]
+
+\* In English: "Count a batch end wherever the pump turns idle (every site
+\* that signals capacity today)."
+\* Literally: "Bump(m) is m with ends raised if pm was not idle and m is."
+Bump(m) == IF ~Snap(pm).i /\ Snap(m).i THEN [m EXCEPT !.ends = @ + 1] ELSE m
+
+\* In English: "A claim the batch holds has lapsed: a candidate took its
+\* primary or shadow connection."
+\* Literally: "Lapsed(t, m) is m.on and the claim on m.c, or on m.sh if
+\* any, is not Batches."
+Lapsed(t, m) == m.on /\ (t.cl[m.c] # "B" \/ (m.sh # None /\ t.cl[m.sh] # "B"))
+
+\* In English: "Tear the batch down: its requests are released, its claims
+\* end, its held blocks are dropped (Arrivals.Replace(nil)); with retry and
+\* headers queued, a continuation is scheduled unless sealed."
+\* Literally: "TearT(t, m) drops m's two tickets and frees their claims;
+\* TearM(m, r) clears the batch and sets cont as said."
+TearT(t, m) ==
+    LET t1 == Drop(t, {r \in t.rq : r.o = "B" /\ r.id \in {m.tk, m.shk}})
+    IN [t1 EXCEPT !.cl = [x \in Conns |->
+                            IF x \in {m.c, m.sh} /\ t1.cl[x] = "B" THEN "N"
+                            ELSE t1.cl[x]]]
+TearM(m, retry) == [m EXCEPT !.on = FALSE, !.c = None, !.tk = 0, !.sh = None,
+                             !.shk = 0, !.got = FALSE,
+                             !.cont = @ \/ (retry /\ m.hq > 0 /\ ~m.sealed)]
+
+\* In English: "reconcile [T2], the first act of every pump hold in the
+\* target: a lapsed claim tears the batch down and clears the active
+\* connection, as the candidate's own hold does in base [B4]."
+\* Literally: "Rec(t, m, a) is [t, m, a] torn down if the target
+\* reconciles and Lapsed(t, m), else unchanged."
+Rec(t, m, a) ==
+    IF IsTarget /\ Reconcile /\ Lapsed(t, m)
+    THEN [t |-> TearT(t, m), m |-> TearM(m, FALSE), a |-> [a EXCEPT !.held = {}]]
+    ELSE [t |-> t, m |-> m, a |-> a]
+
+\* In English: "The end of a pump hold: the table and the batch take their
+\* new values, the Reading is published (as the last act before the
+\* unlock), a parked capacity waiter is woken if the end count moved, and
+\* a hold that leaves a lapsed batch running is recorded."
+\* Literally: "PSet(t, m, h) sets tbl to t, pm to Bump(m), cap to the
+\* noted reading and hist to h with lapsed raised as said."
+Noted(m1) == [now |-> Snap(m1),
+              bc |-> cap.bc \/ (CapOn /\ pc["wt"] = "pk" /\ m1.ends # cap.now.e)]
+PSet(t, m, h) ==
+    LET m1 == Bump(m) IN
+    /\ tbl' = t /\ pm' = m1 /\ cap' = Noted(m1)
+    /\ hist' = [h EXCEPT !.lapsed = @ \/ (IsTarget /\ Lapsed(t, m1))]
+
+\* In English: "Whether a batch claim on x may be granted [K1]. Base: x
+\* has no outstanding request [B1]. Target "rank": no request and no
+\* candidate claim; "idle": no request; "symmetric": always."
+\* Literally: "Grant(t, x) by those cases."
+Grant(t, x) ==
+    CASE ~IsTarget -> Idle(t, x)
+      [] Rank = "rank" -> Idle(t, x) /\ t.cl[x] # "C"
+      [] Rank = "idle" -> Idle(t, x)
+      [] OTHER -> TRUE
+
+\* In English: "Claim x for Batches: a candidate's claim on x lapses; with
+\* the symmetric mutation its requests go too."
+\* Literally: "ClaimB(t, x) is t with cl[x] = "B" and, if symmetric, the
+\* candidate requests on x dropped."
+ClaimB(t, x) ==
+    LET t1 == IF IsTarget /\ Rank = "symmetric"
+              THEN Drop(t, {r \in t.rq : r.c = x /\ r.o = "C"}) ELSE t
+    IN [t1 EXCEPT !.cl[x] = "B"]
+
+\* In English: "A batch begin by a continuation (fw, or base's retry slot
+\* dg) is refused once sealed; a direct start by intake is not (F-C9)."
+\* Literally: "Gated(p, m) is p # "in" and m.sealed."
+Gated(p, m) == p # "in" /\ m.sealed
+
+\* In English: "Which blocks a flush at the current generation inserts:
+\* the flushing batch's ("ticket"), any at the generation ("gen"), or all
+\* ("none")."
+\* Literally: "Ins(a, T) is the subset of a.held FlushBy selects, T the
+\* flushing tickets."
+Ins(a, T) == CASE FlushBy = "ticket" -> {b \in a.held : b.g = a.gen /\ b.tk \in T}
+               [] FlushBy = "gen" -> {b \in a.held : b.g = a.gen}
+               [] OTHER -> a.held
+
+-----------------------------------------------------------------------------
+\* A batch dispatch, for p in {"in", "fw", "dg"} [T2], [B1], [B2]
+
+\* In English: "Move p on (the scratch kept) or home (the scratch cleared)."
+\* Literally: "Go(p, l) sets pc[p] to l; GoHome(p) sets pc[p] to Home(p)
+\* and arg[p] to NoArg."
+Go(p, l) == pc' = [pc EXCEPT ![p] = l]
+GoHome(p) == /\ pc' = [pc EXCEPT ![p] = Home(p)] /\ arg' = [arg EXCEPT ![p] = NoArg]
+
+\* In English: "The connection may be claimed now, so AwaitIdle (base: the
+\* drain wait) returns."
+\* Literally: "Ready(x) is Grant(tbl, x), or the symmetric mutation."
+Ready(x) == Grant(tbl, x)
+
+\* In English: "AwaitIdle with no lock: it returns once x is free; past
+\* the busy limit it fails and the caller gives up on x (a continuation
+\* then clears its flag in a pump hold)."
+\* Literally: "DWait(p): pc[p] = "fa"; if Ready(x) p goes to "fb";
+\* otherwise it may give up: home, or "fx" for a continuation."
+DWait(p) ==
+    /\ pc[p] = "fa"
+    /\ \/ Ready(arg[p].c) /\ Go(p, "fb") /\ UNCHANGED arg
+       \/ /\ ~Ready(arg[p].c)
+          /\ IF p = "fw" THEN Go(p, "fx") /\ UNCHANGED arg ELSE GoHome(p)
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "The continuation gives up: clear its flag in a pump hold."
+\* Literally: "DGive(p): pc[p] = "fx", P free; cont cleared, home."
+DGive(p) ==
+    /\ pc[p] = "fx" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar) IN
+       /\ PSet(r.t, [r.m EXCEPT !.cont = FALSE], hist)
+       /\ ar' = r.a
+    /\ GoHome(p)
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "begin, one pump hold: reconcile; nothing if a batch runs or
+\* a continuation is gated by the seal; back to the wait if x cannot be
+\* claimed (it was taken meanwhile); otherwise Claim and Begin with a
+\* deadline, and the batch runs on x. A candidate request outstanding on x
+\* at entry is recorded: the design's check.Pre on it."
+\* Literally: "DBegin(p): pc[p] = "fb", P free; with r = Rec(...), by
+\* cases: home; back to "fa"; or claim, begin and go to "fr"."
+DBegin(p) ==
+    /\ pc[p] = "fb" /\ hold = None
+    /\ LET x == arg[p].c
+           r == Rec(tbl, pm, ar)
+           h == [hist EXCEPT !.pre = @ \/ (IsTarget /\ \E q \in r.t.rq : q.c = x /\ q.o = "C")]
+           lost == cq.rq # NoQ /\ cq.rq.c = x /\ r.t.cl[x] = "C"
+           t1 == Begun(ClaimB(r.t, x), x, "B", TRUE)
+           id == r.t.nx + 1
+       IN /\ ar' = r.a
+          /\ CASE r.m.on \/ Gated(p, r.m) ->
+                    /\ PSet(r.t, [r.m EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], h)
+                    /\ GoHome(p)
+               [] ~Grant(r.t, x) ->
+                    /\ PSet(r.t, r.m, h)
+                    /\ Go(p, "fa") /\ UNCHANGED arg
+               [] OTHER ->
+                    /\ PSet(t1, [r.m EXCEPT !.on = TRUE, !.c = x, !.tk = id,
+                                            !.sh = None, !.shk = 0, !.got = FALSE,
+                                            !.cont = FALSE],
+                            [h EXCEPT !.lost = @ \/ lost])
+                    /\ arg' = [arg EXCEPT ![p].tk = id]
+                    /\ Go(p, "fr")
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "RequestRange with no lock: on a closed connection it
+\* fails; on a stalled one it blocks, or returns with no answer to come;
+\* otherwise the peer queues the block and the terminal event."
+\* Literally: "DSend(p): pc[p] = "fr"; by cases "ff", "fk", or srv[x]
+\* extended and "fc"."
+Answer(id) == <<[id |-> id, k |-> "b"], [id |-> id, k |-> "e"]>>
+DSend(p) ==
+    /\ pc[p] = "fr"
+    /\ LET x == arg[p].c IN
+       CASE ~up[x] -> Go(p, "ff") /\ UNCHANGED srv
+         [] env.stuck = x /\ Stall = "block" -> Go(p, "fk") /\ UNCHANGED srv
+         [] env.stuck = x -> Go(p, "fc") /\ UNCHANGED srv
+         [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o Answer(arg[p].tk)]
+                     /\ Go(p, "fc")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, up, env, hist>>
+
+\* In English: "A blocked RequestRange returns its error once its
+\* connection is closed (recycled)."
+\* Literally: "DUnblock(p): pc[p] = "fk" and x is down; p goes to "ff"."
+DUnblock(p) ==
+    /\ pc[p] = "fk" /\ ~up[arg[p].c] /\ Go(p, "ff")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "The dispatch failed (one pump hold): End the ticket; if it
+\* is still the batch's primary, tear the batch down and schedule the
+\* retry as a continuation."
+\* Literally: "DFail(p): pc[p] = "ff", P free; the ticket ended, and the
+\* batch torn down with retry if it is the primary."
+DFail(p) ==
+    /\ pc[p] = "ff" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar)
+           k == arg[p].tk
+           mine == r.m.on /\ r.m.tk = k
+       IN /\ PSet(IF mine THEN TearT(Ended(r.t, k), r.m) ELSE Ended(r.t, k),
+                  IF mine THEN TearM(r.m, TRUE) ELSE r.m, hist)
+          /\ ar' = IF mine THEN [r.a EXCEPT !.held = {}] ELSE r.a
+    /\ GoHome(p)
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "bind, one pump hold: reconcile, then Bind (or remember the
+\* ID released); with Shadow, a running batch begins a shadow request on a
+\* second free open connection that is not stalled."
+\* Literally: "DBind(p): pc[p] = "fc", P free; the ID bound; then either
+\* a shadow y is claimed and begun and p goes to "fs", or p goes home."
+DBind(p) ==
+    /\ pc[p] = "fc" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar)
+           x == arg[p].c
+           t1 == Bound(r.t, arg[p].tk, "B", FALSE)
+           live == r.m.on /\ r.m.tk = arg[p].tk /\ r.m.sh = None
+           Ys == {y \in Conns \ {x} : up[y] /\ y # env.stuck /\ Grant(t1, y)
+                                     /\ t1.cl[y] = "N"}
+       IN /\ ar' = r.a
+          /\ IF Shadow /\ live /\ Ys # {}
+             THEN \E y \in Ys :
+                    LET id == t1.nx + 1 IN
+                    /\ PSet(Begun(ClaimB(t1, y), y, "B", TRUE),
+                            [r.m EXCEPT !.sh = y, !.shk = id], hist)
+                    /\ arg' = [arg EXCEPT ![p].c2 = y, ![p].sk = id]
+                    /\ Go(p, "fs")
+             ELSE /\ PSet(t1, r.m, hist)
+                  /\ GoHome(p)
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "The shadow's RequestRange (never on the stalled one); a
+\* closed connection fails it."
+\* Literally: "DSendSh(p): pc[p] = "fs"; "fu" if y is down, else srv[y]
+\* extended and "ft"."
+DSendSh(p) ==
+    /\ pc[p] = "fs"
+    /\ LET y == arg[p].c2 IN
+       IF ~up[y] THEN Go(p, "fu") /\ UNCHANGED srv
+       ELSE /\ srv' = [srv EXCEPT ![y] = @ \o Answer(arg[p].sk)]
+            /\ Go(p, "ft")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, up, env, hist>>
+
+\* In English: "The shadow's bind, or its failure (End it and drop the
+\* shadow), one pump hold each."
+\* Literally: "DBindSh(p): pc[p] = "ft": the shadow ID bound, home.
+\* DFailSh(p): pc[p] = "fu": the shadow ticket ended and, if it is the
+\* batch's, the shadow cleared and its claim freed, home."
+DBindSh(p) ==
+    /\ pc[p] = "ft" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar) IN
+       /\ PSet(Bound(r.t, arg[p].sk, "B", FALSE), r.m, hist)
+       /\ ar' = r.a
+    /\ GoHome(p)
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+DFailSh(p) ==
+    /\ pc[p] = "fu" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar)
+           y == arg[p].c2
+           mine == r.m.shk = arg[p].sk /\ r.m.sh = y
+           t1 == Ended(r.t, arg[p].sk)
+       IN /\ PSet(IF mine /\ t1.cl[y] = "B" THEN [t1 EXCEPT !.cl[y] = "N"] ELSE t1,
+                  IF mine THEN [r.m EXCEPT !.sh = None, !.shk = 0] ELSE r.m, hist)
+          /\ ar' = r.a
+    /\ GoHome(p)
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "Every step of a dispatch."
+\* Literally: "Dispatch(p) is the disjunction of the dispatch steps."
+Dispatch(p) ==
+    \/ DWait(p) \/ DGive(p) \/ DBegin(p) \/ DSend(p) \/ DUnblock(p) \/ DFail(p)
+    \/ DBind(p) \/ DSendSh(p) \/ DBindSh(p) \/ DFailSh(p)
+
+-----------------------------------------------------------------------------
+\* The batch loop [T2] (base: the continuation goroutine)
+
+\* In English: "A pending continuation wakes the loop, which picks any
+\* connection (the Selection may be stale) and dispatches; once cancelled
+\* by Pump.Close at rest, it exits."
+\* Literally: "FwLoop: fw at "loop"; either cont is set and fw goes to
+\* "fa" with some x, or fwc is set and fw exits."
+FwLoop ==
+    /\ pc["fw"] = "loop"
+    /\ \/ /\ pm.cont
+          /\ \E x \in {y \in Conns : up[y]} : arg' = [arg EXCEPT !["fw"].c = x]
+          /\ Go("fw", "fa")
+       \/ /\ env.fwc /\ Go("fw", "exit") /\ UNCHANGED arg
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+-----------------------------------------------------------------------------
+\* The stall goroutine [T2] and base's watchdog callback [B6]
+
+\* In English: "AwaitExpired(Batches): a lapse notification, or a batch
+\* request whose deadline passed, delivered once; cancelled, it exits."
+\* Literally: "DgLoop: target, dg at "loop"; lap taken, or a due B request
+\* set off and taken, going to "sa"; or dgc and dg exits."
+DgLoop ==
+    /\ IsTarget /\ pc["dg"] = "loop"
+    /\ \/ /\ tbl.lap
+          /\ tbl' = [tbl EXCEPT !.lap = FALSE]
+          /\ arg' = [arg EXCEPT !["dg"].lap = TRUE]
+          /\ Go("dg", "sa")
+       \/ \E r \in tbl.rq :
+            /\ r.o = "B" /\ r.dl = "due"
+            /\ tbl' = [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}]
+            /\ arg' = [arg EXCEPT !["dg"].tk = r.id]
+            /\ Go("dg", "sa")
+       \/ \E z \in tbl.zom :
+            /\ z.dl = "due"
+            /\ tbl' = [tbl EXCEPT !.zom = (@ \ {z}) \cup {[z EXCEPT !.dl = "off"]}]
+            /\ arg' = [arg EXCEPT !["dg"].tk = z.id]
+            /\ Go("dg", "sa")
+       \/ /\ env.dgc /\ Go("dg", "exit") /\ UNCHANGED <<tbl, arg>>
+    /\ UNCHANGED <<hold, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "The stall reaction (35.8's table) on the batch, one hold:
+\* a lapse is reconcile's alone; an expiry of a ticket that is not the
+\* current primary changes nothing (TicketCheck); a primary not bound yet
+\* (RequestRange has not returned) has its connection recycled; sealed,
+\* nothing more; otherwise tear down, and retry: base inline on the dg
+\* slot [B6], target as a continuation. An action on the batch for
+\* another ticket's expiry is recorded."
+\* Literally: "React(k, lap, t, m, a, h) is the record of the new table,
+\* batch, blocks, history, the recycled connection or None, and whether
+\* base retries inline."
+React(k, lap, t, m, a, h) ==
+    LET cur == m.on /\ k = m.tk /\ ~\E z \in t.zom : z.id = k
+        acts == cur \/ (~TicketCheck /\ m.on)
+        pt == {r \in t.rq : r.id = m.tk}
+        unbound == pt # {} /\ ~(CHOOSE r \in pt : TRUE).bd
+        h1 == [h EXCEPT !.staleExp = @ \/ ~cur]
+        zc == {z.c : z \in {z \in t.zom : z.id = k}}
+    IN CASE zc # {} ->
+              [t |-> t, m |-> m, a |-> a, h |-> h, rc |-> CHOOSE c \in zc : TRUE,
+               rt |-> FALSE]
+         [] lap \/ ~acts ->
+              [t |-> t, m |-> m, a |-> a, h |-> h, rc |-> None, rt |-> FALSE]
+         [] unbound ->
+              [t |-> t, m |-> m, a |-> a, h |-> h1, rc |-> m.c, rt |-> FALSE]
+         [] m.sealed ->
+              [t |-> t, m |-> m, a |-> a, h |-> h1, rc |-> None, rt |-> FALSE]
+         [] OTHER ->
+              [t |-> TearT(t, m), m |-> TearM(m, IsTarget),
+               a |-> [a EXCEPT !.held = {}], h |-> h1, rc |-> None,
+               rt |-> ~IsTarget /\ m.hq > 0]
+
+\* In English: "A recycle request (published after the unlock)."
+\* Literally: "Rcy(e, x) is e with x added to rcq and nrc raised, or e if
+\* x is None."
+Rcy(e, x) == IF x = None THEN e ELSE [e EXCEPT !.rcq = @ \cup {x}, !.nrc = @ + 1]
+
+\* In English: "The target's stall goroutine runs the reaction."
+\* Literally: "DgRun: target, dg at "sa", P free; React applied, home."
+DgRun ==
+    /\ IsTarget /\ pc["dg"] = "sa" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar)
+           s == React(arg["dg"].tk, arg["dg"].lap, r.t, r.m, r.a, hist)
+       IN /\ PSet(s.t, s.m, [s.h EXCEPT !.late = @ \/ (CloseOn /\ pc["cl"] = "done")])
+          /\ ar' = s.a
+          /\ env' = Rcy(env, s.rc)
+    /\ GoHome("dg")
+    /\ UNCHANGED <<hold, cq, srv, up>>
+
+\* In English: "Base: an AfterFunc callback for a due batch request runs
+\* the reaction under BF; a retry runs on the dg slot (an overflow if the
+\* slot is busy, an abstraction check). Recorded as late after Close."
+\* Literally: "WdRun: base, BF free, some due B request r: set off, React
+\* applied; with a retry dg starts at "fb" on another connection."
+WdRun ==
+    /\ ~IsTarget /\ hold = None
+    /\ \E r \in tbl.rq :
+         /\ r.o = "B" /\ r.dl = "due"
+         /\ LET t0 == [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}]
+                s == React(r.id, FALSE, t0, pm, ar,
+                           [hist EXCEPT !.late = @ \/ (CloseOn /\ pc["cl"] = "done")])
+                free == pc["dg"] = "loop"
+            IN /\ PSet(s.t, s.m, [s.h EXCEPT !.overflow = @ \/ (s.rt /\ ~free)])
+               /\ ar' = s.a
+               /\ env' = Rcy(env, s.rc)
+               /\ IF s.rt /\ free
+                  THEN \E y \in Conns \ {pm.c} :
+                         /\ arg' = [arg EXCEPT !["dg"].c = y]
+                         /\ Go("dg", "fb")
+                  ELSE UNCHANGED <<pc, arg>>
+    /\ UNCHANGED <<hold, cq, srv, up>>
+
+\* In English: "Base with KeepUnbound: the callback for a released request
+\* whose dispatch has not returned recycles its connection."
+\* Literally: "WdZom: base, BF free, a due zom entry z: set off, z.c
+\* recycled."
+WdZom ==
+    /\ ~IsTarget /\ hold = None
+    /\ \E z \in tbl.zom :
+         /\ z.dl = "due"
+         /\ tbl' = [tbl EXCEPT !.zom = (@ \ {z}) \cup {[z EXCEPT !.dl = "off"]}]
+         /\ env' = Rcy(env, z.c)
+    /\ UNCHANGED <<pc, arg, hold, pm, cq, ar, cap, srv, up, hist>>
+
+-----------------------------------------------------------------------------
+\* The candidate queue [T3], base [B4]
+
+\* In English: "Discard the requested candidate: its request (if begun) is
+\* released and its claim ends."
+\* Literally: "DiscT(t, q) is t with q's ticket dropped and cl[q.c] freed
+\* if it is "C"; t if q is NoQ."
+DiscT(t, q) ==
+    IF q = NoQ THEN t
+    ELSE LET t1 == Drop(t, {r \in t.rq : r.o = "C" /\ r.id = q.tk /\ q.tk # 0})
+         IN IF t1.cl[q.c] = "C" THEN [t1 EXCEPT !.cl[q.c] = "N"] ELSE t1
+
+\* In English: "Request(x), intake lock held. Target, one candidates hold
+\* with the table leaf: the request in flight is discarded and replaced;
+\* Claim(x, Candidates) lapses a batch claim on x, releasing its requests
+\* (ReleaseOnClaim) and waking the stall goroutine (LapseWake); then the
+\* wait. Base, one BF hold [B4]: discard, tear the batch down if it uses
+\* x, and begin."
+\* Literally: "InReq(x): in idle, x open, candidate requests remain and the
+\* queue is not closed; the step as said, with in at "qb" (target) or "qd"
+\* (base)."
+InReq(x) ==
+    /\ pc["in"] = "idle" /\ up[x] /\ env.cand < MaxCand /\ ~cq.closed
+    /\ CandStall \/ x # env.stuck
+    /\ env' = [env EXCEPT !.cand = @ + 1]
+    /\ IF IsTarget
+       THEN LET t1 == DiscT(tbl, cq.rq)
+                lapse == t1.cl[x] = "B"
+                t2 == IF lapse /\ ReleaseOnClaim
+                      THEN Drop(t1, {r \in t1.rq : r.c = x /\ r.o = "B"}) ELSE t1
+            IN /\ tbl' = [t2 EXCEPT !.cl[x] = "C", !.lap = @ \/ (lapse /\ LapseWake)]
+               /\ cq' = [cq EXCEPT !.rq = [NoQ EXCEPT !.c = x, !.ph = "cl"]]
+               /\ arg' = [arg EXCEPT !["in"].c = x]
+               /\ Go("in", "qb")
+               /\ UNCHANGED <<pm, ar, cap, hist>>
+       ELSE /\ hold = None
+            /\ LET t1 == DiscT(tbl, cq.rq)
+                   uses == pm.on /\ x \in {pm.c, pm.sh}
+                   t2 == IF uses THEN TearT(t1, pm) ELSE t1
+                   m == IF uses THEN TearM(pm, FALSE) ELSE pm
+                   id == t2.nx + 1
+               IN /\ PSet(Begun([t2 EXCEPT !.cl[x] = "C"], x, "C", FALSE), m, hist)
+                  /\ ar' = IF uses THEN [ar EXCEPT !.held = {}] ELSE ar
+                  /\ cq' = [cq EXCEPT !.rq = [c |-> x, ph |-> "bg", tk |-> id,
+                                               bd |-> FALSE, got |-> FALSE]]
+                  /\ arg' = [arg EXCEPT !["in"].c = x, !["in"].tk = id]
+                  /\ Go("in", "qd")
+    /\ UNCHANGED <<hold, srv, up>>
+
+\* In English: "The candidate's AwaitIdle (no lock); past the limit it
+\* fails and the candidate is discarded."
+\* Literally: "QWait: in at "qb"; to "qc" if x is idle, else may go to
+\* "qf"."
+QWait ==
+    /\ pc["in"] = "qb"
+    /\ \/ Idle(tbl, arg["in"].c) /\ Go("in", "qc")
+       \/ ~Idle(tbl, arg["in"].c) /\ Go("in", "qf")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "The wait failed: discard the candidate if it is still this
+\* one (one candidates hold)."
+\* Literally: "QFail: in at "qf"; cq.rq discarded if it is the claimed
+\* one on x; home."
+QMine(x) == cq.rq # NoQ /\ cq.rq.c = x
+QFail ==
+    /\ pc["in"] \in {"qf", "qg"}
+    /\ LET x == arg["in"].c
+           mine == QMine(x) /\ (pc["in"] = "qf" \/ cq.rq.tk = arg["in"].tk)
+       IN /\ tbl' = IF mine THEN DiscT(Ended(tbl, arg["in"].tk), cq.rq)
+                    ELSE Ended(tbl, arg["in"].tk)
+          /\ cq' = IF mine THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+    /\ GoHome("in")
+    /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env, hist>>
+
+\* In English: "The candidate's begin (one candidates hold): still the
+\* requested one and its claim still current, Begin with no deadline;
+\* otherwise it gives up, and a claim a batch took is recorded as lost.
+\* With BeginChecks FALSE (mutation) it begins regardless."
+\* Literally: "QBegin: in at "qc"; ok is the check; if ok or not
+\* BeginChecks, a C request begins on x and in goes to "qd"; else cq.rq
+\* is discarded and in goes home."
+QBegin ==
+    /\ pc["in"] = "qc"
+    /\ LET x == arg["in"].c
+           ok == QMine(x) /\ cq.rq.ph = "cl" /\ tbl.cl[x] = "C"
+           id == tbl.nx + 1
+       IN IF ok \/ ~BeginChecks
+          THEN /\ tbl' = Begun(tbl, x, "C", FALSE)
+               /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq.ph = "bg", !.rq.tk = id]
+                        ELSE cq
+               /\ hist' = [hist EXCEPT !.lapBegin = @ \/ ~ok]
+               /\ arg' = [arg EXCEPT !["in"].tk = id]
+               /\ Go("in", "qd")
+          ELSE /\ tbl' = IF QMine(x) THEN DiscT(tbl, cq.rq) ELSE tbl
+               /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+               /\ hist' = [hist EXCEPT !.lost = @ \/ (QMine(x) /\ tbl.cl[x] = "B")]
+               /\ GoHome("in")
+    /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env>>
+
+\* In English: "The candidate's RequestRange (no lock), as the batch's."
+\* Literally: "QSend: in at "qd"; "qg" if x is down, "qk" if stalled,
+\* else srv[x] extended and "qe"."
+QSend ==
+    /\ pc["in"] = "qd"
+    /\ LET x == arg["in"].c IN
+       CASE ~up[x] -> Go("in", "qg") /\ UNCHANGED srv
+         [] env.stuck = x /\ Stall = "block" -> Go("in", "qk") /\ UNCHANGED srv
+         [] env.stuck = x -> Go("in", "qe") /\ UNCHANGED srv
+         [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o Answer(arg["in"].tk)]
+                     /\ Go("in", "qe")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, up, env, hist>>
+QUnblock ==
+    /\ pc["in"] = "qk" /\ ~up[arg["in"].c] /\ Go("in", "qg")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "The candidate's bind (one candidates hold): Bind and arm
+\* its deadline (Extend), or remember the ID released."
+\* Literally: "QBind: in at "qe"; the ID bound with its deadline; cq.rq.bd
+\* set if it is this ticket; home."
+QBind ==
+    /\ pc["in"] = "qe" /\ (IsTarget \/ hold = None)
+    /\ tbl' = Bound(tbl, arg["in"].tk, "C", TRUE)
+    /\ cq' = IF cq.rq.tk = arg["in"].tk /\ cq.rq # NoQ
+             THEN [cq EXCEPT !.rq.bd = TRUE] ELSE cq
+    /\ GoHome("in")
+    /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env, hist>>
+
+\* In English: "The candidate's own deadline passed (expiry goroutine, or
+\* base's timer callback under BF): a current ticket is discarded; the
+\* candidate never recycles (CandRecycle is a mutation)."
+\* Literally: "XEff(k) is the effect on tbl, cq, env and hist of the
+\* expiry of ticket k."
+XEff(k) ==
+    LET mine == cq.rq # NoQ /\ cq.rq.tk = k
+        rc == mine /\ CandRecycle
+    IN /\ tbl' = IF mine THEN DiscT(tbl, cq.rq) ELSE tbl
+       /\ cq' = IF mine THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+       /\ env' = Rcy(env, IF rc THEN cq.rq.c ELSE None)
+       /\ hist' = [hist EXCEPT !.candRcy = @ \/ rc,
+                               !.late = @ \/ (CloseOn /\ pc["cl"] = "done")]
+
+\* In English: "AwaitExpired(Candidates), then the reaction in one
+\* candidates hold; cancelled, it exits."
+\* Literally: "ExLoop: target, ex at "loop"; a due C request set off and
+\* taken, or exc and exit. ExRun: ex at "xa": XEff, home."
+ExLoop ==
+    /\ IsTarget /\ pc["ex"] = "loop"
+    /\ \/ \E r \in tbl.rq :
+            /\ r.o = "C" /\ r.dl = "due"
+            /\ tbl' = [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}]
+            /\ arg' = [arg EXCEPT !["ex"].tk = r.id]
+            /\ Go("ex", "xa")
+       \/ /\ env.exc /\ Go("ex", "exit") /\ UNCHANGED <<tbl, arg>>
+    /\ UNCHANGED <<hold, pm, cq, ar, cap, srv, up, env, hist>>
+ExRun ==
+    /\ pc["ex"] = "xa" /\ XEff(arg["ex"].tk) /\ GoHome("ex")
+    /\ UNCHANGED <<hold, pm, ar, cap, srv, up>>
+
+\* In English: "Base: the candidate timer's callback under BF."
+\* Literally: "CxRun: base, BF free, a due C request r: set off, XEff."
+CxRun ==
+    /\ ~IsTarget /\ hold = None
+    /\ \E r \in tbl.rq :
+         /\ r.o = "C" /\ r.dl = "due"
+         /\ LET mine == cq.rq # NoQ /\ cq.rq.tk = r.id
+                t0 == [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}]
+            IN /\ tbl' = IF mine THEN DiscT(t0, cq.rq) ELSE t0
+               /\ cq' = IF mine THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+               /\ env' = Rcy(env, IF mine /\ CandRecycle THEN cq.rq.c ELSE None)
+               /\ hist' = [hist EXCEPT !.candRcy = @ \/ (mine /\ CandRecycle),
+                                       !.late = @ \/ (CloseOn /\ pc["cl"] = "done")]
+    /\ UNCHANGED <<pc, arg, hold, pm, ar, cap, srv, up>>
+
+-----------------------------------------------------------------------------
+\* The block-fetch subscriber
+
+\* In English: "The next answer on x. Target: Table.Owner routes it before
+\* either lock (a leaf call), and the route is compared with base's rule
+\* on the same state. Base: it is routed under BF at the next step."
+\* Literally: "SubTake(x): sub idle, srv[x] non-empty; its head taken;
+\* target: arg holds the route, misroute recorded if it differs from C5,
+\* sub goes to "sq" or "sp"; base: sub goes to "sr"."
+SubTake(x) ==
+    /\ pc["sub"] = "idle" /\ srv[x] # <<>>
+    /\ LET e == Head(srv[x])
+           rt == OwnerOf(x, e.id)
+       IN /\ srv' = [srv EXCEPT ![x] = Tail(@)]
+          /\ IF IsTarget
+             THEN /\ arg' = [arg EXCEPT !["sub"] = [NoArg EXCEPT !.c = x, !.id = e.id,
+                                         !.k = e.k, !.o = rt.o, !.st = rt.st]]
+                  /\ hist' = [hist EXCEPT !.misroute = @ \/ (~rt.st /\ rt.o # C5(x, e.id))]
+                  /\ Go("sub", IF rt.o = "C" THEN "sq" ELSE "sp")
+             ELSE /\ arg' = [arg EXCEPT !["sub"] = [NoArg EXCEPT !.c = x, !.id = e.id,
+                                                    !.k = e.k]]
+                  /\ Go("sub", "sr")
+                  /\ UNCHANGED hist
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, up, env>>
+
+\* In English: "The candidate's side (its own check, B3's): a block marks
+\* bodies arrived; the terminal event ends its request and its claim, and
+\* parks a fork if bodies arrived. Not its own: dropped. A block of
+\* another request taken as its own is recorded (foreign)."
+\* Literally: "CandEff(x, id, k, st) is the effect on tbl, cq, hist."
+CandEff(x, id, k, st) ==
+    LET q == cq.rq
+        mine == /\ ~st /\ q # NoQ /\ q.ph = "bg" /\ q.c = x
+                /\ (~q.bd \/ q.tk = id) /\ ~\E r \in tbl.rel : r.id = id
+                /\ \E r \in tbl.rq : r.id = q.tk
+    IN CASE ~mine -> UNCHANGED <<tbl, cq, hist>>
+         [] k = "b" -> /\ cq' = [cq EXCEPT !.rq.got = TRUE]
+                       /\ hist' = [hist EXCEPT !.cfor = @ \/ id # q.tk]
+                       /\ UNCHANGED tbl
+         [] OTHER -> /\ tbl' = DiscT(Ended(tbl, q.tk), q)
+                     /\ cq' = [cq EXCEPT !.rq = NoQ,
+                                         !.fe = @ + IF q.got THEN 1 ELSE 0]
+                     /\ hist' = [hist EXCEPT !.cfor = @ \/ id # q.tk]
+
+\* In English: "A batch event is current: the batch runs, the ID is its
+\* primary or shadow, and the request is still in the table."
+\* Literally: "Cur(t, m, id) by that conjunction."
+Cur(t, m, id) == m.on /\ id \in {m.tk, m.shk} /\ id # 0 /\ \E r \in t.rq : r.id = id
+
+\* In English: "RangeDone on the batch: a shadow's end ends the shadow; the
+\* primary's ends the batch: Flush (35.5, FlushBy), the claims end, the
+\* headers are drained if blocks were applied (else a resync is owed), and
+\* a continuation is scheduled if headers remain and the pump is not
+\* sealed. The inserted blocks are checked: none from another batch, none
+\* from an older generation."
+\* Literally: "Done(t, m, a, id) is the record of the new table, batch,
+\* blocks, flags and resyncs."
+Done(t, m, a, id) ==
+    IF id = m.shk
+    THEN LET t1 == Ended(t, id) IN
+         [t |-> IF t1.cl[m.sh] = "B" THEN [t1 EXCEPT !.cl[m.sh] = "N"] ELSE t1,
+          m |-> [m EXCEPT !.sh = None, !.shk = 0], a |-> a,
+          fo |-> FALSE, sg |-> FALSE, rs |-> 0]
+    ELSE LET ins == Ins(a, {m.tk, m.shk})
+             t1 == TearT(Ended(t, id), m)
+             applied == ins # {}
+             hq == IF applied THEN 0 ELSE m.hq
+         IN [t |-> t1,
+             m |-> [TearM(m, FALSE) EXCEPT !.hq = hq, !.cont = hq > 0 /\ ~m.sealed],
+             a |-> [a EXCEPT !.held = {}, !.n = @ + Cardinality(ins)],
+             fo |-> \E b \in ins : b.tk \notin {m.tk, m.shk},
+             sg |-> \E b \in ins : b.g # a.gen,
+             rs |-> IF applied THEN 0 ELSE 1]
+
+\* In English: "Target, the pump side, one hold: reconcile; a block of the
+\* current batch goes on to Deliver with the generation as its stamp; a
+\* terminal event of it is RangeDone. With CapNote = "mid" RangeDone is
+\* split: the batch ends and the reading is noted inside the hold, the
+\* continuation is scheduled at the next step. With "late" the reading is
+\* noted after the unlock."
+\* Literally: "SubPump: target, sub at "sp", P free; by k and Cur."
+SubPump ==
+    /\ IsTarget /\ pc["sub"] = "sp" /\ hold = None
+    /\ LET a0 == arg["sub"]
+           r == Rec(tbl, pm, ar)
+           cur == Cur(r.t, r.m, a0.id) /\ ~a0.st
+           d == Done(r.t, r.m, r.a, a0.id)
+           late == CapNote = "late"
+           h == [hist EXCEPT !.foreign = @ \/ (cur /\ d.fo),
+                             !.stale = @ \/ (cur /\ d.sg)]
+       IN CASE ~cur ->
+                 /\ PSet(r.t, r.m, hist) /\ ar' = r.a
+                 /\ GoHome("sub") /\ UNCHANGED <<hold, env>>
+            [] a0.k = "b" ->
+                 /\ PSet(r.t, r.m, hist) /\ ar' = r.a
+                 /\ arg' = [arg EXCEPT !["sub"].g = r.a.gen]
+                 /\ Go("sub", "sd") /\ UNCHANGED <<hold, env>>
+            [] CapNote = "mid" /\ a0.id # r.m.shk ->
+                 /\ PSet(d.t, [d.m EXCEPT !.cont = FALSE], [h EXCEPT !.mid = TRUE])
+                 /\ ar' = d.a /\ hold' = "sub"
+                 /\ arg' = [arg EXCEPT !["sub"].lap = d.m.cont]
+                 /\ env' = [env EXCEPT !.rsy = @ + d.rs]
+                 /\ Go("sub", "sm")
+            [] OTHER ->
+                 /\ tbl' = d.t /\ pm' = Bump(d.m) /\ ar' = d.a
+                 /\ hist' = [h EXCEPT !.lapsed = @ \/ Lapsed(d.t, Bump(d.m))]
+                 /\ env' = [env EXCEPT !.rsy = @ + d.rs]
+                 /\ IF late
+                    THEN /\ cap' = cap
+                         /\ arg' = [arg EXCEPT !["sub"].rd = Snap(Bump(d.m))]
+                         /\ Go("sub", "sl")
+                    ELSE /\ cap' = Noted(Bump(d.m))
+                         /\ GoHome("sub")
+                 /\ UNCHANGED hold
+    /\ UNCHANGED <<cq, srv, up>>
+
+\* In English: "Mutations of the note: the rest of a split RangeDone (the
+\* continuation scheduled, noted again at the unlock); a late note that
+\* may publish a reading older than one already published."
+\* Literally: "SubMid: sub at "sm": cont set as saved, P released, noted.
+\* SubLate: sub at "sl": cap.now set to the saved reading; older recorded
+\* if it is not the current state's."
+SubMid ==
+    /\ pc["sub"] = "sm"
+    /\ PSet(tbl, [pm EXCEPT !.cont = arg["sub"].lap], hist)
+    /\ hold' = None
+    /\ GoHome("sub")
+    /\ UNCHANGED <<cq, ar, srv, up, env>>
+SubLate ==
+    /\ pc["sub"] = "sl"
+    /\ cap' = [cap EXCEPT !.now = arg["sub"].rd,
+                          !.bc = @ \/ (CapOn /\ pc["wt"] = "pk" /\ arg["sub"].rd.e # cap.now.e)]
+    /\ hist' = [hist EXCEPT !.older = @ \/ arg["sub"].rd # Snap(pm)]
+    /\ GoHome("sub")
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, srv, up, env>>
+
+\* In English: "Target: Deliver holds the block in the buffer under the
+\* arrivals lock only (no pump lock); then arrived, one pump hold:
+\* reconcile, and if still current mark bodies arrived and Extend the
+\* deadline. A block delivered for a batch no longer current stays held."
+\* Literally: "SubDeliver: target, sub at "sd": the block added to held
+\* with its stamp, "se". SubArrived: sub at "se", P free: got and the
+\* deadline re-armed if current; home."
+SubDeliver ==
+    /\ IsTarget /\ pc["sub"] = "sd"
+    /\ ar' = [ar EXCEPT !.held = @ \cup {[tk |-> arg["sub"].id, g |-> arg["sub"].g]}]
+    /\ Go("sub", "se")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, cap, srv, up, env, hist>>
+
+\* In English: "Re-arm a request's deadline (Extend)."
+\* Literally: "Ext(t, id) is t with id's request at dl "on"."
+Ext(t, id) == [t EXCEPT !.rq = {IF r.id = id THEN [r EXCEPT !.dl = "on"] ELSE r : r \in @}]
+
+\* Literally: "SubArrived: target, sub at "se", P free; after Rec, if the
+\* event is current its deadline is re-armed and got set; home."
+SubArrived ==
+    /\ IsTarget /\ pc["sub"] = "se" /\ hold = None
+    /\ LET r == Rec(tbl, pm, ar)
+           cur == Cur(r.t, r.m, arg["sub"].id)
+       IN /\ PSet(IF cur THEN Ext(r.t, arg["sub"].id) ELSE r.t,
+                  IF cur THEN [r.m EXCEPT !.got = TRUE] ELSE r.m, hist)
+          /\ ar' = r.a
+    /\ GoHome("sub")
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+\* In English: "Target, the candidate side, one candidates hold."
+\* Literally: "SubCand: target, sub at "sq": CandEff, home."
+SubCand ==
+    /\ IsTarget /\ pc["sub"] = "sq"
+    /\ CandEff(arg["sub"].c, arg["sub"].id, arg["sub"].k, arg["sub"].st)
+    /\ GoHome("sub")
+    /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env>>
+
+\* In English: "Base, one BF hold: route by B3; the candidate's event is
+\* handled there; a block of the current batch goes on to verification
+\* with BF released; RangeDone runs there."
+\* Literally: "SubBase: base, sub at "sr", BF free; by the route."
+SubBase ==
+    /\ ~IsTarget /\ pc["sub"] = "sr" /\ hold = None
+    /\ LET a0 == arg["sub"]
+           cur == Cur(tbl, pm, a0.id)
+           d == Done(tbl, pm, ar, a0.id)
+       IN CASE C5(a0.c, a0.id) = "C" ->
+                 /\ CandEff(a0.c, a0.id, a0.k, FALSE)
+                 /\ GoHome("sub")
+                 /\ UNCHANGED <<pm, ar, cap, env>>
+            [] ~cur ->
+                 /\ GoHome("sub") /\ UNCHANGED <<tbl, pm, cq, ar, cap, env, hist>>
+            [] a0.k = "b" ->
+                 /\ arg' = [arg EXCEPT !["sub"].g = ar.gen]
+                 /\ Go("sub", "sd") /\ UNCHANGED <<tbl, pm, cq, ar, cap, env, hist>>
+            [] OTHER ->
+                 /\ PSet(d.t, d.m, [hist EXCEPT !.foreign = @ \/ d.fo,
+                                                !.stale = @ \/ d.sg])
+                 /\ ar' = d.a /\ env' = [env EXCEPT !.rsy = @ + d.rs]
+                 /\ GoHome("sub") /\ UNCHANGED cq
+    /\ UNCHANGED <<hold, srv, up>>
+
+\* In English: "Base [B7]: verification with BF released, then the block is
+\* queued under BF only if its batch is still current."
+\* Literally: "SubVerify: base, sub at "sd": "se". SubQueue: base, sub at
+\* "se", BF free: if current, the block held, got and the deadline
+\* re-armed; home."
+SubVerify ==
+    /\ ~IsTarget /\ pc["sub"] = "sd" /\ Go("sub", "se")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+SubQueue ==
+    /\ ~IsTarget /\ pc["sub"] = "se" /\ hold = None
+    /\ LET cur == Cur(tbl, pm, arg["sub"].id) IN
+       /\ PSet(IF cur THEN Ext(tbl, arg["sub"].id) ELSE tbl,
+               IF cur THEN [pm EXCEPT !.got = TRUE] ELSE pm, hist)
+       /\ ar' = IF cur THEN [ar EXCEPT !.held = @ \cup {[tk |-> arg["sub"].id,
+                                                          g |-> arg["sub"].g]}]
+                ELSE ar
+    /\ GoHome("sub")
+    /\ UNCHANGED <<hold, cq, srv, up, env>>
+
+-----------------------------------------------------------------------------
+\* Intake's other calls
+
+\* In English: "A header range is queued (at most MaxRange in all) and
+\* Fetch is called if no batch runs or is pending, on some open
+\* connection (the Selection)."
+\* Literally: "InHdr: in idle, ranges remain, no range queued; hq set; if
+\* the pump is idle in goes to "fa" with an open x, else stays home."
+InHdr ==
+    /\ pc["in"] = "idle" /\ env.rng < MaxRange /\ pm.hq = 0 /\ hold = None
+    /\ env' = [env EXCEPT !.rng = @ + 1]
+    /\ pm' = [pm EXCEPT !.hq = 1]
+    /\ IF ~pm.on /\ ~pm.cont /\ \E x \in Conns : up[x]
+       THEN \E x \in {y \in Conns : up[y]} :
+              /\ arg' = [arg EXCEPT !["in"].c = x]
+              /\ Go("in", "fa")
+       ELSE UNCHANGED <<pc, arg>>
+    /\ UNCHANGED <<hold, tbl, cq, ar, cap, srv, up, hist>>
+
+\* In English: "A closed connection's handler [35.8], intake lock held.
+\* Target: Pump.Forget (reconcile; Table.Forget(x): every request and
+\* claim on x; the batch or its shadow on x dropped) and Queue.Forget (the
+\* candidate on x discarded), as two holds in either order (ForgetOrder).
+\* Base: both in one BF hold."
+\* Literally: "PumpFg(x, t, m, a) and CandFg(x, t, q) give the effects;
+\* InForget(x) starts it, InForget2 finishes the target's second hold."
+PumpFg(x, t, m, a) ==
+    LET t0 == [t EXCEPT !.zom = {z \in @ : z.c # x}]
+        t1 == [Drop(t0, OnConn(t0, x)) EXCEPT !.cl[x] = "N", !.zom = {z \in @ : z.c # x}]
+    IN CASE m.on /\ m.c = x ->
+              [t |-> TearT(t1, m), m |-> TearM(m, TRUE), a |-> [a EXCEPT !.held = {}]]
+         [] m.on /\ m.sh = x ->
+              [t |-> t1, m |-> [m EXCEPT !.sh = None, !.shk = 0], a |-> a]
+         [] OTHER -> [t |-> t1, m |-> m, a |-> a]
+CandFg(x, t, q) == IF q # NoQ /\ q.c = x THEN DiscT(t, q) ELSE t
+
+\* Literally: "InForget(x): in idle, x awaiting its handler, P free; x
+\* leaves fg; target: Pump.Forget then "gq", or Queue.Forget then "gp", as
+\* ForgetFirst allows; base: both in this step."
+InForget(x) ==
+    /\ pc["in"] = "idle" /\ x \in env.fg /\ hold = None
+    /\ env' = [env EXCEPT !.fg = @ \ {x}]
+    /\ arg' = IF IsTarget THEN [arg EXCEPT !["in"].c = x] ELSE arg
+    /\ IF IsTarget
+       THEN \/ /\ ForgetFirst # "cand"
+               /\ LET r == Rec(tbl, pm, ar)
+                      s == PumpFg(x, r.t, r.m, r.a)
+                  IN PSet(s.t, s.m, hist) /\ ar' = s.a
+               /\ Go("in", "gq") /\ UNCHANGED cq
+            \/ /\ ForgetFirst # "pump"
+               /\ tbl' = CandFg(x, tbl, cq.rq)
+               /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+               /\ Go("in", "gp") /\ UNCHANGED <<pm, ar, cap, hist>>
+       ELSE LET s == PumpFg(x, CandFg(x, tbl, cq.rq), pm, ar) IN
+            /\ PSet(s.t, s.m, hist) /\ ar' = s.a
+            /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+            /\ UNCHANGED pc
+    /\ UNCHANGED <<hold, srv, up>>
+\* Literally: "InForget2: in at "gp" (Pump.Forget, P free) or "gq"
+\* (Queue.Forget); the other half; home."
+InForget2 ==
+    /\ pc["in"] \in {"gp", "gq"}
+    /\ LET x == arg["in"].c IN
+       IF pc["in"] = "gp"
+       THEN /\ hold = None
+            /\ LET r == Rec(tbl, pm, ar)
+                   s == PumpFg(x, r.t, r.m, r.a)
+               IN PSet(s.t, s.m, hist) /\ ar' = s.a
+            /\ UNCHANGED cq
+       ELSE /\ tbl' = CandFg(x, tbl, cq.rq)
+            /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq = NoQ] ELSE cq
+            /\ UNCHANGED <<pm, ar, cap, hist>>
+    /\ GoHome("in")
+    /\ UNCHANGED <<hold, srv, up, env>>
+
+\* In English: "A fetched fork is taken and switched to [B8, 35.8]: the
+\* rollback to its ancestor bumps the generation and Pump.Reset drops the
+\* batch and the header queue (one hold); then Install, one hold across
+\* two buffer calls: Replace with the fork's blocks, then Flush at the
+\* current generation. Base holds BF across both, so no block is queued
+\* between them; the target's Deliver takes no pump lock."
+\* Literally: "InReset: in idle, ForkOn, a fork parked, P free: fe lowered,
+\* gen raised, the batch and queue cleared, "ib". InReplace: "ib", P free:
+\* held is the fork's block, P held, "ic". InFlush: "ic": Ins inserted,
+\* mixed recorded, P released, home."
+InReset ==
+    /\ ForkOn /\ pc["in"] = "idle" /\ cq.fe > 0 /\ hold = None
+    /\ cq' = [cq EXCEPT !.fe = @ - 1]
+    /\ LET r == Rec(tbl, pm, ar)
+           t1 == IF r.m.on THEN TearT(r.t, r.m) ELSE r.t
+       IN /\ PSet(t1, [TearM(r.m, FALSE) EXCEPT !.hq = 0, !.cont = FALSE], hist)
+          /\ ar' = [r.a EXCEPT !.held = {}, !.gen = @ + 1]
+    /\ Go("in", "ib")
+    /\ UNCHANGED <<arg, hold, srv, up, env>>
+InReplace ==
+    /\ pc["in"] = "ib" /\ hold = None
+    /\ ar' = [ar EXCEPT !.held = {[tk |-> 0, g |-> ar.gen]}]
+    /\ hold' = "in"
+    /\ Go("in", "ic")
+    /\ UNCHANGED <<arg, tbl, pm, cq, cap, srv, up, env, hist>>
+InFlush ==
+    /\ pc["in"] = "ic"
+    /\ LET ins == Ins(ar, {0}) IN
+       /\ ar' = [ar EXCEPT !.held = {}, !.n = @ + Cardinality(ins)]
+       /\ hist' = [hist EXCEPT !.mixed = @ \/ \E b \in ins : b.tk # 0]
+    /\ hold' = None
+    /\ GoHome("in")
+    /\ UNCHANGED <<tbl, pm, cq, cap, srv, up, env>>
+
+-----------------------------------------------------------------------------
+\* The capacity waiter [35.4 item 3]
+
+\* In English: "The reading a caller gets: the published one (target, the
+\* capacity leaf) or the batch state under BF (base)."
+\* Literally: "Rd is cap.now if IsTarget, else Snap(pm)."
+Rd == IF IsTarget THEN cap.now ELSE Snap(pm)
+
+\* In English: "Observe: need not wait, admitted (done); otherwise keep
+\* the end count and wait."
+\* Literally: "WtObs: wt idle (base: BF free); done if Rd.i, else e saved
+\* and "cw"."
+WtObs ==
+    /\ pc["wt"] = "idle" /\ (IsTarget \/ hold = None)
+    /\ IF Rd.i THEN Go("wt", "done") /\ UNCHANGED arg
+       ELSE /\ arg' = [arg EXCEPT !["wt"].e = Rd.e] /\ Go("wt", "cw")
+    /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "Await: under the leaf, the end count moved since the
+\* caller saw it: return and observe again; else park. A broadcast
+\* re-checks."
+\* Literally: "WtAwait: wt at "cw"; "idle" if Rd.e differs from the saved
+\* count, else "pk". WtWake: wt at "pk" and bc: bc cleared, "cw"."
+WtAwait ==
+    /\ pc["wt"] = "cw"
+    /\ Go("wt", IF Rd.e # arg["wt"].e THEN "idle" ELSE "pk")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+WtWake ==
+    /\ pc["wt"] = "pk" /\ cap.bc
+    /\ cap' = [cap EXCEPT !.bc = FALSE]
+    /\ Go("wt", "cw")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, srv, up, env, hist>>
+
+\* In English: "The caller's context ends: its connection closed (the
+\* chain-sync client of a closed connection returns)."
+\* Literally: "WtCancel: wt at "cw" or "pk" and some connection is down;
+\* wt is done."
+WtCancel ==
+    /\ pc["wt"] \in {"cw", "pk"} /\ \E x \in Conns : ~up[x]
+    /\ Go("wt", "done")
+    /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+-----------------------------------------------------------------------------
+\* Close [T5]
+
+\* In English: "Target: candidates.Close (discard the request in flight,
+\* drop the untaken forks, closed) and the cancel of its expiry goroutine,
+\* then its join; Seal (a flag, one pump hold); intake and the subscriber
+\* stop once at rest; Pump.Close cancels the batch loop and joins it, then
+\* cancels the stall goroutine and joins it. Base: in one BF hold the
+\* candidate is discarded and the continuation gate closed; intake and the
+\* subscriber stop; the continuation goroutine is joined. Base's timer
+\* callbacks are never joined."
+\* Literally: "CloseT and CloseB are the disjunctions of the steps from
+\* "idle" to "done"."
+Stop(l) == pc' = [pc EXCEPT !["cl"] = l, !["in"] = "stopped", !["sub"] = "stopped"]
+CloseT ==
+    /\ IsTarget
+    /\ \/ /\ pc["cl"] = "idle"
+          /\ tbl' = DiscT(tbl, cq.rq)
+          /\ cq' = [rq |-> NoQ, fe |-> 0, closed |-> TRUE]
+          /\ env' = [env EXCEPT !.exc = TRUE]
+          /\ Go("cl", "k1") /\ UNCHANGED <<pm, cap, hist, ar>>
+       \/ /\ pc["cl"] = "k1" /\ pc["ex"] = "exit" /\ hold = None
+          /\ LET r == Rec(tbl, pm, ar) IN
+             /\ PSet(r.t, [r.m EXCEPT !.sealed = TRUE], hist)
+             /\ ar' = r.a
+          /\ Go("cl", "k3") /\ UNCHANGED <<cq, env>>
+       \/ /\ pc["cl"] = "k3" /\ pc["in"] = "idle" /\ pc["sub"] = "idle"
+          /\ Stop("k4") /\ UNCHANGED <<tbl, pm, cq, cap, env, hist, ar>>
+       \/ /\ pc["cl"] = "k4"
+          /\ env' = [env EXCEPT !.fwc = TRUE]
+          /\ Go("cl", "k5") /\ UNCHANGED <<tbl, pm, cq, cap, hist, ar>>
+       \/ /\ pc["cl"] = "k5" /\ pc["fw"] = "exit"
+          /\ env' = [env EXCEPT !.dgc = TRUE]
+          /\ Go("cl", "k6") /\ UNCHANGED <<tbl, pm, cq, cap, hist, ar>>
+       \/ /\ pc["cl"] = "k6" /\ pc["dg"] = "exit"
+          /\ Go("cl", "done") /\ UNCHANGED <<tbl, pm, cq, cap, env, hist, ar>>
+    /\ UNCHANGED <<arg, hold, srv, up>>
+CloseB ==
+    /\ ~IsTarget
+    /\ \/ /\ pc["cl"] = "idle" /\ hold = None
+          /\ cq' = [cq EXCEPT !.rq = NoQ, !.closed = TRUE]
+          /\ PSet(DiscT(tbl, cq.rq), [pm EXCEPT !.sealed = TRUE], hist)
+          /\ Go("cl", "k3") /\ UNCHANGED env
+       \/ /\ pc["cl"] = "k3" /\ pc["in"] = "idle" /\ pc["sub"] = "idle"
+          /\ Stop("k5") /\ UNCHANGED <<tbl, pm, cq, cap, env, hist>>
+       \/ /\ pc["cl"] = "k5" /\ pc["fw"] = "loop" /\ pc["dg"] = "loop"
+          /\ env' = [env EXCEPT !.fwc = TRUE]
+          /\ Go("cl", "done") /\ UNCHANGED <<tbl, pm, cq, cap, hist>>
+    /\ UNCHANGED <<arg, hold, ar, srv, up>>
+
+-----------------------------------------------------------------------------
+\* Environment
+
+\* In English: "The connection manager acts on a recycle request: the
+\* connection closes, its pending answers are lost, a blocked RequestRange
+\* on it returns, and intake's close handler is owed (Forget). A request
+\* for a connection already closed is dropped."
+\* Literally: "Recycle(x): x in rcq; rcq loses x; if x is up it goes down,
+\* srv[x] empties and fg gains x."
+Recycle(x) ==
+    /\ x \in env.rcq
+    /\ IF up[x]
+       THEN /\ up' = [up EXCEPT ![x] = FALSE]
+            /\ srv' = [srv EXCEPT ![x] = <<>>]
+            /\ env' = [env EXCEPT !.rcq = @ \ {x}, !.fg = @ \cup {x}]
+       ELSE /\ env' = [env EXCEPT !.rcq = @ \ {x}]
+            /\ UNCHANGED <<up, srv>>
+    /\ UNCHANGED <<pc, arg, hold, tbl, pm, cq, ar, cap, hist>>
+
+\* In English: "A deadline passes: within MaxExpire, or at any time for a
+\* request whose RequestRange is blocked (a real timer always fires)."
+\* (A request on a mute connection gets no such exception: each expiry
+\* begins a retry with a new ticket, and the retries would not end.)
+\* Literally: "Blocked(r): some goroutine is at "fk" or "qk" with r's
+\* ticket. Due(r): r armed and (expiries remain or Blocked(r)); r due."
+Blocked(r) == \E p \in {"in", "fw", "dg"} : pc[p] \in {"fk", "qk"} /\ arg[p].tk = r.id
+DueZ(z) ==
+    /\ z \in tbl.zom /\ z.dl = "on"
+    /\ env.due < MaxExpire \/ Blocked(z)
+    /\ tbl' = [tbl EXCEPT !.zom = (@ \ {z}) \cup {[z EXCEPT !.dl = "due"]}]
+    /\ env' = [env EXCEPT !.due = @ + IF Blocked(z) THEN 0 ELSE 1]
+    /\ UNCHANGED <<pc, arg, hold, pm, cq, ar, cap, srv, up, hist>>
+Due(r) ==
+    /\ r \in tbl.rq /\ r.dl = "on"
+    /\ env.due < MaxExpire \/ Blocked(r)
+    /\ tbl' = [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "due"]}]
+    /\ env' = [env EXCEPT !.due = @ + IF Blocked(r) THEN 0 ELSE 1]
+    /\ UNCHANGED <<pc, arg, hold, pm, cq, ar, cap, srv, up, hist>>
+
+-----------------------------------------------------------------------------
+\* In English: "Every step goroutine p can take."
+\* Literally: "Step(p) is the disjunction of p's actions."
+Step(p) ==
+    \/ (p \in {"in", "fw", "dg"} /\ Dispatch(p))
+    \/ (p = "in" /\ (InHdr \/ (\E x \in Conns : InReq(x) \/ InForget(x))
+                     \/ InForget2 \/ QWait \/ QFail \/ QBegin \/ QSend \/ QUnblock
+                     \/ QBind \/ InReset \/ InReplace \/ InFlush))
+    \/ (p = "sub" /\ ((\E x \in Conns : SubTake(x)) \/ SubPump \/ SubMid \/ SubLate
+                      \/ SubDeliver \/ SubArrived \/ SubCand \/ SubBase \/ SubVerify
+                      \/ SubQueue))
+    \/ (p = "fw" /\ FwLoop)
+    \/ (p = "dg" /\ (DgLoop \/ DgRun))
+    \/ (p = "ex" /\ (ExLoop \/ ExRun))
+    \/ (p = "wt" /\ (WtObs \/ WtAwait \/ WtWake \/ WtCancel))
+    \/ (p = "cl" /\ (CloseT \/ CloseB))
+
+\* In English: "Every goroutine at rest."
+\* Literally: "Quiet: every pc[p] is idle, loop, exit, stopped or done."
+Quiet == \A p \in Procs : pc[p] \in {"idle", "loop", "exit", "stopped", "done"}
+
+\* In English: "A step: a goroutine moves, a base callback runs, a recycle
+\* or a deadline happens, or (only when every goroutine rests) nothing
+\* changes, so TLC reports every other stuck state as a deadlock."
+\* Literally: "Next is some goroutine's step, a base callback, a recycle, a
+\* deadline passing, or, only when Quiet, nothing changing."
+Next ==
+    \/ \E p \in Procs : Step(p)
+    \/ WdRun \/ CxRun \/ WdZom
+    \/ \E x \in Conns : Recycle(x)
+    \/ \E r \in tbl.rq : Due(r)
+    \/ \E z \in tbl.zom : DueZ(z)
+    \/ (Quiet /\ UNCHANGED vars)
+
+\* In English: "Weak fairness for each goroutine, base's callbacks, the
+\* connection manager, and a blocked request's deadline."
+\* (WF_v(A): if A stays enabled it eventually happens.)
+\* Literally: "Fairness is weak fairness of every Step(p), of WdRun, CxRun
+\* and WdZom, of each Recycle(x), and of a blocked request's deadline."
+Fairness == /\ \A p \in Procs : WF_vars(Step(p))
+            /\ WF_vars(WdRun) /\ WF_vars(CxRun) /\ WF_vars(WdZom)
+            /\ \A x \in Conns : WF_vars(Recycle(x))
+            /\ WF_vars(\E r \in tbl.rq : Blocked(r) /\ Due(r))
+            /\ WF_vars(\E z \in tbl.zom : Blocked(z) /\ DueZ(z))
+
+\* In English: "The safety and the liveness specifications."
+\* Literally: "Spec is Init and always [Next]_vars."
+Spec == Init /\ [][Next]_vars
+\* In English: "The safety and the liveness specifications."
+\* Literally: "LiveSpec is Spec and Fairness."
+LiveSpec == Spec /\ Fairness
+
+-----------------------------------------------------------------------------
+\* Properties (MB1-MB4, MB7)
+
+\* In English: "Bounds and shapes."
+\* Literally: "TypeOK: hold is a goroutine or None; every claim is N, B or
+\* C; hq is 0 or 1; fe is in 0..MaxCand."
+TypeOK ==
+    /\ hold \in Procs \cup {None}
+    /\ \A x \in Conns : tbl.cl[x] \in {"N", "B", "C"}
+    /\ pm.hq \in 0..1 /\ cq.fe \in 0..MaxCand
+
+\* In English: "OneClaimPerConn: every request on a connection belongs to
+\* the owner of its current claim (target), and no connection has both
+\* owners' requests outstanding (both modes)."
+\* Literally: "OneClaimPerConn: for every x, no two requests on x have
+\* different owners, and in the target each has owner cl[x]."
+OneClaimPerConn ==
+    \A x \in Conns :
+        /\ ~(\E r, s \in OnConn(tbl, x) : r.o # s.o)
+        /\ IsTarget => \A r \in OnConn(tbl, x) : r.o = tbl.cl[x]
+
+\* In English: "LapsedNeverBegins: no request begins under a claim that is
+\* not current."
+\* Literally: "LapsedNeverBegins: hist.lapBegin is FALSE."
+LapsedNeverBegins == ~hist.lapBegin
+
+\* In English: "OneLiveRequest: every outstanding request belongs to a live
+\* owner: a batch request to the running batch (primary or shadow) or a
+\* dispatch still in flight with it; a candidate request to the requested
+\* candidate or its dispatch in flight."
+\* Literally: "InFlight(id): some dispatching goroutine is between its begin
+\* and its bind or failure with ticket id."
+InFlight(id) == \E p \in {"in", "fw", "dg"} :
+                    /\ pc[p] \in {"fr", "fk", "ff", "fc", "fs", "fu", "ft", "qd", "qk", "qe", "qg"}
+                    /\ id \in {arg[p].tk, arg[p].sk}
+\* Literally: "OneLiveRequest: every r in rq is the running batch's primary
+\* or shadow, the requested candidate's, or in flight (or the target does
+\* not reconcile)."
+OneLiveRequest ==
+    \A r \in tbl.rq :
+        \/ r.o = "B" /\ pm.on /\ r.id \in {pm.tk, pm.shk}
+        \/ r.o = "C" /\ cq.rq # NoQ /\ cq.rq.tk = r.id
+        \/ InFlight(r.id)
+        \/ IsTarget /\ ~Reconcile   \* a lapsed batch's requests wait for its next step
+
+\* In English: "RouteMatchesBase: each event the target routes as live
+\* reaches the side B3 gives it, on the same state (a stale route is
+\* dropped by either side, as base drops it at the pump)."
+\* Literally: "RouteMatchesBase: hist.misroute is FALSE."
+RouteMatchesBase == ~hist.misroute
+
+\* In English: "CandidatePreemptsBatch: while a candidate is requested on
+\* an open connection x, no batch request is outstanding on x. (Between
+\* Pump.Forget and Queue.Forget a batch may begin on the closed x: its
+\* RequestRange fails.)"
+\* Literally: "CandidatePreemptsBatch: if a candidate is requested on an
+\* open x, every request on x is owned by C."
+CandidatePreemptsBatch ==
+    cq.rq # NoQ /\ up[cq.rq.c] => \A r \in OnConn(tbl, cq.rq.c) : r.o = "C"
+
+\* In English: "NotLostToBatch: a batch never discards a requested
+\* candidate."
+\* Literally: "NotLostToBatch: hist.lost is FALSE."
+NotLostToBatch == ~hist.lost
+
+\* In English: "ClaimDoesNotWait: a candidate's AwaitIdle, while it is
+\* still the requested one, finds nothing of the batch's on its
+\* connection. (Once Close has discarded it, a batch may begin there and
+\* the wait runs on until the begin's check drops it.)"
+\* Literally: "ClaimDoesNotWait: if in is at "qb" and the candidate is still
+\* the requested one, no request on its connection is owned by B."
+ClaimDoesNotWait ==
+    pc["in"] = "qb" /\ QMine(arg["in"].c) =>
+        \A r \in OnConn(tbl, arg["in"].c) : r.o # "B"
+
+\* In English: "ReleasedIsStale: an event of a request released after its
+\* bind is stale on either side: the route marks it, the pump's current
+\* check needs the request in the table, the candidate's own check (B3)
+\* refuses a released ID."
+\* Literally: "ReleasedIsStale: if sub is at "sp" with an ID in rel, the
+\* event is not current."
+ReleasedIsStale ==
+    (pc["sub"] = "sp" /\ \E r \in tbl.rel : r.id = arg["sub"].id)
+        => ~Cur(tbl, pm, arg["sub"].id)
+
+\* In English: "CandOwnEvents (a probe; both modes fail it): the candidate
+\* takes only its own request's events. An event of a request released
+\* before its bind, on the candidate's connection, before the candidate's
+\* own bind, passes B3's check (both IDs are unknown or zero)."
+\* Literally: "CandOwnEvents: hist.cfor is FALSE."
+CandOwnEvents == ~hist.cfor
+
+\* In English: "ForgetOrder: once intake is at rest, nothing of a closed
+\* connection is left: no request, claim, candidate, or batch on it
+\* outside a dispatch in flight."
+\* Literally: "ForgetOrder: with in at rest, for every closed x whose
+\* handler ran: each request on x is in flight, the claim on x is N unless
+\* one is, no candidate is on x, and a batch on x is in flight."
+ForgetOrder ==
+    pc["in"] \in {"idle", "stopped"} =>
+        \A x \in Conns : ~up[x] /\ x \notin env.fg =>
+            /\ \A r \in OnConn(tbl, x) : InFlight(r.id)
+            /\ tbl.cl[x] = "N" \/ \E r \in OnConn(tbl, x) : InFlight(r.id)
+            /\ cq.rq.c # x
+            /\ (pm.on /\ pm.c = x) => InFlight(pm.tk)
+
+\* In English: "NoStepOnLapsedClaim: no pump hold ends with the batch
+\* still running on a lapsed claim."
+\* Literally: "NoStepOnLapsedClaim: hist.lapsed is FALSE."
+NoStepOnLapsedClaim == ~hist.lapsed
+
+\* In English: "LapseSeen: a lapsed batch is eventually torn down."
+\* Literally: "LapseSeen: always, Lapsed leads to not Lapsed."
+LapseSeen == [](Lapsed(tbl, pm) => <>~Lapsed(tbl, pm))
+
+\* In English: "NoStaleExpiry: an expiry for a ticket that is not the
+\* current primary changes nothing."
+\* Literally: "NoStaleExpiry: hist.staleExp is FALSE."
+NoStaleExpiry == ~hist.staleExp
+
+\* In English: "CandidateTimeoutNeverRecycles."
+\* Literally: "CandidateTimeoutNeverRecycles: hist.candRcy is FALSE."
+CandidateTimeoutNeverRecycles == ~hist.candRcy
+
+\* In English: "RetryIsContinuation: the stall goroutine never dispatches."
+\* Literally: "RetryIsContinuation: in the target, dg is only ever at loop,
+\* sa or exit."
+RetryIsContinuation ==
+    IsTarget => pc["dg"] \in {"loop", "sa", "exit"}
+
+\* In English: "ReadingWasVisible: no reading is published inside a hold,
+\* and whenever the pump lock is free the published reading is the batch
+\* state."
+\* Literally: "ReadingWasVisible: hist.mid is FALSE, and if no goroutine
+\* holds P then cap.now = Snap(pm)."
+ReadingWasVisible == ~hist.mid /\ (hold = None => cap.now = Snap(pm))
+
+\* In English: "ReadingNewest: no note publishes a reading older than the
+\* state at the last unlock."
+\* Literally: "ReadingNewest: hist.older is FALSE."
+ReadingNewest == ~hist.older
+
+\* In English: "CallerWakes: a parked waiter with no wake pending has seen
+\* the current end count."
+\* Literally: "CallerWakes: if wt is parked, no broadcast is pending and P
+\* is free, the reading's end count is the one wt saw."
+CallerWakes ==
+    CapOn /\ pc["wt"] = "pk" /\ ~cap.bc /\ hold = None => Rd.e = arg["wt"].e
+
+\* In English: "NoLostWakeup: a parked waiter with no wake pending is not
+\* parked while the reading says it need not wait."
+\* Literally: "NoLostWakeup: under the same condition, the reading does not
+\* say idle."
+NoLostWakeup == CapOn /\ pc["wt"] = "pk" /\ ~cap.bc /\ hold = None => ~Rd.i
+
+\* In English: "AppliedOnChain: a flush inserts only blocks of the batch
+\* or fork that flushes; QueueContiguous: none stamped at an older
+\* generation; InstallAtomic: the install flush inserts only the fork's."
+\* Literally: "AppliedOnChain: hist.foreign is FALSE; QueueContiguous:
+\* hist.stale is FALSE; InstallAtomic: hist.mixed is FALSE."
+AppliedOnChain == ~hist.foreign
+QueueContiguous == ~hist.stale
+InstallAtomic == ~hist.mixed
+
+\* In English: "The design's check.Pre in Pump.begin (no candidate request
+\* outstanding on the connection after AwaitIdle) never fires."
+\* Literally: "BeginPreHolds: hist.pre is FALSE."
+BeginPreHolds == ~hist.pre
+
+\* In English: "NoBeginAfterSealed: no continuation begins once sealed;
+\* NoTimerAfterClose: no expiry is acted on after Close returns;
+\* CloseJoins: once Close returns every owned goroutine has exited;
+\* NoOverflow: base's retry slot was free whenever needed."
+\* Literally: "NoTimerAfterClose: hist.late is FALSE. CloseJoins: once cl is
+\* done every goroutine but cl and wt is at exit or stopped. NoOverflow:
+\* hist.overflow is FALSE."
+NoTimerAfterClose == ~hist.late
+CloseJoins ==
+    CloseOn /\ pc["cl"] = "done" =>
+        \A p \in Procs \ {"cl", "wt"} : pc[p] \in {"exit", "stopped"}
+NoOverflow == ~hist.overflow
+
+\* In English: "Liveness: Close returns; the capacity waiter is admitted."
+\* Literally: "CloseReturns: if CloseOn, eventually cl is done.
+\* WaiterAdmitted: if CapOn, eventually wt is done."
+CloseReturns == CloseOn => <>(pc["cl"] = "done")
+WaiterAdmitted == CapOn => <>(pc["wt"] = "done")
+
+\* In English: "Connections are interchangeable."
+\* Literally: "Sym is the set of permutations of Conns."
+Sym == Permutations(Conns)
+=============================================================================

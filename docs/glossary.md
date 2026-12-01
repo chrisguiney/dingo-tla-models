@@ -228,6 +228,35 @@ Plain-language definitions, with a Go comparison where one helps.
   range request still blocked in `RequestRange`: closing the connection is
   the only thing that makes that call return.
 
+**Claim** (Dingo design term)
+: One side's hold on a peer connection in the block-fetch request table:
+  the batch side or the fork-candidate side. A candidate's claim takes a
+  connection from the batch (the batch's claim *lapses* and its requests
+  are released); a batch's claim waits until the candidate's claim and
+  requests are gone. A request may begin only under a claim that is still
+  current. See `specs/ledgerstate-net` (`LedgerStateBlocks.tla`).
+
+**Takeover window** (Dingo design term)
+: The time between a candidate's claim lapsing a batch and the batch's
+  owner noticing. Today the candidate tears the batch down in its own lock
+  hold, so there is no window; with separate locks the batch's owner tears
+  it down at its next step (`reconcile`), or when the lapse wakes its
+  stall goroutine. Callers that read the batch's state meanwhile see it
+  still running.
+
+**Seal** (Dingo design term)
+: A flag set at the start of shutdown that stops new background work
+  (continuations) without joining anything; the joins come last. Splitting
+  "stop starting" from "wait for what runs" lets a goroutine that can still
+  unblock others (the stall goroutine recycling a blocked request) outlive
+  them.
+
+**Owed value** (`Outcome`, Dingo design term)
+: Work a call leaves for its caller to do after the caller releases its
+  outermost lock: callbacks to run and events to publish. Returned as a
+  value instead of being queued on a shared list, so it is settled exactly
+  once and never under the lock.
+
 **Writer preference** (Go term)
 : Once a goroutine has called `Lock` on a `sync.RWMutex`, new `RLock` calls
   wait until that writer has had its turn. Two goroutines that each hold a

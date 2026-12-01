@@ -132,6 +132,15 @@
 (*        A primary RequestRange still blocked at the timeout is not      *)
 (*        superseded: the handler requests a recycle of its connection,  *)
 (*        whose close interrupts the RequestRange (10336-10345).          *)
+(*   [Q6] The blocks/ split (DESIGN-fetch-queue.md 35.7, CloseStep in     *)
+(*        SplitVals): the fetch worker is batches.Pump's batch loop and   *)
+(*        dg its stall goroutine. Close seals the pump (a flag set under  *)
+(*        the fetch lock, the gate every continuation checks) and wakes   *)
+(*        the fork loop's Next; Pump.Close, last, cancels and joins the   *)
+(*        batch loop, then cancels and joins the stall goroutine, with no *)
+(*        lock held. A header path whose every connection failed         *)
+(*        abandons the range, and the resync it owes travels back in the  *)
+(*        Outcome, settled by the caller after its intake unlock.         *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -180,7 +189,8 @@ CONSTANTS
                           \* [Q4]; "takenowake": "take" without that wake
                           \* (mutation); "dog...": "take" with the watchdog
                           \* run by a queue-owned goroutine that Close
-                          \* cancels and joins [Q5] (see DogVals)
+                          \* cancels and joins [Q5] (see DogVals); "split...":
+                          \* the blocks/ split [Q6] (see SplitVals)
     Await                 \* "none": no AwaitBatchEnd caller; "end": waiters
                           \* are woken at batch end, teardown, the close and
                           \* by a cancellation callback that takes BF (the
@@ -242,10 +252,32 @@ IdleWake == Await \in {"idle", "unlocked"} \cup CallerVals
 \* ledger's own cancellation, before the subscribers drain, with
 \* blocking. "loopblock" is "take" with blocking and no dg: the fetch
 \* worker handles the watchdog (the loop owns the timer)."
+\* In English: "The blocks/ split [Q6], each "dog" with the pump's own
+\* close: "split" as designed, with Seal in the same step as the ledger's
+\* closed flag (the gate stays where today's is); "splitblock" the same
+\* with blocking. Probe: "splitstep2" seals one step after the closed flag,
+\* where Queue.Close runs today (35.7 step 2). Mutations: "splitseallate"
+\* seals only in Pump.Close; "splitdogfirst" cancels and joins the stall
+\* goroutine before the batch loop, with blocking; "splitlocked" holds BF
+\* across the batch loop's join; with blocking, the resync a header
+\* path's abandon owes is "splitunderintake" published by the pump while
+\* the caller still holds CS, "splitdropped" never published, or
+\* "splitdouble" published by the pump and also returned."
+SplitVals == {"split", "splitblock", "splitstep2", "splitseallate", "splitdogfirst",
+              "splitlocked", "splitunderintake", "splitdropped", "splitdouble"}
+SplitOn == IsTarget /\ CloseStep \in SplitVals
+\* In English: "Where Close seals the pump: with the closed flag, one step
+\* later, or in Pump.Close."
+SealAt == CASE CloseStep = "splitstep2" -> "t1"
+            [] CloseStep = "splitseallate" -> "t4"
+            [] OTHER -> "idle"
 DogVals == {"dog", "dogblock", "doglocked", "dognojoin", "doginline", "dogearly"}
+           \cup SplitVals
 DogOn == IsTarget /\ CloseStep \in DogVals
 \* In English: "A primary RequestRange may block (once) until a recycle."
-BlockOn == IsTarget /\ CloseStep \in {"dogblock", "doginline", "dogearly", "loopblock"}
+BlockOn == IsTarget /\ CloseStep \in {"dogblock", "doginline", "dogearly", "loopblock",
+                                      "splitblock", "splitdogfirst", "splitunderintake",
+                                      "splitdropped", "splitdouble"}
 \* In English: "The closing step wakes a parked TakeCandidate."
 WakeVals == {"take", "loopblock"} \cup DogVals
 \* In English: "The fork Switcher's loop tk is modelled (target only)."
@@ -515,7 +547,7 @@ Init ==
     /\ closed = FALSE
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE,
               bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE, eg |-> 0,
-              dc |-> FALSE]
+              dc |-> FALSE, fc |-> FALSE, oc |-> 0, op |-> 0, kc |-> FALSE]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
                race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE,
@@ -953,7 +985,8 @@ DBegin(p) ==
                                 !.bg = IF AwCaller THEN @ + 1
                                        ELSE IF AwOn THEN 1 - @ ELSE @]
             IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on,
-                                       !.beginClosed = @ \/ f.closed]
+                                       !.beginClosed = @ \/ f.closed
+                                                       \/ (SplitOn /\ p = "fw" /\ closed)]
                /\ UNCHANGED sig
                /\ own' = [own EXCEPT !["BF"] = None]
                /\ \/ /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
@@ -1093,16 +1126,18 @@ ContSpawn(p) ==
 \* (selectInitialBlockfetchConn). Clearing the flag can make the batch
 \* idle, so today's code signals capacity there (chainsync.go:7824,
 \* 7865, 7870); with IdleWake the waiter is woken there too."
+\* With the split [Q6] the gate is the pump's seal, f.closed: the pump
+\* cannot read the ledger's flag.
 \* Literally: "ContRun(p): pc[p] = "k0" and BF free; p takes BF and the
-\* pending flag is cleared; if closed p finishes, else for some peer y it
-\* dispatches to y returning to "fin"."
+\* pending flag is cleared; if closed (sealed, with the split) p
+\* finishes, else for some peer y it dispatches to y returning to "fin"."
 ContRun(p) ==
     /\ pc[p] = "k0" /\ own["BF"] = None
     /\ own' = [own EXCEPT !["BF"] = p]
     /\ edges' = AddE(EH(Held(p), {"BF"}))
     /\ f' = [f EXCEPT !.cont = FALSE]
     /\ sig' = IF IdleWake THEN Wake(sig) ELSE sig
-    /\ IF closed
+    /\ IF IF SplitOn THEN f.closed ELSE closed
        THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
             /\ UNCHANGED arg
        ELSE \E y \in Peers :
@@ -1433,20 +1468,40 @@ Recycle ==
 \* connection, unless the queue is closed or another batch began or is
 \* scheduled meanwhile (then it returns as a bound dispatch would): the
 \* retry is a dispatch entry, and every entry checks Busy."
+\* With the split [Q6] a header path (ret "hdn", CS held) may instead find
+\* every connection of its Selection failed: it abandons the range (the
+\* queue and the owner cleared) and the resync it owes ("O") is returned
+\* in the Outcome, queued on p's own pending list and published after the
+\* intake unlock (Finish). Its mutations publish it at once with CS still
+\* held, drop it, or do both.
 \* Literally: "RqFail(p): p at "rq", no primary blocked and BF free; p
 \* takes BF; if the queue is closed, or BusyCheck and Busy, p goes to its
-\* ret, else for some peer r other than y p dispatches to r from "d0"."
+\* ret, else for some peer r other than y p dispatches to r from "d0", or
+\* with the split a header path abandons: hq and owner cleared, oc raised,
+\* "O" queued and/or published as CloseStep says, p goes to its ret."
+Abandon(p) ==
+    /\ SplitOn /\ arg[p].ret = "hdn"
+    /\ h' = [h EXCEPT !.hq = <<>>, !.owner = None]
+    /\ LET now == CloseStep \in {"splitunderintake", "splitdouble"}
+           ret == CloseStep # "splitdropped" /\ CloseStep # "splitunderintake"
+       IN /\ pend' = IF ret THEN [pend EXCEPT ![p] = Append(@, "O")] ELSE pend
+          /\ sig' = [sig EXCEPT !.oc = @ + 1, !.op = @ + IF now THEN 1 ELSE 0]
+          /\ hist' = [hist EXCEPT !.pubLocked = @ \/ (now /\ own["CS"] = p)]
+    /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
+    /\ UNCHANGED arg
 RqFail(p) ==
     /\ pc[p] = "rq" /\ f.blk = None /\ own["BF"] = None
     /\ own' = [own EXCEPT !["BF"] = p]
     /\ edges' = AddE(EH(Held(p), {"BF"}))
     /\ IF f.closed \/ (BusyCheck /\ Busy)
        THEN /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
-            /\ UNCHANGED arg
-       ELSE \E r \in Peers \ {arg[p].y} :
-              /\ arg' = [arg EXCEPT ![p].y = r]
-              /\ pc' = [pc EXCEPT ![p] = "d0"]
-    /\ UNCHANGED <<g, h, f, t, c, bus, pend, closed, sig, hist>>
+            /\ UNCHANGED <<arg, h, pend, sig, hist>>
+       ELSE \/ \E r \in Peers \ {arg[p].y} :
+                 /\ arg' = [arg EXCEPT ![p].y = r]
+                 /\ pc' = [pc EXCEPT ![p] = "d0"]
+                 /\ UNCHANGED <<h, pend, sig, hist>>
+            \/ Abandon(p)
+    /\ UNCHANGED <<g, f, t, c, bus, closed>>
 
 \* In English: "The flush handler [N10], once it holds CS and BF: start a
 \* continuation if not closed, no batch runs, none is pending and headers
@@ -1523,7 +1578,9 @@ IwLoop ==
 
 \* In English: "The target's fetch worker: on a continuation or watchdog
 \* signal it runs that job; once closed (its context cancelled) it may
-\* exit, through the closing step ("x0") when CloseStep is modelled."
+\* exit, through the closing step ("x0") when CloseStep is modelled. With
+\* the split [Q6] it is the batch loop: it idles after the seal and exits
+\* only when Pump.Close cancels it."
 \* Literally: "FwLoop: pc[fw] = "loop"; either the cont signal is set
 \* (cleared; fw goes to "k0"), or the watchdog signal is set (cleared; fw
 \* goes to "w0"), or closed holds and fw exits (or goes to "x0")."
@@ -1535,8 +1592,9 @@ FwLoop ==
        \/ /\ sig.wd
           /\ sig' = [sig EXCEPT !.wd = FALSE]
           /\ pc' = [pc EXCEPT !["fw"] = "w0"]
-       \/ /\ closed
-          /\ pc' = [pc EXCEPT !["fw"] = IF CloseStep = "none" THEN "exit" ELSE "x0"]
+       \/ /\ IF SplitOn THEN sig.fc ELSE closed
+          /\ pc' = [pc EXCEPT !["fw"] = IF CloseStep = "none" \/ SplitOn THEN "exit"
+                                        ELSE "x0"]
           /\ UNCHANGED sig
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 
@@ -1753,9 +1811,13 @@ CxRun ==
 \* In English: "Switcher.Next calls TakeCandidate: take BF; a closed queue
 \* returns ErrClosed and the loop ends; otherwise (no candidate is ever
 \* fetched here) wait, still holding BF."
+\* In English: "The queue Next waits on is closed: the fetch queue, or with
+\* the split [Q6] the candidate queue (candidates.Close), which is not the
+\* pump's seal."
+TkClosed == IF SplitOn THEN sig.kc ELSE f.closed
 TkCall ==
     /\ pc["tk"] = "loop" /\ own["BF"] = None
-    /\ IF f.closed
+    /\ IF TkClosed
        THEN /\ pc' = [pc EXCEPT !["tk"] = "exit"] /\ UNCHANGED own
        ELSE /\ own' = [own EXCEPT !["BF"] = "tk"]
             /\ pc' = [pc EXCEPT !["tk"] = "ke"]
@@ -1776,7 +1838,7 @@ TkWake ==
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
 TkRecheck ==
     /\ pc["tk"] = "kr" /\ own["BF"] = None
-    /\ IF f.closed
+    /\ IF TkClosed
        THEN /\ pc' = [pc EXCEPT !["tk"] = "exit"] /\ UNCHANGED own
        ELSE /\ own' = [own EXCEPT !["BF"] = "tk"]
             /\ pc' = [pc EXCEPT !["tk"] = "ke"]
@@ -1993,7 +2055,8 @@ Deliver(p, back, locked) ==
     /\ pend' = [pend EXCEPT ![p] = Tail(@)]
     /\ hist' = IF locked /\ Head(pend[p]) # "L"
                THEN [hist EXCEPT !.pubLocked = TRUE] ELSE hist
-    /\ UNCHANGED <<own, g, edges, h, f, t, c, closed, sig>>
+    /\ sig' = IF Head(pend[p]) = "O" THEN [sig EXCEPT !.op = @ + 1] ELSE sig
+    /\ UNCHANGED <<own, g, edges, h, f, t, c, closed>>
 
 \* In English: "The bus's detach-on-stall policy (event/event.go:516-538):
 \* a publisher parked on a full subscriber buffer gives up after the
@@ -2019,7 +2082,8 @@ DetachPub(p) ==
     /\ pend' = [pend EXCEPT ![p] = Tail(@)]
     /\ hist' = [hist EXCEPT !.detached = TRUE]
     /\ pc' = [pc EXCEPT ![p] = IF pc[p] = "pub" THEN "pub" ELSE "fin"]
-    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, closed, sig>>
+    /\ sig' = IF Head(pend[p]) = "O" THEN [sig EXCEPT !.op = @ + 1] ELSE sig
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, closed>>
 
 \* In English: "After unlock: publish one event at a time, then go home."
 \* Literally: "Publish(p): pc[p] = "pub"; with nothing queued p goes home,
@@ -2079,7 +2143,7 @@ CloseCur ==
 \* "done", each guarded by pc[cl] and the condition it waits for; the
 \* watchdog is disarmed only if CloseStopsTimer holds."
 CloseTgt ==
-    /\ IsTarget
+    /\ IsTarget /\ ~SplitOn
     /\ \/ /\ pc["cl"] = "idle" /\ CloseOn
           /\ closed' = TRUE
           /\ pc' = [pc EXCEPT !["cl"] = "t2"]
@@ -2124,6 +2188,72 @@ CloseTgt ==
           /\ pc' = [pc EXCEPT !["cl"] = "done"]
           /\ UNCHANGED <<t, closed, own, sig>>
     /\ UNCHANGED <<arg, g, edges, h, f, c, bus, pend, hist>>
+
+\* In English: "Close with the blocks/ split [Q6], against state.go at
+\* a596ccd4c (35.7): the closed flag, and in the same step (SealAt) the
+\* pump's seal under BF with the fork loop's Next woken by
+\* candidates.Close; the subscribers stop; the intake worker stops and is
+\* joined; the fork loop is joined; Pump.Close cancels the batch loop and
+\* joins it, then cancels the stall goroutine and joins it, holding no
+\* lock ("splitlocked" holds BF across the first join; "splitdogfirst"
+\* swaps the two); then the apply loop. "splitseallate" still wakes the
+\* fork loop at the start (candidates.Close) and seals only in Pump.Close."
+\* Literally: "CloseSplit is the disjunction of the steps from "idle" to
+\* "done", each guarded by pc[cl] and what it waits for; Seal(ff, ss) is
+\* the seal: f.closed set and the take woken."
+Seal == /\ f' = [f EXCEPT !.closed = TRUE] /\ sig' = [WakeTake(sig) EXCEPT !.kc = TRUE]
+CloseSplit ==
+    /\ SplitOn
+    /\ \/ /\ pc["cl"] = "idle" /\ CloseOn
+          /\ closed' = TRUE
+          /\ CASE SealAt = "idle" -> own["BF"] = None /\ Seal
+                [] SealAt = "t4" -> /\ own["BF"] = None
+                                    /\ sig' = [WakeTake(sig) EXCEPT !.kc = TRUE]
+                                    /\ UNCHANGED f
+                [] OTHER -> UNCHANGED <<f, sig>>
+          /\ pc' = [pc EXCEPT !["cl"] = IF SealAt = "t1" THEN "t1" ELSE "t2"]
+          /\ UNCHANGED <<t, own>>
+       \/ /\ pc["cl"] = "t1" /\ own["BF"] = None /\ Seal
+          /\ pc' = [pc EXCEPT !["cl"] = "t2"]
+          /\ UNCHANGED <<t, closed, own>>
+       \/ /\ pc["cl"] = "t2" /\ pc["cs"] = "idle" /\ pc["bf"] = "idle"
+          /\ pc["sw"] = "idle"
+          /\ pc' = [pc EXCEPT !["cl"] = "t3", !["cs"] = "stopped",
+                              !["bf"] = "stopped", !["sw"] = "stopped"]
+          /\ UNCHANGED <<t, closed, own, f, sig>>
+       \/ /\ pc["cl"] = "t3"
+          /\ t' = [t EXCEPT !.fl = FALSE]
+          /\ pc' = [pc EXCEPT !["cl"] = "t3w"]
+          /\ UNCHANGED <<closed, own, f, sig>>
+       \/ /\ pc["cl"] = "t3w" /\ pc["iw"] = "exit"
+          /\ (TakeOn => pc["tk"] = "exit")
+          /\ pc' = [pc EXCEPT !["cl"] = "t4"]
+          /\ UNCHANGED <<t, closed, own, f, sig>>
+       \/ /\ pc["cl"] = "t4"
+          /\ CloseStep = "splitlocked" => own["BF"] = None
+          /\ IF SealAt = "t4"
+             THEN /\ own["BF"] = None
+                  /\ f' = [f EXCEPT !.closed = TRUE]
+                  /\ sig' = [sig EXCEPT !.fc = TRUE]
+             ELSE /\ sig' = IF CloseStep = "splitdogfirst" THEN [sig EXCEPT !.dc = TRUE]
+                            ELSE [sig EXCEPT !.fc = TRUE]
+                  /\ UNCHANGED f
+          /\ own' = IF CloseStep = "splitlocked" THEN [own EXCEPT !["BF"] = "cl"] ELSE own
+          /\ pc' = [pc EXCEPT !["cl"] = IF CloseStep = "splitdogfirst" THEN "t4j" ELSE "t4w"]
+          /\ UNCHANGED <<t, closed>>
+       \/ /\ pc["cl"] = "t4w" /\ pc["fw"] = "exit"
+          /\ own' = IF own["BF"] = "cl" THEN [own EXCEPT !["BF"] = None] ELSE own
+          /\ sig' = IF CloseStep = "splitdogfirst" THEN sig ELSE [sig EXCEPT !.dc = TRUE]
+          /\ pc' = [pc EXCEPT !["cl"] = IF CloseStep = "splitdogfirst" THEN "t5" ELSE "t4j"]
+          /\ UNCHANGED <<t, closed, f>>
+       \/ /\ pc["cl"] = "t4j" /\ pc["dg"] = "exit"
+          /\ sig' = IF CloseStep = "splitdogfirst" THEN [sig EXCEPT !.fc = TRUE] ELSE sig
+          /\ pc' = [pc EXCEPT !["cl"] = IF CloseStep = "splitdogfirst" THEN "t4w" ELSE "t5"]
+          /\ UNCHANGED <<t, closed, own, f>>
+       \/ /\ pc["cl"] = "t5" /\ pc["ap"] = "exit"
+          /\ pc' = [pc EXCEPT !["cl"] = "done"]
+          /\ UNCHANGED <<t, closed, own, f, sig>>
+    /\ UNCHANGED <<arg, g, edges, h, c, bus, pend, hist>>
 
 -----------------------------------------------------------------------------
 \* Environment
@@ -2181,7 +2311,7 @@ Step(p) ==
     \/ (p = "sw" /\ SwStep)
     \/ (p = "ap" /\ (ApStart \/ ApCommit \/ ApLock \/ ApWant \/ ApPublish
                      \/ ApExit))
-    \/ (p = "cl" /\ (CloseCur \/ CloseTgt))
+    \/ (p = "cl" /\ (CloseCur \/ CloseTgt \/ CloseSplit))
     \/ (p = "iw" /\ IwLoop)
     \/ (p = "fw" /\ (FwLoop \/ FwExit))
     \/ (p = "wt" /\ (AwCall \/ AwWait \/ AwWake \/ AwRecheck \/ AcCheck
@@ -2326,9 +2456,21 @@ LockOrder ==
 \* Literally: "NoTimerAfterClose: hist.late is FALSE."
 NoTimerAfterClose == ~hist.late
 
-\* In English: "No batch begins after the queue was closed [Q1]."
+\* In English: "No batch begins after the queue was closed [Q1], and with
+\* the split [Q6] no continuation begins after the ledger's closed flag
+\* (C18: continuations are gated from the first line of Close)."
 \* Literally: "NoBeginAfterClosed: hist.beginClosed is FALSE."
 NoBeginAfterClosed == ~hist.beginClosed
+
+\* In English: "With the split [Q6], each resync a header path's abandon
+\* owes is published exactly once: never more than owed, and all of it
+\* once no goroutine has anything left to publish."
+\* Literally: "SettleOwed: op <= oc, and if every pend[p] is empty and no
+\* p is publishing then op = oc."
+SettleOwed ==
+    /\ sig.op <= sig.oc
+    /\ (\A p \in Procs : pend[p] = <<>> /\ pc[p] \notin {"pub", "pubL"})
+           => sig.op = sig.oc
 
 \* In English: "No lost wakeup [Q2]: whenever BF is free and the waiter is
 \* parked with nothing pending to release it, the reason it would return
@@ -2365,7 +2507,7 @@ NoSpin == ~hist.spin
 \* join of the Switcher's loop (the close/join property: CloseJoins cannot
 \* fail as an invariant, because Close waits for the join)."
 CloseWakesTake ==
-    TakeOn /\ pc["tk"] = "kw" /\ own["BF"] = None /\ ~sig.kb => ~f.closed
+    TakeOn /\ pc["tk"] = "kw" /\ own["BF"] = None /\ ~sig.kb => ~TkClosed
 
 \* In English: "When Close has returned, every goroutine the ledger owns
 \* has exited (the resync subscriber belongs to the ouroboros package, the

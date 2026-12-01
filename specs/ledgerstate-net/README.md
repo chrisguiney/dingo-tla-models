@@ -1736,3 +1736,328 @@ Traces (each read):
 | `NoTimerAfterClose`, `CloseJoins` (Net) | the goroutine's exit is the join point; `check.Post` in Close that the join returned | `TestQueueCloseJoinsWatchdog` (a handler waiting for the lock when Close starts: Close returns only after it, and no handler runs after) |
 | deadlock (`TargetDogLockedBug`) | a debug-build assertion that the caller does not hold the fetch lock before the join | the test above, with Close called while another goroutine holds the lock and releases it |
 | progress with a blocked `RequestRange` (`TargetDogBlock`, `LiveTargetDogBlock`) | none | `TestWatchdogRecyclesBlockedContinuation` (a `RequestRange` stub that blocks until its connection is recycled, called from a continuation: the recycle is requested and the range completes elsewhere); the same from the header path |
+
+## The blocks/ decomposition (M-BLOCKS)
+
+Models DESIGN-fetch-queue.md section 35: `fetch.Queue` replaced by
+`requests.Table`, `batches.Pump` with `batches.Capacity`,
+`candidates.Queue` and `arrivals.Buffer`, against base, where one lock
+(BF) guards all of it. Base is the refactor at `a596ccd4c`; the target is
+the design. Three parts, as the design's model plan (35.11) lays out:
+
+- **Spec A**, new: `LedgerStateBlocks.tla` (`Mode = "base"` or
+  `"target"`) and `LedgerStateBlocksRefinement.tla`.
+- **Spec B**: `LedgerStateNet.tla`, new `CloseStep` values `"split..."`
+  (`SplitVals`, each on top of `"dog"`).
+- **Spec C**: `LedgerStateIntakeOwed.tla`, a wrapper over
+  `LedgerStateIntake.tla` (which is unchanged).
+
+### Spec A: what the model holds
+
+Goroutines: `in` (intake's calls: a header's `Fetch`, a candidate's
+`Request`, a close's `Forget`, a fork's reset and install, all serialised
+by the intake lock), `sub` (the block-fetch subscriber), `dg` (the pump's
+stall goroutine; in base the slot an inline watchdog retry runs on), `fw`
+(the batch loop; in base the continuation goroutine), `ex` (the candidate
+queue's expiry goroutine), and when modelled `wt` (one capacity waiter)
+and `cl` (Close). Base's watchdog and candidate-timer callbacks are atomic
+steps (`WdRun`, `CxRun`, `WdZom`), as `AfterFunc` gives each firing its own
+goroutine. Each lock hold is one step; only the install (P across
+`Replace` and `Flush`) and the `"mid"` mutation hold P across steps
+(`hold`).
+
+| Design (35.5-35.8) | Model action |
+| --- | --- |
+| `Table.Claim(c, Candidates)`: lapse, release, wake | `InReq` (target) |
+| `Table.AwaitIdle`, `Begin`, `Bind`, `End`, `Release`, `Forget` | `DWait`/`QWait`, `Begun`, `Bound`, `Ended`, `Drop`, `PumpFg` |
+| `Table.Owner(conn, id)` | `OwnerOf`, used by `SubTake` before any lock |
+| `Table.AwaitExpired(o)` | `DgLoop` (Batches, lapse or deadline), `ExLoop` (Candidates) |
+| `Pump.reconcile`, `unlock` publishing the `Reading` | `Rec` at the start of every pump hold, `PSet` at its end |
+| `Pump.Fetch`: `AwaitIdle`, `begin`, `RequestRange`, `bind`, shadow | `DWait`, `DBegin`, `DSend`, `DBind`, `DSendSh`, `DBindSh` |
+| `stalled` with 35.8's table | `React` (via `DgRun`; base `WdRun`) |
+| `Received`: `current`, `Deliver` with no pump lock, `arrived` | `SubPump`, `SubDeliver`, `SubArrived` |
+| `RangeDone`, `Flush(at)` | `SubPump` with `Done` |
+| `candidates.Queue.Request`: claim, `AwaitIdle`, begin, `RequestRange`, bind | `InReq`, `QWait`, `QBegin`, `QSend`, `QBind` |
+| `Install`: reset, `Replace`, `Flush` | `InReset`, `InReplace`, `InFlush` |
+| `Capacity.Observe`, `Await` | `WtObs`, `WtAwait`, `WtWake` |
+| `candidates.Close`, `Seal`, `Pump.Close` | `CloseT` (base `CloseB`) |
+
+Constants: the design as written is one value, each correction another,
+and each mutation a third, so every Bug config names what it removes.
+`Rank` (`"rank"` corrected, `"idle"` K1 as worded, `"symmetric"`),
+`Route` (`"conn"` K2 corrected, `"id"` as settled), `FlushBy`
+(`"ticket"`, `"gen"` as written, `"none"`), `ForgetFirst` (`"cand"`,
+`"pump"`, `"either"`), `KeepUnbound`, `BeginChecks`, `ReleaseOnClaim`,
+`LapseWake`, `Reconcile`, `TicketCheck`, `CandRecycle`, `CapNote`,
+`Shadow`, `Stall` (`"none"`, `"block"`, `"mute"`: a connection whose
+`RequestRange` blocks, or whose peer never answers), `CandStall` (a
+candidate may be requested on that connection).
+
+Drift, each deliberate:
+
+| Code or design | Model | Why |
+| --- | --- | --- |
+| a request is answered by many blocks and a terminal event | one block and the terminal event, queued at the `RequestRange` | which block a range holds is `blockfetch-client`'s subject |
+| the pre-queued request on the primary connection (C7) | not modelled; the shadow is | the claim covers both; one more request per connection adds states, not a new interleaving of claims |
+| the header queue, its count and window | `hq`, one range or none | the batch's shape, not the headers', is the subject |
+| `Selection` with exclusions and the fence | any open connection | `peer.Selector` is a leaf with one writer; its order is not this model's subject |
+| a candidate's suffix rules (no-op, tail, replace) | every request replaces | `LedgerStateForkCandidates` checks the rules |
+| the fork loop's `Next` and the per-fork switch | `InReset` takes a parked fork directly | the take's wait and close are Net's subject (`tk`) |
+| base's watchdog retry, `startQueuedBlockfetchOnLocked` in the timer's hold | the retry begins on the `dg` slot one step later | one step that both tears down and begins would need a second copy of the begin; the observation (ObsNext) allows either |
+| the continuation flag cleared at the loop's wake | cleared at the begin or the give-up | otherwise the batch reads idle between the wake and the begin, in base and target alike |
+| the capacity caller's context | ends when a connection closes (`WtCancel`) | with every connection closed nothing else ends a wait |
+
+### Spec B: `CloseStep = "split"` in Net
+
+`"split"` is `"dog"` with the pump's own close (35.7): the closed flag and,
+in the same step, `Pump.Seal` (the fetch queue's `closed` under BF; the
+continuation gate `ContRun` reads it, since the pump cannot read the
+ledger's flag) and `candidates.Close` (the fork loop's `Next` wakes on its
+own flag, `sig.kc`, `TkClosed`); the subscribers stop; the intake worker
+and the fork loop are joined; `Pump.Close` cancels the batch loop and
+joins it, then cancels the stall goroutine and joins it, holding no lock;
+then the apply loop. The batch loop no longer exits on the ledger's flag:
+it idles after the seal and exits only when cancelled. With blocking, a
+header path whose connections all failed may abandon the range (`Abandon`
+in `RqFail`); the resync it owes is returned to the caller (queued on its
+own pending list as `"O"`) and published after the intake unlock.
+Mutations: `"splitseallate"` (seal only in `Pump.Close`),
+`"splitdogfirst"` (the stall goroutine cancelled and joined before the
+batch loop), `"splitlocked"` (BF held across the batch loop's join),
+`"splitunderintake"`, `"splitdropped"`, `"splitdouble"` (the owed resync
+published by the pump with CS still held, never published, or both);
+probe `"splitstep2"` (the seal one step after the closed flag, where
+`Queue.Close` runs today).
+
+Drift: the candidate queue's expiry goroutine is not in Net (it is Spec
+A's); the fork loop's take still waits on BF rather than the candidates
+lock; the purge with the header clear is one call in the design
+(`Headers.Clear`), so `PurgeWithClear` has nothing to interleave and is
+not modelled.
+
+### Spec C: what a start owes
+
+`LedgerStateIntakeOwed.tla` counts, for every CS section of
+`LedgerStateIntake.tla` that starts a batch, one owed value against the
+goroutine holding CS, and adds a `Settle` step after the unlock. A
+goroutine with something owed may not take CS again before it settles.
+`OwedOnce` and `OwedAfterUnlock` check the contract (35.4 item 1: `Fetch`
+and `Refetch` return the `Outcome`; `Pipeline.Settle` goes). MF-b of
+DESIGN-intake 48 has no subject once `Settle` is gone.
+
+### Results
+
+TLC 2.19 through `heavy-run`, on a scratch copy of the spec directory.
+Passing configs with several workers; Bug configs with one worker
+(shortest traces, each read). Spec A:
+
+| Config | Result | Distinct states | Depth | Time | Workers | As expected |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LedgerStateBlocksBase.cfg` | passes | 3,013,359 | 61 | 25s | w8 | yes |
+| `LedgerStateBlocksTarget.cfg` | passes | 84,753 | 48 | 01s | w8 | yes |
+| `LedgerStateBlocksTargetTakeover.cfg` | passes | 2,769,707 | 62 | 21s | w8 | yes |
+| `LedgerStateBlocksTargetExpiry.cfg` | passes | 1,536,894 | 71 | 12s | w8 | yes |
+| `LedgerStateBlocksTargetExpiryMute.cfg` | passes | 581,333 | 58 | 04s | w8 | yes |
+| `LedgerStateBlocksTargetCapacity.cfg` | passes | 14,595,720 | 73 | 01min | w8 | yes |
+| `LedgerStateBlocksTargetArrivals.cfg` | passes | 7,092,252 | 62 | 42s | w8 | yes |
+| `LedgerStateBlocksTargetClose.cfg` | passes | 1,240,826 | 67 | 09s | w8 | yes |
+| `LedgerStateBlocksTargetRefinement.cfg` | passes | 643,954 | 63 | 06s | w8 | yes |
+| `LedgerStateBlocksLiveTarget.cfg` | passes | 30,376 | 36 | 04s | w4 | yes |
+| `LedgerStateBlocksLiveTargetClose.cfg` | passes | 620,064 | 56 | 01min | w4 | yes |
+| `LedgerStateBlocksSymmetricClaimBug.cfg` | **fails** `NotLostToBatch` | 87 | 9 | 00s | w1 | yes |
+| `LedgerStateBlocksRouteByIdBug.cfg` | **fails** `RouteMatchesBase` | 16 | 6 | 00s | w1 | yes |
+| `LedgerStateBlocksBeginOnLapsedBug.cfg` | **fails** `OneLiveRequest` | 60 | 7 | 00s | w1 | yes |
+| `LedgerStateBlocksNoReleaseOnClaimBug.cfg` | **fails** `ClaimDoesNotWait` | 17 | 7 | 00s | w1 | yes |
+| `LedgerStateBlocksNoLapseWakeBug.cfg` | **fails** liveness | 10,283 | 13 | 03s | w1 | yes |
+| `LedgerStateBlocksNoReconcileBug.cfg` | **fails** `NoStepOnLapsedClaim` | 59 | 9 | 00s | w1 | yes |
+| `LedgerStateBlocksStaleExpiryBug.cfg` | **fails** `NoStaleExpiry` | 3,361 | 18 | 00s | w1 | yes |
+| `LedgerStateBlocksCandidateRecycleBug.cfg` | **fails** `CandidateTimeoutNeverRecycles` | 101 | 9 | 00s | w1 | yes |
+| `LedgerStateBlocksCapMidHoldBug.cfg` | **fails** `ReadingWasVisible` | 539 | 11 | 00s | w1 | yes |
+| `LedgerStateBlocksCapLateNoteBug.cfg` | **fails** `ReadingNewest` | 5,166 | 16 | 00s | w1 | yes |
+| `LedgerStateBlocksInstallSplitBug.cfg` | **fails** `InstallAtomic` | 7,519 | 21 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetRefinementSymmetricBug.cfg` | **fails** `BaseRefined` | 87 | 9 | 00s | w1 | yes |
+| `LedgerStateBlocksIdleRankBug.cfg` | **fails** `NotLostToBatch` | 585 | 13 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetBeginPreBug.cfg` | **fails** `BeginPreHolds` | 1,485 | 15 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetGaugeBug.cfg` | **fails** `GaugeRefined` | 17 | 7 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetCapReadBug.cfg` | **fails** `ReadMatchesBase` | 31 | 7 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetFlushGenBug.cfg` | **fails** `AppliedOnChain` | 11,647 | 23 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetForgetPumpFirstBug.cfg` | **fails** `BaseRefined` | 73,193 | 35 | 03s | w1 | yes |
+| `LedgerStateBlocksBaseCandOwnBug.cfg` | **fails** `CandOwnEvents` | 633 | 13 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetCandOwnBug.cfg` | **fails** `CandOwnEvents` | 3,736 | 18 | 00s | w1 | yes |
+| `LedgerStateBlocksBaseCandBlockBug.cfg` | **fails**: deadlock | 11 | 4 | 00s | w1 | yes |
+| `LedgerStateBlocksTargetCandBlockBug.cfg` | **fails**: deadlock | 26 | 6 | 00s | w1 | yes |
+| `LedgerStateBlocksBaseReleasedBlockBug.cfg` | **fails**: deadlock | 84,808 | 36 | 02s | w1 | yes |
+| `LedgerStateBlocksTargetReleasedBlockBug.cfg` | **fails**: deadlock | 235,235 | 31 | 06s | w1 | yes |
+
+Spec B (Net) and Spec C (Intake):
+
+| Config | Result | Distinct states | Depth | Time | Workers | As expected |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LedgerStateNetTargetSplit.cfg` | passes | 6,401,335 | 86 | 02min | w4 | yes |
+| `LedgerStateNetTargetSplitBlock.cfg` | passes | 3,694,031 | 80 | 01min | w4 | yes |
+| `LedgerStateNetLiveTargetSplit.cfg` | passes | 6,928,356 | 102 | 13min | w4 | yes |
+| `LedgerStateNetTargetSplitSealLateBug.cfg` | **fails** `NoBeginAfterClosed` | 1,829 | 15 | 00s | w1 | yes |
+| `LedgerStateNetTargetSplitDogBeforeLoopBug.cfg` | **fails**: deadlock | 77,449 | 25 | 03s | w1 | yes |
+| `LedgerStateNetTargetSplitCloseLockedBug.cfg` | **fails**: deadlock | 15,987 | 21 | 01s | w1 | yes |
+| `LedgerStateNetTargetSplitSettleUnderIntakeBug.cfg` | **fails** `NoPublishUnderLock` | 2,219 | 16 | 00s | w1 | yes |
+| `LedgerStateNetTargetSplitOwedDroppedBug.cfg` | **fails** `SettleOwed` | 2,219 | 16 | 00s | w1 | yes |
+| `LedgerStateNetTargetSplitDoubleSettleBug.cfg` | **fails** `SettleOwed` | 6,537 | 19 | 00s | w1 | yes |
+| `LedgerStateNetTargetSplitStep2Bug.cfg` | **fails** `NoBeginAfterClosed` | 2,452 | 15 | 00s | w1 | yes |
+| `LedgerStateIntakeTargetOwed.cfg` | passes | 303,697 | 28 | 02s | w8 | yes |
+
+Constants: Spec A has two connections, two ranges (`TargetTakeover`, the
+two liveness configs and `NoLapseWakeBug`: one), one candidate request
+(`TargetTakeover`, `TargetArrivals`: two) and one expiry
+(`TargetExpiry*`: two). With a shadow, two ranges and two candidates
+`TargetTakeover` passed 13M distinct states in a minute, still growing;
+`TargetExpiryMute` with deadlines that always fire on the mute
+connection had no bound (each retry is a new ticket). Spec B's
+`TargetSplitBlock` and the blocking Bug configs have no apply loop, as
+`TargetDogBlock`. `IntakeTargetOwed` leaves the fork worker out (26M
+distinct states with it, still growing).
+
+Earlier Net configs that the change could reach (the dog and close
+configs: the new steps are gated on `SplitOn`, and the shared ones,
+`ContRun`, `FwLoop`, `RqFail`, `Deliver`, `DetachPub`, the take's
+recheck and `CloseWakesTake`, reduce to the old ones without it), one
+worker, before (HEAD `c6a7b81`) and after:
+
+| Config | Before (HEAD c6a7b81) | After |
+| --- | --- | --- |
+| `LedgerStateNetTargetDogBlock.cfg` | passes, 5,795,412 / 82 | not run |
+| `LedgerStateNetLiveTargetDogBlock.cfg` | passes, 620,585 / 71 | not run |
+| `LedgerStateNetTargetDogLockedBug.cfg` | **fails**: deadlock, 125,821 / 27 | **fails**: deadlock, 125,821 / 27 |
+| `LedgerStateNetTargetDogNoJoinBug.cfg` | **fails** `NoTimerAfterClose`, 163,922 / 28 | **fails** `NoTimerAfterClose`, 163,922 / 28 |
+| `LedgerStateNetTargetDogInlineBug.cfg` | **fails**: deadlock, 24,900 / 29 | **fails**: deadlock, 24,900 / 29 |
+| `LedgerStateNetTargetDogEarlyBug.cfg` | **fails**: deadlock, 15,421 / 19 | **fails**: deadlock, 15,421 / 19 |
+| `LedgerStateNetTargetLoopBlockBug.cfg` | **fails**: deadlock, 22,804 / 28 | **fails**: deadlock, 22,804 / 28 |
+| `LedgerStateNetTargetCloseStepBug.cfg` | **fails** `NoBeginAfterClosed`, 942 / 14 | **fails** `NoBeginAfterClosed`, 942 / 14 |
+| `LedgerStateNetTargetTakeAfterCloseBug.cfg` | **fails** `CloseWakesTake`, 128 / 6 | **fails** `CloseWakesTake`, 128 / 6 |
+| `LedgerStateNetTargetTimerBug.cfg` | **fails** `NoTimerAfterClose`, 15,782 / 24 | **fails** `NoTimerAfterClose`, 15,782 / 24 |
+| `LedgerStateNetCurrentLateTimerBug.cfg` | **fails** `NoTimerAfterClose`, 5,287 / 20 | **fails** `NoTimerAfterClose`, 5,287 / 20 |
+| `LedgerStateNetCurrentJoinBug.cfg` | **fails** `CloseJoins`, 339 / 13 | **fails** `CloseJoins`, 339 / 13 |
+| `LedgerStateNetCurrentClose.cfg` | passes, 273,590 / 59 | passes, 273,590 / 59 |
+| `LedgerStateNetTargetTake.cfg` | passes, 1,442,519 / 77 | passes, 1,442,519 / 77 |
+| `LedgerStateNetLiveTargetClose.cfg` | passes, 1,020,504 / 69 | passes, 1,020,504 / 69 |
+| `LedgerStateNetTargetClose.cfg` | passes, 2,941,689 / 81 | passes, 2,941,689 / 81 |
+| `LedgerStateNetTargetCloseStep.cfg` | passes, 3,916,351 / 82 | not run |
+
+The other Net configs were not re-run: no step they reach changed, and
+the new `sig` fields (`fc`, `oc`, `op`, `kc`) are constant there.
+`LedgerStateIntake.tla` and `LedgerStateForkCandidates*.tla` are
+unchanged.
+
+### Refinement against base
+
+`BaseRefined` (`LedgerStateBlocksRefinement.tla`) checks the target's
+observation against base's observable steps (`ObsNext`): the requests
+outstanding per connection and their owner, the connections a batch runs
+on, the requested candidate, the forks parked, blocks on the chain, the
+queued range, recycles and resyncs requested. `Base` checks that base
+takes no other observable step, so `ObsNext` is no wider than base's
+behaviour at this level. The mapping hides the takeover window: from the
+candidate's claim on, a lapsed batch is not running and its requests are
+not outstanding, and a claimed candidate is outstanding (base does both in
+the candidate's hold). It is a check against an abstraction of base, not
+a mapping of base's full state: base's internal steps (which goroutine is
+where) are not compared.
+
+| 35.10 | Shortest trace, in plain words | Config |
+| --- | --- | --- |
+| 1 takeover window | A batch runs on c1 and binds; a candidate claims c1: its requests are released at once, but the pump still says a batch is in flight until its next step. Hidden by the mapping (a stutter); seen by the gauge | passes `TargetRefinement`; fails `TargetGaugeBug` (7 states deep) |
+| 1, 8 capacity read | The same window seen by a capacity caller: the reading says busy while base, reading under BF after the candidate's hold, says idle. The waiter is woken by the pump's next unlock (the lapse wakes the stall goroutine) | fails `TargetCapReadBug` (depth 7); `CallerWakes`, `NoLostWakeup` hold in `TargetCapacity` |
+| 2 interleaving on other connections | no observable difference: each hold is one step and the holds touch disjoint state | `TargetRefinement` |
+| 3 routing before the lock | no observable difference on a live route (`RouteMatchesBase` holds); a stale route is dropped by either side | `Target`, `TargetTakeover` |
+| 4 retry hop | a stutter: base begins the retry one step after its teardown here too | `TargetRefinement`, `TargetExpiry` |
+| 7 continuation join after the subscribers | Net, `"split"`: Close returns (`LiveTargetSplit`); the gate is not where 35.10 says (below) | `TargetSplitStep2Bug` |
+| 16 close reaches pump, then candidates | with `Pump.Forget` first, `Table.Forget` drops the candidate's claim, and a continuation whose Selection still names the closed connection begins on it while the candidate is still requested there; base never shows both on one connection. Harmless (the `RequestRange` fails), but not a base trace. Candidate first refines | fails `TargetForgetPumpFirstBug` (depth 35); `ForgetFirst = "cand"` passes |
+| not in 35.10 | `Deliver` takes no pump lock, so a block of a batch torn down between `Received`'s check and `Deliver` stays in the buffer, and the next batch's `Flush(at)` inserts it: base queues under BF with the check, so it never does | fails `TargetFlushGenBug` (depth 23); `FlushBy = "ticket"` passes |
+| not in 35.10 | a block delivered between the install's `Replace` and `Flush` (no pump lock) is inserted with the fork's unless the flush filters by stamp; the rollback before the install moves the generation, so `Flush(at)` does filter it | `TargetArrivals` passes; `InstallSplitBug` fails without the filter |
+
+The other 35.10 items (5, 6, 9 to 15) are below this model's level or
+Net's: 5 and 6 are `RetryIsContinuation`, `NoTimerAfterClose` and
+`CloseJoins` (passing), 10 to 12 are Spec B and C, 9, 13 to 15 are leaves
+and arguments this model does not split.
+
+### Findings
+
+1. **K1 as worded loses a candidate** (`IdleRankBug`, depth 13). "A
+   `Batches` claim on a connection a candidate holds is granted only once
+   the connection is idle": between the candidate's `Claim` and its
+   `Begin` the connection is idle, so a continuation's `AwaitIdle` returns,
+   its claim is granted, and the candidate's begin is refused. The rule
+   that holds (`Rank = "rank"`): `AwaitIdle` also waits while a
+   `Candidates` claim is current, a `Batches` claim is refused (back to the
+   wait) while one is, and the candidate queue releases its claim at its
+   terminal event, its discard and its expiry. 35.5's `Claim` doc ("A claim
+   by Batches requires that no other owner holds c") is the right one, but
+   says nothing about when the candidate's claim ends; without that the
+   connection is never usable by a batch again.
+2. **The `check.Pre` in `Pump.begin` fires** (`TargetBeginPreBug`, depth
+   15): a candidate can claim, wait and begin on the connection between a
+   continuation's `AwaitIdle` and its `begin`. It must be the refusal in
+   the claim (finding 1), not a precondition. 35.12's row for
+   `NotLostToBatch` needs that change.
+3. **A released `RequestRange` that is still blocked is never recycled**
+   (`BaseReleasedBlockBug`, `TargetReleasedBlockBug`: deadlock). A
+   teardown (a fork install's reset, a candidate's claim) releases a batch
+   request whose dispatch has not returned; its deadline goes with it
+   (base: the watchdog's generation is stale), so nothing recycles the
+   connection and the dispatching goroutine waits for ever. Base leaks an
+   `AfterFunc`-spawned retry goroutine; the target's batch loop is that
+   goroutine, so `Pump.Close` waits for it until
+   `CloseBlockfetchDrainTimeout`. Fix (`KeepUnbound`): `Table.Release`
+   keeps an unbound request's deadline (released, still watched), and its
+   expiry recycles the connection; `Bind` or the dispatch's failure ends
+   it.
+4. **A candidate request on a connection whose `RequestRange` blocks
+   hangs intake** (`BaseCandBlockBug`, depth 4; `TargetCandBlockBug`,
+   depth 6). Its deadline is armed only at the bind (C8) and its timeout
+   never recycles, and `Request` runs with the intake lock held. Base has
+   it. This answers 35.14's open question: Close cannot return either,
+   since intake never comes back to rest. Not fixed here: arming the
+   candidate's deadline at `Begin` and recycling an unbound candidate
+   request on expiry is the obvious fix, against "the candidate timeout
+   never recycles"; for the user. Passing configs keep candidates off the
+   stalled connection (`CandStall = FALSE`).
+5. **`Flush(at)` must not insert a torn-down batch's blocks**
+   (`TargetFlushGenBug`): stamp by ticket as well as generation, or have
+   `arrived` drop the block it delivered when the batch is no longer
+   current.
+6. **The install relies on the generation, not on adjacency**
+   (`InstallSplitBug`): 35.11 describes MB7's bug as "a block delivered
+   between `Replace` and `Flush`"; in the design that delivery is always
+   possible (no pump lock in `Deliver`), and it is harmless only because
+   the rollback before the install moves the generation and the flush
+   filters by it.
+7. **The candidate takes another request's events** (`BaseCandOwnBug`,
+   `TargetCandOwnBug`): a batch request released before its bind, and the
+   candidate's own request before its bind, both route to the candidate
+   (C5 in base; `Owner`'s oldest-unbound fallback in the target). Kept on
+   purpose; listed because K2's correction keeps it.
+8. **The seal must be Close's first act** (`TargetSplitStep2Bug`, Net):
+   with `Pump.Seal` where `Queue.Close` runs today (35.7 step 2), a
+   continuation can begin after `closed.Store(true)` and before the seal;
+   today's continuations check `ls.closed` itself (C18). 35.10 item 7's
+   "Seal keeps the gate that stops new ones where it is" holds only if the
+   seal moves to step 1 (`"split"` does this).
+9. **Forget order is not free** (`TargetForgetPumpFirstBug`): 35.8's "both
+   orders are safe" is true for safety (every invariant holds), but
+   pump-first is not a base trace; candidate-first is.
+10. **A lapse with no further event needs the wake**
+    (`NoLapseWakeBug`): a batch on a peer that never answers, taken by a
+    candidate, stays "in flight" for ever without `LapseWake`; the batch's
+    requests and deadline were released by the claim, so nothing else
+    reaches the pump.
+
+### Invariants, runtime checks and Go tests
+
+35.12 holds, with these changes from the findings:
+
+| Invariant (spec) | Runtime check | Go test |
+| --- | --- | --- |
+| `NotLostToBatch` (`IdleRankBug`, `TargetBeginPreBug`) | not a `check.Pre` in `Pump.begin`: `Table.Claim(c, Batches)` refuses while a `Candidates` claim is current, and `check.Post` there that a granted claim found none | `TestBatchWaitsForClaimedCandidate` (a candidate claims, then a continuation's `AwaitIdle` and begin run before the candidate's begin: the candidate begins) |
+| deadlock with a released blocked request (`*ReleasedBlockBug`) | `Table.Release`: `check.Post` that an unbound request is still watched | `TestReleasedBlockedRequestRecycled` (a `RequestRange` stub that blocks until recycled; a candidate claims its connection: the deadline still recycles it and `Pump.Close` returns) |
+| `AppliedOnChain` (`TargetFlushGenBug`) | `Flush`: `check.Post` that every inserted block carries a ticket of the flushing batch | `TestTornDownBlockNotFlushed` (teardown between `Received`'s check and `Deliver`; the next batch's flush inserts only its own) |
+| `NoBeginAfterClosed` with the split (Net) | `Pump.begin`: `check.Pre(!p.sealed \|\| direct)`, with `Seal` the first call in `Close` | `TestSealFirstStopsContinuations` (a continuation scheduled before `Close`: none begins after the closed flag) |
+| `SettleOwed`, `NoPublishUnderLock` (Net, Intake) | as 35.12 | as 35.12 |
