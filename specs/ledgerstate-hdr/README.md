@@ -75,7 +75,7 @@ joined by Close (3839-3841). The stability goroutine (11750) is in no group.
 
 | Module | Subject | Configs |
 | --- | --- | --- |
-| `HdrLocks` | paths of the owners against `ls`, fence, writer, intake, gather, fetch; deadlock search | `Current`, `Target` (three threads); Bug: `TargetEraBookFirst`, `TargetNbUnderLs`, `CurrentVerifyUnderPin`, `CurrentMithrilBf`, `TargetMithrilBf`; `TargetVerifyUnderPin` passes |
+| `HdrLocks` | paths of the owners against `ls`, fence, writer, intake, gather, fetch; deadlock search | `Current`, `Target` (three threads); Bug: `TargetEraBookFirst`, `TargetNbUnderLs`, `CurrentVerifyUnderPin`, `CurrentMithrilBf`, `TargetMithrilBf`, `TargetReachUnderPin`; `TargetVerifyUnderPin` and `TargetReach` pass |
 | `HdrMarkers` | deferred markers: admission, bound, apply, AfterCommit delete, crash, rollback | `HdrMarkers`; Bug: `DeleteBeforeCommit`, `DelBeforeFloor`, `ResidualPin`, `NoRestore` |
 | `HdrEra` | trigger evaluation goroutines, generation, Close; `Mode = "pull"`: the P5 scans as standing `Next(ctx)` loops | `Current`, `Target`, `TargetPull`, `CurrentLive`, `TargetLive`, `TargetPullLive`; Bug: `CurrentHfiAfterClose`, `CurrentStaleCommit`, `TargetStaleCommit`, `TargetCloseHoldsLs`, `TargetJoinBeforeCancel`, `TargetNoRerun`, `TargetPullNoRerun`, `TargetPullNoWake` |
 | `HdrNonce` | tip nonce and epoch cache writers, the two-store publication, the rollback heal | `Current`, `Target`, `TargetAtomic`, `TargetGuarded`; Bug: `CurrentGapWindow`, `CurrentTornRead`, `CurrentEagerStale`, `TargetEagerStale`, `TargetNoHeal`, `TargetRestoreEarly`, `TargetRolloverNoCache` |
@@ -157,7 +157,15 @@ with `UnpairedOn = FALSE`: the target has no unpaired reader (every load in
    moving the hex cache into `nonce.Book`'s own leaf lock removes that
    discipline. `calculateStabilityWindow` (6455) must read the published era, not
    `ls.RLock`, once `era.Book` owns it (it is called under the gather lock and
-   under intake). Two inversions the plan can introduce are caught:
+   under intake). `nonce.Epochs.Reach` (the block face's epoch extension)
+   keeps a publisher write under the writer, `WR -> DH`, then `LS -> FE`:
+   `TargetReach` finds no deadlock against every other path. The same write
+   from a thread holding the generation pin deadlocks
+   (`TargetReachUnderPin`): the pin holder waits for `LS` while a publisher
+   holding `LS` waits for the fence's write lock. So the advance is not freed
+   from the publisher; `W -> ls(W)` stays, and `G(R) -> ls(W)` is excluded
+   only by the rule that no pinned path calls `Reach`.
+   Two inversions the plan can introduce are caught:
    `era.Book` locking its own mutex before `tip.Store`'s write lock, and the
    `nonce.Book` hex cache calling out to `tip.Reader` under its lock.
 2. **Goroutines.** The plan lists "protocol version and hard-fork stability

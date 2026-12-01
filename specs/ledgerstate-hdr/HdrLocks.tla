@@ -37,7 +37,12 @@
 (* then EB), NbUnderLs (the hex cache fill reads the era under NB while a  *)
 (* publisher holds LS and takes NB), VerifyUnderPin (a hex cache fill runs *)
 (* while the verification generation pin is held), MithrilBf (the fetch    *)
-(* handler reads ls under BF: the cycle of the network model).             *)
+(* handler reads ls under BF: the cycle of the network model), Reach (the  *)
+(* P5 design's nonce.Epochs.Reach on the block face: under the writer,    *)
+(* take the DH leaf for the marker, release it, then publish the epoch    *)
+(* extension through ls and the fence; DESIGN-header.md 4.5, 7.4),         *)
+(* ReachUnderPin (a thread holding the generation pin calls Reach: what    *)
+(* section 7.4's pin rule forbids).                                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -66,6 +71,19 @@ TgtPrune == <<X("DH"), U("DH"), X("DH"), U("DH")>>
 CurGather == <<X("GA"), R("LS"), U("LS"), U("GA")>>
 TgtGather == <<X("GA"), U("GA")>>
 
+\* In English: block apply resolves a deferred header and extends the epoch
+\* list: writer, marker leaf, then the publisher's write and the fence.
+\* Literally: the sequence X WR, X DH, U DH, X LS, X FE, U FE, U LS, U WR.
+Reach == <<X("WR"), X("DH"), U("DH"), X("LS"), X("FE"), U("FE"), U("LS"), U("WR")>>
+
+\* In English: an admission that holds the generation pin (a read hold on
+\* the fence) and reaches the publisher. The fence is a sync.RWMutex: the pin
+\* blocks the fence write below it, and a publisher already holding LS and
+\* waiting for the fence blocks the LS write.
+\* Literally: the sequence X CS, R FE, X LS, X FE, U FE, U LS, U FE, U CS.
+ReachUnderPin == <<X("CS"), R("FE"), X("LS"), X("FE"), U("FE"), U("LS"), U("FE"),
+                   U("CS")>>
+
 Paths ==
   {Publish, Rollback, Pin, Mark, Bound}
   \cup (IF Mode = "current" THEN {CurApply, CurAdmit, CurPrune, CurGather}
@@ -81,6 +99,8 @@ Paths ==
                 THEN <<R("FE"), R("LS"), U("LS"), X("LS"), U("LS"), U("FE")>>
                 ELSE <<R("FE"), X("NB"), U("NB"), U("FE")>>} ELSE {})
   \cup (IF Has("MithrilBf") THEN {<<X("BF"), R("LS"), U("LS"), U("BF")>>} ELSE {})
+  \cup (IF Has("Reach") /\ Mode = "target" THEN {Reach} ELSE {})
+  \cup (IF Has("ReachUnderPin") /\ Mode = "target" THEN {ReachUnderPin} ELSE {})
 
 VARIABLES pth, pos, runs, w, r
 
