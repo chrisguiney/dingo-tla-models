@@ -33,16 +33,21 @@
 (*  [T1] requests.Table, a leaf: per connection the current claim; per    *)
 (*       request its owner, bound ID and deadline; released IDs. Claim by *)
 (*       Candidates lapses a Batches claim and releases its requests in   *)
-(*       the same leaf hold and wakes the stall goroutine; Begin refuses a *)
+(*       the same leaf hold and cancels the claim's context (35.16 #1;    *)
+(*       35.10 woke the stall goroutine, LapseWake); Begin refuses a       *)
 (*       lapsed claim; Owner(conn, id) routes an event before any lock.   *)
 (*  [T2] the pump (lock P): Fetch is AwaitIdle with no lock, then begin   *)
 (*       (reconcile, Claim, Begin), RequestRange with no lock, then bind;  *)
 (*       every hold starts with reconcile and ends by publishing the       *)
 (*       capacity Reading; the stall goroutine and the batch loop are the  *)
-(*       pump's; the retry is a continuation on the batch loop.            *)
+(*       pump's; the retry is a continuation on the batch loop, which at   *)
+(*       rest also waits on the batch's claim context and reconciles on    *)
+(*       its cancel. A direct start and Install refuse after Seal (35.16   *)
+(*       #10, #11).                                                        *)
 (*  [T3] the candidate queue (lock Q, never held with P): Request claims, *)
-(*       waits for idle, begins, dispatches and binds (the deadline is    *)
-(*       armed at the bind); its expiry goroutine only discards.           *)
+(*       waits for idle, begins (arming the deadline, 35.16 #5),          *)
+(*       dispatches and binds; its expiry goroutine discards, and          *)
+(*       recycles the connection while the request is unbound.            *)
 (*  [T4] arrivals.Buffer: Deliver holds a block with no pump lock;         *)
 (*       Replace and Flush run under the pump lock.                        *)
 (*  [T5] Close: candidates.Close joins the expiry goroutine; Seal; the     *)
@@ -77,9 +82,22 @@ CONSTANTS
     BeginChecks,    \* the candidate's begin re-checks its claim (FALSE: mutation)
     ReleaseOnClaim, \* Claim by Candidates releases the batch's requests
     LapseWake,      \* Claim by Candidates wakes the stall goroutine
+    ClaimCtx,       \* 35.16 #1: the table cancels a lapsed claim's context;
+                    \* the batch loop, at rest, selects on it beside its
+                    \* wake channel and reconciles under the pump lock
     Reconcile,      \* every pump hold starts with reconcile
     TicketCheck,    \* the stall reaction ignores an expiry of a non-primary ticket
-    CandRecycle,    \* mutation: the candidate's expiry recycles its connection
+    CandArm,        \* when the candidate's deadline is armed: "bind" (base,
+                    \* C8) or "begin" (35.16 #5)
+    CandRecycle,    \* what the candidate's expiry recycles: "never" (base),
+                    \* "unbound" (35.16 #5: only a request not bound yet),
+                    \* "always" (mutation)
+    CandCloseRecycle, \* correction: candidates.Close recycles the connection
+                    \* of the unbound request it discards (its deadline goes
+                    \* with the discard, and its expiry goroutine is joined
+                    \* before intake stops)
+    SealRefuses,    \* 35.16 #10, #11: a direct start (Fetch, Refetch) and
+                    \* Install refuse after Seal (FALSE: base, F-C9)
     CapNote,        \* "unlock" (as designed), "mid" (a note inside the
                     \* hold), "late" (the subscriber notes after its unlock)
     FlushBy,        \* what a flush inserts of the held blocks: "ticket" (the
@@ -161,7 +179,7 @@ NoHist == [lapsed |-> FALSE, lost |-> FALSE, misroute |-> FALSE,
            staleExp |-> FALSE, candRcy |-> FALSE, mid |-> FALSE,
            older |-> FALSE, late |-> FALSE, overflow |-> FALSE,
            pre |-> FALSE, lapBegin |-> FALSE, beginSealed |-> FALSE,
-           cfor |-> FALSE]
+           cfor |-> FALSE, candRet |-> FALSE, instSealed |-> FALSE]
 
 \* In English: "The start: nothing requested, claimed, fetched or held;
 \* every connection open."
@@ -343,9 +361,10 @@ ClaimB(t, x) ==
     IN [t1 EXCEPT !.cl[x] = "B"]
 
 \* In English: "A batch begin by a continuation (fw, or base's retry slot
-\* dg) is refused once sealed; a direct start by intake is not (F-C9)."
-\* Literally: "Gated(p, m) is p # "in" and m.sealed."
-Gated(p, m) == p # "in" /\ m.sealed
+\* dg) is refused once sealed; a direct start by intake is too with
+\* SealRefuses (35.16 #11), not in base (F-C9)."
+\* Literally: "Gated(p, m) is m.sealed, and p # "in" or SealRefuses."
+Gated(p, m) == m.sealed /\ (p # "in" \/ SealRefuses)
 
 \* In English: "Which blocks a flush at the current generation inserts:
 \* the flushing batch's ("ticket"), any at the generation ("gen"), or all
@@ -418,7 +437,8 @@ DBegin(p) ==
                     /\ PSet(t1, [r.m EXCEPT !.on = TRUE, !.c = x, !.tk = id,
                                             !.sh = None, !.shk = 0, !.got = FALSE,
                                             !.cont = FALSE],
-                            [h EXCEPT !.lost = @ \/ lost])
+                            [h EXCEPT !.lost = @ \/ lost,
+                                      !.beginSealed = @ \/ r.m.sealed])
                     /\ arg' = [arg EXCEPT ![p].tk = id]
                     /\ Go(p, "fr")
     /\ UNCHANGED <<hold, cq, srv, up, env>>
@@ -544,6 +564,20 @@ FwLoop ==
           /\ Go("fw", "fa")
        \/ /\ env.fwc /\ Go("fw", "exit") /\ UNCHANGED arg
     /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
+
+\* In English: "35.16 #1: at rest, the batch loop also selects on the
+\* batch's claim context, which the table cancels when the claim lapses;
+\* on cancel it takes the pump lock and reconciles. The context stays
+\* done until the batch is torn down, so the case is enabled exactly
+\* while the batch runs on a lapsed claim."
+\* Literally: "FwLapse: ClaimCtx and Reconcile, target, fw at "loop", P
+\* free and Lapsed; one pump hold that only reconciles; fw stays at
+\* loop."
+FwLapse ==
+    /\ ClaimCtx /\ Reconcile /\ IsTarget /\ pc["fw"] = "loop" /\ hold = None
+    /\ Lapsed(tbl, pm)
+    /\ LET r == Rec(tbl, pm, ar) IN PSet(r.t, r.m, hist) /\ ar' = r.a
+    /\ UNCHANGED <<pc, arg, hold, cq, srv, up, env>>
 
 -----------------------------------------------------------------------------
 \* The stall goroutine [T2] and base's watchdog callback [B6]
@@ -695,7 +729,8 @@ InReq(x) ==
                    t2 == IF uses THEN TearT(t1, pm) ELSE t1
                    m == IF uses THEN TearM(pm, FALSE) ELSE pm
                    id == t2.nx + 1
-               IN /\ PSet(Begun([t2 EXCEPT !.cl[x] = "C"], x, "C", FALSE), m, hist)
+               IN /\ PSet(Begun([t2 EXCEPT !.cl[x] = "C"], x, "C", CandArm = "begin"),
+                          m, hist)
                   /\ ar' = IF uses THEN [ar EXCEPT !.held = {}] ELSE ar
                   /\ cq' = [cq EXCEPT !.rq = [c |-> x, ph |-> "bg", tk |-> id,
                                                bd |-> FALSE, got |-> FALSE]]
@@ -729,7 +764,8 @@ QFail ==
     /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env, hist>>
 
 \* In English: "The candidate's begin (one candidates hold): still the
-\* requested one and its claim still current, Begin with no deadline;
+\* requested one and its claim still current, Begin, with its deadline
+\* armed if CandArm = "begin" (35.16 #5);
 \* otherwise it gives up, and a claim a batch took is recorded as lost.
 \* With BeginChecks FALSE (mutation) it begins regardless."
 \* Literally: "QBegin: in at "qc"; ok is the check; if ok or not
@@ -741,7 +777,7 @@ QBegin ==
            ok == QMine(x) /\ cq.rq.ph = "cl" /\ tbl.cl[x] = "C"
            id == tbl.nx + 1
        IN IF ok \/ ~BeginChecks
-          THEN /\ tbl' = Begun(tbl, x, "C", FALSE)
+          THEN /\ tbl' = Begun(tbl, x, "C", CandArm = "begin")
                /\ cq' = IF QMine(x) THEN [cq EXCEPT !.rq.ph = "bg", !.rq.tk = id]
                         ELSE cq
                /\ hist' = [hist EXCEPT !.lapBegin = @ \/ ~ok]
@@ -769,30 +805,36 @@ QUnblock ==
     /\ pc["in"] = "qk" /\ ~up[arg["in"].c] /\ Go("in", "qg")
     /\ UNCHANGED <<arg, hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
 
-\* In English: "The candidate's bind (one candidates hold): Bind and arm
-\* its deadline (Extend), or remember the ID released."
-\* Literally: "QBind: in at "qe"; the ID bound with its deadline; cq.rq.bd
-\* set if it is this ticket; home."
+\* In English: "The candidate's bind (one candidates hold): Bind, arming
+\* its deadline (Extend) if CandArm = "bind", or remember the ID released."
+\* Literally: "QBind: in at "qe"; the ID bound (with its deadline if
+\* CandArm = "bind"); cq.rq.bd set if it is this ticket; home."
 QBind ==
     /\ pc["in"] = "qe" /\ (IsTarget \/ hold = None)
-    /\ tbl' = Bound(tbl, arg["in"].tk, "C", TRUE)
+    /\ tbl' = Bound(tbl, arg["in"].tk, "C", CandArm = "bind")
     /\ cq' = IF cq.rq.tk = arg["in"].tk /\ cq.rq # NoQ
              THEN [cq EXCEPT !.rq.bd = TRUE] ELSE cq
     /\ GoHome("in")
     /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env, hist>>
 
 \* In English: "The candidate's own deadline passed (expiry goroutine, or
-\* base's timer callback under BF): a current ticket is discarded; the
-\* candidate never recycles (CandRecycle is a mutation)."
-\* Literally: "XEff(k) is the effect on tbl, cq, env and hist of the
-\* expiry of ticket k."
-XEff(k) ==
+\* base's timer callback under BF): a current ticket is discarded; it
+\* recycles the connection never (base), only while the request is
+\* unbound (35.16 #5), or always (mutation). A recycle of a bound request,
+\* and one whose RequestRange has returned (intake is past "qd"/"qk" for
+\* it), are recorded."
+\* Literally: "XEff(t, k) is the effect on tbl, cq, env and hist of the
+\* expiry of ticket k, from table t."
+XEff(t, k) ==
     LET mine == cq.rq # NoQ /\ cq.rq.tk = k
-        rc == mine /\ CandRecycle
-    IN /\ tbl' = IF mine THEN DiscT(tbl, cq.rq) ELSE tbl
+        bound == mine /\ cq.rq.bd
+        rc == mine /\ (CandRecycle = "always" \/ (CandRecycle = "unbound" /\ ~bound))
+        ret == ~(pc["in"] \in {"qd", "qk"} /\ arg["in"].tk = k)
+    IN /\ tbl' = IF mine THEN DiscT(t, cq.rq) ELSE t
        /\ cq' = IF mine THEN [cq EXCEPT !.rq = NoQ] ELSE cq
        /\ env' = Rcy(env, IF rc THEN cq.rq.c ELSE None)
-       /\ hist' = [hist EXCEPT !.candRcy = @ \/ rc,
+       /\ hist' = [hist EXCEPT !.candRcy = @ \/ (rc /\ bound),
+                               !.candRet = @ \/ (rc /\ ret),
                                !.late = @ \/ (CloseOn /\ pc["cl"] = "done")]
 
 \* In English: "AwaitExpired(Candidates), then the reaction in one
@@ -809,7 +851,7 @@ ExLoop ==
        \/ /\ env.exc /\ Go("ex", "exit") /\ UNCHANGED <<tbl, arg>>
     /\ UNCHANGED <<hold, pm, cq, ar, cap, srv, up, env, hist>>
 ExRun ==
-    /\ pc["ex"] = "xa" /\ XEff(arg["ex"].tk) /\ GoHome("ex")
+    /\ pc["ex"] = "xa" /\ XEff(tbl, arg["ex"].tk) /\ GoHome("ex")
     /\ UNCHANGED <<hold, pm, ar, cap, srv, up>>
 
 \* In English: "Base: the candidate timer's callback under BF."
@@ -818,13 +860,7 @@ CxRun ==
     /\ ~IsTarget /\ hold = None
     /\ \E r \in tbl.rq :
          /\ r.o = "C" /\ r.dl = "due"
-         /\ LET mine == cq.rq # NoQ /\ cq.rq.tk = r.id
-                t0 == [tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}]
-            IN /\ tbl' = IF mine THEN DiscT(t0, cq.rq) ELSE t0
-               /\ cq' = IF mine THEN [cq EXCEPT !.rq = NoQ] ELSE cq
-               /\ env' = Rcy(env, IF mine /\ CandRecycle THEN cq.rq.c ELSE None)
-               /\ hist' = [hist EXCEPT !.candRcy = @ \/ (mine /\ CandRecycle),
-                                       !.late = @ \/ (CloseOn /\ pc["cl"] = "done")]
+         /\ XEff([tbl EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.dl = "off"]}], r.id)
     /\ UNCHANGED <<pc, arg, hold, pm, ar, cap, srv, up>>
 
 -----------------------------------------------------------------------------
@@ -1140,10 +1176,14 @@ InReset ==
     /\ UNCHANGED <<arg, hold, srv, up, env>>
 InReplace ==
     /\ pc["in"] = "ib" /\ hold = None
-    /\ ar' = [ar EXCEPT !.held = {[tk |-> 0, g |-> ar.gen]}]
-    /\ hold' = "in"
-    /\ Go("in", "ic")
-    /\ UNCHANGED <<arg, tbl, pm, cq, cap, srv, up, env, hist>>
+    /\ IF SealRefuses /\ pm.sealed
+       THEN /\ GoHome("in")
+            /\ UNCHANGED <<ar, hold, hist>>
+       ELSE /\ ar' = [ar EXCEPT !.held = {[tk |-> 0, g |-> ar.gen]}]
+            /\ hold' = "in"
+            /\ hist' = [hist EXCEPT !.instSealed = @ \/ pm.sealed]
+            /\ Go("in", "ic") /\ UNCHANGED arg
+    /\ UNCHANGED <<tbl, pm, cq, cap, srv, up, env>>
 InFlush ==
     /\ pc["in"] = "ic"
     /\ LET ins == Ins(ar, {0}) IN
@@ -1214,7 +1254,9 @@ CloseT ==
     /\ \/ /\ pc["cl"] = "idle"
           /\ tbl' = DiscT(tbl, cq.rq)
           /\ cq' = [rq |-> NoQ, fe |-> 0, closed |-> TRUE]
-          /\ env' = [env EXCEPT !.exc = TRUE]
+          /\ env' = Rcy([env EXCEPT !.exc = TRUE],
+                        IF CandCloseRecycle /\ cq.rq # NoQ /\ cq.rq.ph = "bg" /\ ~cq.rq.bd
+                        THEN cq.rq.c ELSE None)
           /\ Go("cl", "k1") /\ UNCHANGED <<pm, cap, hist, ar>>
        \/ /\ pc["cl"] = "k1" /\ pc["ex"] = "exit" /\ hold = None
           /\ LET r == Rec(tbl, pm, ar) IN
@@ -1295,7 +1337,7 @@ Step(p) ==
     \/ (p = "sub" /\ ((\E x \in Conns : SubTake(x)) \/ SubPump \/ SubMid \/ SubLate
                       \/ SubDeliver \/ SubArrived \/ SubCand \/ SubBase \/ SubVerify
                       \/ SubQueue))
-    \/ (p = "fw" /\ FwLoop)
+    \/ (p = "fw" /\ (FwLoop \/ FwLapse))
     \/ (p = "dg" /\ (DgLoop \/ DgRun))
     \/ (p = "ex" /\ (ExLoop \/ ExRun))
     \/ (p = "wt" /\ (WtObs \/ WtAwait \/ WtWake \/ WtCancel))
@@ -1451,14 +1493,34 @@ NoStepOnLapsedClaim == ~hist.lapsed
 \* Literally: "LapseSeen: always, Lapsed leads to not Lapsed."
 LapseSeen == [](Lapsed(tbl, pm) => <>~Lapsed(tbl, pm))
 
+\* In English: "LapseNotStuck (the window is one scheduling step, 35.16
+\* #1): while a batch runs on a lapsed claim, something that will
+\* reconcile it is runnable without waiting on a deadline: the batch loop
+\* at rest listening on the claim context, a pending or taken lapse wake
+\* of the stall goroutine, or a dispatcher not blocked in the batch's
+\* RequestRange (its next step is a pump hold)."
+\* Literally: "LapseNotStuck: if Lapsed, then ClaimCtx and fw at loop, or
+\* lap pending, or dg at sa, or no dispatcher of the batch's primary is at
+\* "fk"."
+LapseNotStuck ==
+    Lapsed(tbl, pm) =>
+        \/ ClaimCtx /\ pc["fw"] = "loop"
+        \/ tbl.lap \/ pc["dg"] = "sa"
+        \/ ~\E p \in {"in", "fw", "dg"} : pc[p] = "fk" /\ arg[p].tk = pm.tk
+
 \* In English: "NoStaleExpiry: an expiry for a ticket that is not the
 \* current primary changes nothing."
 \* Literally: "NoStaleExpiry: hist.staleExp is FALSE."
 NoStaleExpiry == ~hist.staleExp
 
-\* In English: "CandidateTimeoutNeverRecycles."
-\* Literally: "CandidateTimeoutNeverRecycles: hist.candRcy is FALSE."
-CandidateTimeoutNeverRecycles == ~hist.candRcy
+\* In English: "CandidateTimeoutSparesBound (35.16 #5 as the design
+\* implements it): a candidate's timeout never recycles a request already
+\* bound. CandidateTimeoutSparesReturned (35.16 #5 as worded): never once
+\* its RequestRange has returned."
+\* Literally: "CandidateTimeoutSparesBound: hist.candRcy is FALSE;
+\* CandidateTimeoutSparesReturned: hist.candRet is FALSE."
+CandidateTimeoutSparesBound == ~hist.candRcy
+CandidateTimeoutSparesReturned == ~hist.candRet
 
 \* In English: "RetryIsContinuation: the stall goroutine never dispatches."
 \* Literally: "RetryIsContinuation: in the target, dg is only ever at loop,
@@ -1513,15 +1575,28 @@ BeginPreHolds == ~hist.pre
 \* done every goroutine but cl and wt is at exit or stopped. NoOverflow:
 \* hist.overflow is FALSE."
 NoTimerAfterClose == ~hist.late
+
+\* In English: "NoBeginAfterClosed: no batch begins once the pump is
+\* sealed, continuation or direct start (35.16 #11; base fails it on a
+\* direct start, F-C9). NoInstallAfterSealed: no install's Replace runs
+\* once sealed (35.16 #10)."
+\* Literally: "NoBeginAfterClosed: hist.beginSealed is FALSE;
+\* NoInstallAfterSealed: hist.instSealed is FALSE."
+NoBeginAfterClosed == ~hist.beginSealed
+NoInstallAfterSealed == ~hist.instSealed
+
 CloseJoins ==
     CloseOn /\ pc["cl"] = "done" =>
         \A p \in Procs \ {"cl", "wt"} : pc[p] \in {"exit", "stopped"}
 NoOverflow == ~hist.overflow
 
-\* In English: "Liveness: Close returns; the capacity waiter is admitted."
+\* In English: "Liveness: Close returns; the capacity waiter is admitted;
+\* a candidate's blocked RequestRange returns, so intake comes back."
 \* Literally: "CloseReturns: if CloseOn, eventually cl is done.
-\* WaiterAdmitted: if CapOn, eventually wt is done."
+\* WaiterAdmitted: if CapOn, eventually wt is done. CandRequestReturns:
+\* always, in at "qk" leads to in not at "qk"."
 CloseReturns == CloseOn => <>(pc["cl"] = "done")
+CandRequestReturns == [](pc["in"] = "qk" => <>(pc["in"] # "qk"))
 WaiterAdmitted == CapOn => <>(pc["wt"] = "done")
 
 \* In English: "Connections are interchangeable."

@@ -1791,7 +1791,9 @@ and each mutation a third, so every Bug config names what it removes.
 `LapseWake`, `Reconcile`, `TicketCheck`, `CandRecycle`, `CapNote`,
 `Shadow`, `Stall` (`"none"`, `"block"`, `"mute"`: a connection whose
 `RequestRange` blocks, or whose peer never answers), `CandStall` (a
-candidate may be requested on that connection).
+candidate may be requested on that connection). Added for 35.16 (below): `ClaimCtx`, `CandArm` (`"bind"` base,
+`"begin"`), `CandRecycle` (`"never"` base, `"unbound"`, `"always"`),
+`SealRefuses`, `CandCloseRecycle`.
 
 Drift, each deliberate:
 
@@ -2065,3 +2067,116 @@ and arguments this model does not split.
 | `AppliedOnChain` (`TargetFlushGenBug`) | `Flush`: `check.Post` that every inserted block carries a ticket of the flushing batch | `TestTornDownBlockNotFlushed` (teardown between `Received`'s check and `Deliver`; the next batch's flush inserts only its own) |
 | `NoBeginAfterClosed` with the split (Net) | `Pump.begin`: `check.Pre(!p.sealed \|\| direct)`, with `Seal` the first call in `Close` | `TestSealFirstStopsContinuations` (a continuation scheduled before `Close`: none begins after the closed flag) |
 | `SettleOwed`, `NoPublishUnderLock` (Net, Intake) | as 35.12 | as 35.12 |
+
+### The decisions of 2026-12-01 (DESIGN-fetch-queue.md 35.16)
+
+Target configs now model 35.16: `ClaimCtx = TRUE` and `LapseWake =
+FALSE` (the claim context replaces the stall goroutine's lapse wake),
+`CandArm = "begin"`, `CandRecycle = "unbound"`, `SealRefuses = TRUE`,
+`KeepUnbound = TRUE` (already the target value). Base configs take
+`"bind"`, `"never"`, `FALSE`; their counts are unchanged.
+
+| 35.16 | Model | Configs |
+| --- | --- | --- |
+| #1 claim context | `FwLapse`: the batch loop at rest selects on the batch's claim context (done while `Lapsed`) and reconciles in one pump hold. `RequestRange` is not under it | `LiveTarget` passes `LapseSeen`; `NoClaimCtxBug` (renamed from `NoLapseWakeBug`) fails it; `TargetLapseBlockedBug` fails `LapseNotStuck`; `TargetLapseBothWake` passes it |
+| #4 `KeepUnbound` | as before (`Drop` keeps an unbound batch request's deadline in `zom`; `DgRun` recycles) | `TargetReleasedBlock`, `LiveTargetReleasedBlock` pass; `*ReleasedBlockBug` still fail |
+| #5 narrow candidate recycle | the deadline armed at `QBegin`; `XEff` recycles only an unbound request. `CandidateTimeoutNeverRecycles` is replaced by `CandidateTimeoutSparesBound` (as implemented) and `CandidateTimeoutSparesReturned` (as worded) | `TargetCandBlock`, `LiveTargetCandBlock` pass (with `CandCloseRecycle`); `CandidateRecycleBug` (`"always"`) fails `SparesBound`; `TargetCandReturnedBug` fails `SparesReturned`; `TargetCandCloseBug` deadlocks; `TargetCandBlockBug` (base's arming) still deadlocks |
+| #8 `peer.Fence` | not modelled: the fence is not in this model (drift table), and splitting one leaf into two with disjoint state adds no interleaving; its one writer is the pump's stall handler under the pump lock | none |
+| #10, #11 refusals | `Gated` refuses a direct start once sealed; `InReplace` refuses (goes home) once sealed. `Reset` and `Forget` still run. `NoBeginAfterClosed`, `NoInstallAfterSealed` | target pass configs hold both; `BaseBeginAfterCloseBug` (F-C9) and `BaseInstallAfterCloseBug` fail them (expected differences); `TargetDirectStartBug`, `TargetInstallAfterSealBug` (`SealRefuses = FALSE`) fail them |
+| #10 `Switch` refuses | not in Spec A (no switch); in Net the switch's only begin, the replay, is already gated by `closed`, set in the seal's step with `"split"`, and no property reads the handoff after Close. Net unchanged | none |
+| #10 `Close` returns the drain-timeout error | the model has no drain timeout | none |
+
+Net's `NoBeginAfterClosed` already counts every begin on a closed queue
+(`f.closed`), direct starts included, and passes in `TargetSplit`:
+`HdrFetch` checks the queue's flag. It is unchanged.
+
+#### Results
+
+TLC 2.19 through `heavy-run`. Bug configs one worker, pass configs four
+to sixteen (counts do not depend on it).
+
+| Config | Result | Distinct states | Depth |
+| --- | --- | --- | --- |
+| `LedgerStateBlocksTargetCandBlock.cfg` | passes | 2,443,718 | 70 |
+| `LedgerStateBlocksTargetReleasedBlock.cfg` | passes | 2,852,838 | 71 |
+| `LedgerStateBlocksTargetLapseBothWake.cfg` | passes | 379,175 | 59 |
+| `LedgerStateBlocksLiveTargetCandBlock.cfg` | passes | 1,245,072 | 57 |
+| `LedgerStateBlocksLiveTargetReleasedBlock.cfg` | passes | 867,346 | 59 |
+| `LedgerStateBlocksNoClaimCtxBug.cfg` | **fails** `LapseSeen` | 4,074 | 13 (lasso) |
+| `LedgerStateBlocksTargetLapseBlockedBug.cfg` | **fails** `LapseNotStuck` | 1,308 | 14 |
+| `LedgerStateBlocksCandidateRecycleBug.cfg` | **fails** `CandidateTimeoutSparesBound` | 111 | 9 |
+| `LedgerStateBlocksTargetCandReturnedBug.cfg` | **fails** `CandidateTimeoutSparesReturned` | 64 | 8 |
+| `LedgerStateBlocksTargetCandCloseBug.cfg` | **fails**: deadlock | 311 | 9 |
+| `LedgerStateBlocksBaseBeginAfterCloseBug.cfg` | **fails** `NoBeginAfterClosed` | 17 | 5 |
+| `LedgerStateBlocksBaseInstallAfterCloseBug.cfg` | **fails** `NoInstallAfterSealed` | 742 | 11 |
+| `LedgerStateBlocksTargetDirectStartBug.cfg` | **fails** `NoBeginAfterClosed` | 55 | 7 |
+| `LedgerStateBlocksTargetInstallAfterSealBug.cfg` | **fails** `NoInstallAfterSealed` | 5,738 | 15 |
+
+Every earlier Spec A config was re-run, before (HEAD `5a9753c`, the
+table above) and after:
+
+| Config | Before | After |
+| --- | --- | --- |
+| `Base` | passes, 3,013,359 / 61 | passes, 3,013,359 / 61 |
+| `Target` | passes, 84,753 / 48 | passes, 64,789 / 48 |
+| `TargetTakeover` | passes, 2,769,707 / 62 | passes, 1,406,892 / 61 |
+| `TargetExpiry` | passes, 1,536,894 / 71 | passes, 1,672,888 / 71 |
+| `TargetExpiryMute` | passes, 581,333 / 58 | passes, 634,994 / 58 |
+| `TargetCapacity` | passes, 14,595,720 / 73 | passes, 8,611,333 / 73 |
+| `TargetArrivals` | passes, 7,092,252 / 62 | passes, 4,851,577 / 62 |
+| `TargetClose` | passes, 1,240,826 / 67 | passes, 1,005,969 / 67 |
+| `TargetRefinement` | passes, 643,954 / 63 | passes, 562,309 / 63 |
+| `LiveTarget` | passes, 30,376 / 36 | passes, 23,726 / 36 |
+| `LiveTargetClose` | passes, 620,064 / 56 | passes, 501,908 / 56 |
+| `TargetReleasedBlockBug` | deadlock, 235,235 / 31 | deadlock, 190,944 / 30 |
+| `TargetCandBlockBug` | deadlock, 26 / 6 | deadlock, 26 / 6 |
+| `BaseReleasedBlockBug`, `BaseCandBlockBug`, `BaseCandOwnBug` | as before | identical counts |
+| the other 17 Bug configs | each fails its property | each fails the same property, 17 to 69,696 states |
+
+The drops are the lapse wake leaving: with the old constants the new
+spec gives the old counts exactly (`Target` 84,753 / 48, `TargetTakeover`
+2,769,707 / 62); swapping only the lapse wake for the claim context gives
+56,515 and 1,276,095; arming the candidate deadline at `Begin` with the
+unbound recycle and the seal refusals adds the rest (64,789, 1,406,892).
+The stall goroutine's `"sa"` states for a lapse are gone; the batch loop
+reconciles from `"loop"` without leaving it.
+
+#### Against base and 35.10
+
+| Difference | Seen | 35.10 |
+| --- | --- | --- |
+| The takeover window closes at the batch loop's next step | `TargetRefinement` (stutter), `TargetGaugeBug` still fails (the window is one step, not zero) | #1 |
+| ... except when the batch loop is the dispatcher blocked in the batch's `RequestRange`: the window lasts until that request's deadline recycles the connection (base: closed in the candidate's own hold; 35.10: the stall goroutine's lapse wake) | `TargetLapseBlockedBug` | new |
+| A released blocked batch request is recycled at its deadline; base leaks the retry goroutine | `*ReleasedBlockBug`, `TargetReleasedBlock` | new (35.15 #3) |
+| A candidate whose `RequestRange` blocks is recycled at its deadline; base hangs intake | `BaseCandBlockBug`, `TargetCandBlock` | new; reverses "the candidate timeout never recycles" |
+| A candidate's deadline can pass after its `RequestRange` returned and before its bind; its connection is recycled though the peer answered | `TargetCandReturnedBug` | new |
+| A direct start after `Seal` is refused; base begins it | `BaseBeginAfterCloseBug` | reverses "kept on purpose: F-C9" |
+| An install after `Seal` is refused; base installs | `BaseInstallAfterCloseBug` | new |
+
+`BaseRefined` does not separate the recycle differences: its `Shrink`
+step allows a recycle beside a candidate discard, so the target's
+candidate recycle maps to a base step base never takes in that state.
+
+#### Findings
+
+1. **The claim context alone does not bound the window to one step**
+   (`TargetLapseBlockedBug`, depth 14): a continuation's retry blocks in
+   `RequestRange` on the batch loop, a candidate claims that connection,
+   and nothing listens: the loop is not at its select and `RequestRange`
+   does not run under the claim context. The batch stays lapsed until the
+   request's deadline (`KeepUnbound`) recycles the connection. Keeping
+   35.10's lapse wake of the stall goroutine as well closes it in one step
+   (`TargetLapseBothWake`). 35.5 still describes that wake
+   (`Expired.Lapsed`, `Claim` waking `AwaitExpired`).
+2. **"Has not returned" is not "unbound"** (`TargetCandReturnedBug`,
+   depth 8): with the deadline armed at `Begin`, it can pass after
+   `RequestRange` returned and before the bind takes the candidates lock;
+   the expiry sees an unbound request and recycles a peer that answered.
+   The check can only be on bound-ness; the rule should say so.
+3. **`candidates.Close` loses a blocked candidate's deadline**
+   (`TargetCandCloseBug`, depth 9): Close discards the request in flight
+   (and its deadline), joins the expiry goroutine, then waits for intake,
+   which is blocked in that `RequestRange`: deadlock. Passing fix
+   (`CandCloseRecycle`, `TargetCandBlock`, `LiveTargetCandBlock`): Close
+   recycles the connection of the unbound request it discards.
+
