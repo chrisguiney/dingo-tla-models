@@ -122,6 +122,16 @@
 (*        a parked take returns ErrClosed and the ledger's group joins the *)
 (*        loop. The candidate's phases are LedgerStateIntake's subject;    *)
 (*        here no candidate is ever fetched, so the take only parks.       *)
+(*   [Q5] The watchdog goroutine (CloseStep in DogVals): fetch.New starts  *)
+(*        one goroutine that blocks until the armed deadline of the       *)
+(*        current generation passes, its generation changes or its ctx    *)
+(*        is cancelled, then runs the timeout handler in one fetch-lock   *)
+(*        hold with the generation check (handleBlockfetchTimeoutLocked,  *)
+(*        refactor chainsync.go:10327). Close keeps its duties and then   *)
+(*        cancels that goroutine and joins it outside the fetch lock.     *)
+(*        A primary RequestRange still blocked at the timeout is not      *)
+(*        superseded: the handler requests a recycle of its connection,  *)
+(*        whose close interrupts the RequestRange (10336-10345).          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -168,7 +178,9 @@ CONSTANTS
                           \* with the fork Switcher's loop parked in
                           \* TakeCandidate, which the closing step wakes
                           \* [Q4]; "takenowake": "take" without that wake
-                          \* (mutation)
+                          \* (mutation); "dog...": "take" with the watchdog
+                          \* run by a queue-owned goroutine that Close
+                          \* cancels and joins [Q5] (see DogVals)
     Await                 \* "none": no AwaitBatchEnd caller; "end": waiters
                           \* are woken at batch end, teardown, the close and
                           \* by a cancellation callback that takes BF (the
@@ -220,11 +232,28 @@ WaitKind == CASE Await \in {"cap-chan", "hz-chan", "cap-chan-nc"} -> "chan"
               [] Await \in {"cap-gen", "hz-gen", "cap-gen-nc"} -> "gen"
               [] OTHER -> "nocheck"
 IdleWake == Await \in {"idle", "unlocked"} \cup CallerVals
+\* In English: "The watchdog goroutine modes [Q5], each "take" plus a
+\* queue-owned watchdog goroutine dg: "dog" as designed; "dogblock" the
+\* same with a primary RequestRange that may block until its connection is
+\* recycled; mutations: "doglocked" Close joins dg holding BF;
+\* "dognojoin" Close cancels dg without joining it; "doginline" dg retries
+\* the range itself (today's handler) instead of handing the retry to the
+\* fetch worker, with blocking; "dogearly" Close cancels dg with the
+\* ledger's own cancellation, before the subscribers drain, with
+\* blocking. "loopblock" is "take" with blocking and no dg: the fetch
+\* worker handles the watchdog (the loop owns the timer)."
+DogVals == {"dog", "dogblock", "doglocked", "dognojoin", "doginline", "dogearly"}
+DogOn == IsTarget /\ CloseStep \in DogVals
+\* In English: "A primary RequestRange may block (once) until a recycle."
+BlockOn == IsTarget /\ CloseStep \in {"dogblock", "doginline", "dogearly", "loopblock"}
+\* In English: "The closing step wakes a parked TakeCandidate."
+WakeVals == {"take", "loopblock"} \cup DogVals
 \* In English: "The fork Switcher's loop tk is modelled (target only)."
-TakeOn == IsTarget /\ CloseStep \in {"take", "takenowake"}
+TakeOn == IsTarget /\ CloseStep \in {"takenowake"} \cup WakeVals
 Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "sw", "iw", "fw"}
                           \cup (IF AwOn THEN {"wt", "cx"} ELSE {})
                           \cup (IF TakeOn THEN {"tk"} ELSE {})
+                          \cup (IF DogOn THEN {"dg"} ELSE {})
          ELSE {"cs", "bf", "rs", "ap", "cl", "sw", "c1", "c2", "rp", "wd", "fl"}
 ContSlots == {"c1", "c2"}
 
@@ -251,7 +280,7 @@ Rank(l) == CASE l = "CS" -> 1 [] l = "RB" -> 2 [] l = "GA" -> 3 [] l = "LS" -> 4
 \* Literally: "Home(p) is idle for the five fixed goroutines, loop for the
 \* two workers and off for an on-demand slot."
 Home(p) == CASE p \in {"cs", "bf", "rs", "ap", "cl", "sw", "wt"} -> "idle"
-             [] p \in {"iw", "fw", "tk"} -> "loop"
+             [] p \in {"iw", "fw", "tk", "dg"} -> "loop"
              [] OTHER -> "off"
 
 \* In English: "The per-goroutine scratch record: the event's peer x, the
@@ -271,9 +300,11 @@ VARIABLES
     g,      \* the generation RWMutex: readers r, writer w, pending writers q
     edges,  \* lock pairs <<held, taken>> seen so far
     h,      \* intake: headers sent, last handled, buffers, queue, owner
-    f,      \* fetch: batch, tracked requests, responses, pending blocks
+    f,      \* fetch: batch, tracked requests, responses, pending blocks,
+            \* the peer whose primary RequestRange is blocked, a recycle
+            \* requested for it
     t,      \* timers: watchdog armed, a fired generation still current,
-            \* flush armed, firings used
+            \* flush armed, firings used, blocking RequestRanges used
     c,      \* chain (block numbers), blocks applied, rollback generation
     bus,    \* resync events: subscriber buffer, coalescing windows,
             \* publications per peer
@@ -448,7 +479,7 @@ Wake(ss) == IF AwOn
 
 \* In English: "candidateFetched.Broadcast() from the closing step: a parked
 \* TakeCandidate gets a pending notification (not with "takenowake")."
-WakeTake(ss) == IF CloseStep = "take" THEN [ss EXCEPT !.kb = @ \/ pc["tk"] = "kw"]
+WakeTake(ss) == IF CloseStep \in WakeVals THEN [ss EXCEPT !.kb = @ \/ pc["tk"] = "kw"]
                 ELSE ss
 
 \* In English: "A dispatch to y must first wait for y's earlier requests to
@@ -474,8 +505,8 @@ Init ==
             tracked |-> [x \in Peers |-> 0], discard |-> [x \in Peers |-> 0],
             net |-> [x \in Peers |-> <<>>], pb |-> <<>>, cont |-> FALSE,
             empties |-> 0, held |-> [x \in Peers |-> 0], rsv |-> FALSE,
-            closed |-> FALSE, bg |-> 0]
-    /\ t = [wd |-> FALSE, fresh |-> FALSE, fl |-> FALSE, fires |-> 0]
+            closed |-> FALSE, bg |-> 0, blk |-> None, rcy |-> FALSE]
+    /\ t = [wd |-> FALSE, fresh |-> FALSE, fl |-> FALSE, fires |-> 0, blk |-> 0]
     /\ c = [chain |-> <<>>, applied |-> 0, gen |-> 0, commits |-> 0]
     /\ bus = [q |-> <<>>, win |-> [x \in Peers |-> FALSE],
               pub |-> [x \in Peers |-> 0], exp |-> [x \in Peers |-> 0],
@@ -483,7 +514,8 @@ Init ==
     /\ pend = [p \in Procs |-> <<>>]
     /\ closed = FALSE
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE,
-              bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE, eg |-> 0]
+              bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE, eg |-> 0,
+              dc |-> FALSE]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
                race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE,
@@ -923,18 +955,26 @@ DBegin(p) ==
             IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on,
                                        !.beginClosed = @ \/ f.closed]
                /\ UNCHANGED sig
-               /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
-                  \/ /\ f.empties < MaxEmpty
-                     /\ f' = [f1 EXCEPT !.net[y] = Append(@, 0),
-                                        !.empties = @ + 1]
-               /\ t' = [t EXCEPT !.fl = FALSE, !.wd = TRUE, !.fresh = FALSE]
                /\ own' = [own EXCEPT !["BF"] = None]
-               /\ pc' = [pc EXCEPT ![p] =
-                        CASE arg[p].ret = "hdn" -> "db"
-                          [] pend[p] = <<>> /\ Held(p) = {"BF"} -> Home(p)
-                          [] OTHER -> "fin"]
-               /\ arg' = IF pc'[p] = Home(p) THEN [arg EXCEPT ![p] = NoArg]
-                         ELSE arg
+               /\ \/ /\ \/ f' = [f1 EXCEPT !.net[y] = @ \o full]
+                        \/ /\ f.empties < MaxEmpty
+                           /\ f' = [f1 EXCEPT !.net[y] = Append(@, 0),
+                                              !.empties = @ + 1]
+                     /\ t' = [t EXCEPT !.fl = FALSE, !.wd = TRUE, !.fresh = FALSE]
+                     /\ pc' = [pc EXCEPT ![p] =
+                              CASE arg[p].ret = "hdn" -> "db"
+                                [] pend[p] = <<>> /\ Held(p) = {"BF"} -> Home(p)
+                                [] OTHER -> "fin"]
+                     /\ arg' = IF pc'[p] = Home(p) THEN [arg EXCEPT ![p] = NoArg]
+                               ELSE arg
+                  \* BlockOn: the RequestRange blocks (once) until y's
+                  \* connection is recycled; the watchdog is armed first.
+                  \/ /\ BlockOn /\ t.blk = 0
+                     /\ f' = [f1 EXCEPT !.blk = y]
+                     /\ t' = [t EXCEPT !.fl = FALSE, !.wd = TRUE, !.fresh = FALSE,
+                                       !.blk = 1]
+                     /\ pc' = [pc EXCEPT ![p] = "rq"]
+                     /\ UNCHANGED arg
     /\ UNCHANGED <<g, h, c, bus, pend, closed>>
 
 \* In English: "The drain wait [N15]: y still has a request in the table,
@@ -1252,6 +1292,12 @@ BfDone ==
 -----------------------------------------------------------------------------
 \* Timers
 
+\* In English: "The watchdog may fire: within the firing bound, or at any
+\* time for a blocked primary request. A real timer always fires; only a
+\* blocked request needs it to, so the bound must not starve that firing."
+\* Literally: "FireOK: firings remain, or some primary request is blocked."
+FireOK == t.fires < MaxTimeouts \/ f.blk # None
+
 \* In English: "The watchdog fires. Today its AfterFunc goroutine runs the
 \* timeout handler (one slot); in the target it only signals the fetch
 \* worker. Its generation is current until the timer is next armed or
@@ -1261,7 +1307,7 @@ BfDone ==
 \* firing is used, today wd starts at "w0", in the target sig.wd is set;
 \* late is set if Close is done."
 FireWd ==
-    /\ t.wd /\ t.fires < MaxTimeouts
+    /\ ~DogOn /\ t.wd /\ FireOK
     /\ IF IsTarget THEN TRUE ELSE pc["wd"] = "off"
     /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = TRUE, !.fires = @ + 1]
     /\ hist' = [hist EXCEPT !.late = @ \/ pc["cl"] = "done"]
@@ -1290,32 +1336,117 @@ FireFl ==
     /\ UNCHANGED <<arg, own, g, edges, h, f, c, bus, pend, closed>>
 
 \* In English: "The timeout handler [N9] under BF: a stale generation or no
-\* batch does nothing; else the request is torn down and the range retried
-\* on another peer, or, with none, the queue is cleared."
+\* batch does nothing. A primary request still blocked in RequestRange is
+\* not superseded: a recycle of its connection is requested and nothing
+\* else changes (refactor chainsync.go:10336; the handler re-arms only
+\* without an event bus, so it does not here). Otherwise the request is
+\* torn down and the range retried on another peer, or, with none, the
+\* queue is cleared. The watchdog goroutine [Q5] also refuses once the
+\* queue is closed, and hands the retry to the fetch worker as a
+\* continuation instead of calling RequestRange itself ("doginline"
+\* keeps today's inline retry). A handler step by dg after Close has
+\* returned is recorded as late."
 \* Literally: "WdRun(p): pc[p] = "w0" and BF free; p takes BF and the fired
-\* generation stops being current. If it was not current or no batch is
-\* on, p finishes. Otherwise the batch is torn down and, if another peer r
-\* exists, p dispatches to r returning to "fin"; else the queue and owner
-\* are cleared and p finishes."
+\* generation stops being current; late is set if p is dg and Close is
+\* done. If it was not current or no batch is on, p finishes; if a primary
+\* is blocked, rcy is set and p finishes; with DogOn and the queue closed
+\* p finishes; with DogOn (not "doginline") the batch is torn down, the
+\* continuation flag and signal set and p finishes. Otherwise the batch
+\* is torn down and, if another peer r exists, p dispatches to r
+\* returning to "fin"; else the queue and owner are cleared and p
+\* finishes."
 WdRun(p) ==
     /\ pc[p] = "w0" /\ own["BF"] = None
     /\ own' = [own EXCEPT !["BF"] = p]
     /\ edges' = AddE(EH(Held(p), {"BF"}))
     /\ t' = [t EXCEPT !.fresh = FALSE]
-    /\ IF ~t.fresh \/ ~f.on
-       THEN /\ pc' = [pc EXCEPT ![p] = "fin"]
-            /\ UNCHANGED <<f, h, arg, sig>>
-       ELSE /\ f' = TearDown(f)
-            /\ sig' = Wake(sig)
-            /\ IF \E r \in Peers : r # f.peer
-               THEN \E r \in Peers \ {f.peer} :
-                      /\ arg' = [arg EXCEPT ![p].y = r, ![p].ret = "fin"]
-                      /\ pc' = [pc EXCEPT ![p] = "d0"]
-                      /\ UNCHANGED h
-               ELSE /\ h' = [h EXCEPT !.hq = <<>>, !.owner = None]
-                    /\ pc' = [pc EXCEPT ![p] = "fin"]
-                    /\ UNCHANGED arg
-    /\ UNCHANGED <<g, c, bus, pend, closed, hist>>
+    /\ hist' = IF p = "dg" THEN [hist EXCEPT !.late = @ \/ pc["cl"] = "done"]
+              ELSE hist
+    /\ CASE ~t.fresh \/ ~f.on ->
+              /\ pc' = [pc EXCEPT ![p] = "fin"]
+              /\ UNCHANGED <<f, h, arg, sig>>
+         [] f.blk # None ->
+              /\ f' = [f EXCEPT !.rcy = TRUE]
+              /\ pc' = [pc EXCEPT ![p] = "fin"]
+              /\ UNCHANGED <<h, arg, sig>>
+         [] DogOn /\ f.closed ->
+              /\ pc' = [pc EXCEPT ![p] = "fin"]
+              /\ UNCHANGED <<f, h, arg, sig>>
+         [] DogOn /\ CloseStep # "doginline" ->
+              /\ f' = [TearDown(f) EXCEPT !.cont = TRUE]
+              /\ sig' = [Wake(sig) EXCEPT !.cont = TRUE]
+              /\ pc' = [pc EXCEPT ![p] = "fin"]
+              /\ UNCHANGED <<h, arg>>
+         [] OTHER ->
+              /\ f' = TearDown(f)
+              /\ sig' = Wake(sig)
+              /\ IF \E r \in Peers : r # f.peer
+                 THEN \E r \in Peers \ {f.peer} :
+                        /\ arg' = [arg EXCEPT ![p].y = r, ![p].ret = "fin"]
+                        /\ pc' = [pc EXCEPT ![p] = "d0"]
+                        /\ UNCHANGED h
+                 ELSE /\ h' = [h EXCEPT !.hq = <<>>, !.owner = None]
+                      /\ pc' = [pc EXCEPT ![p] = "fin"]
+                      /\ UNCHANGED arg
+    /\ UNCHANGED <<g, c, bus, pend, closed>>
+
+\* In English: "The watchdog goroutine [Q5], between handler runs: the
+\* armed deadline passes (the generation it read is current, so it goes
+\* on to the handler), or its context is cancelled and it returns. Both
+\* can be ready at once; either may be taken. A deadline seen after Close
+\* has returned is recorded as late."
+\* Literally: "DgLoop: DogOn and dg at "loop"; either the watchdog is
+\* armed and FireOK, it is disarmed with its generation current, one
+\* firing used, late set if Close is done, and dg goes to "w0"; or dg's
+\* context is cancelled and dg exits."
+DgLoop ==
+    /\ DogOn /\ pc["dg"] = "loop"
+    /\ \/ /\ t.wd /\ FireOK
+          /\ t' = [t EXCEPT !.wd = FALSE, !.fresh = TRUE, !.fires = @ + 1]
+          /\ hist' = [hist EXCEPT !.late = @ \/ pc["cl"] = "done"]
+          /\ pc' = [pc EXCEPT !["dg"] = "w0"]
+       \/ /\ sig.dc
+          /\ pc' = [pc EXCEPT !["dg"] = "exit"]
+          /\ UNCHANGED <<t, hist>>
+    /\ UNCHANGED <<arg, own, g, edges, h, f, c, bus, pend, closed, sig>>
+
+\* In English: "The connection of a blocked primary request is recycled
+\* (the connection manager acts on the recycle request): its close
+\* interrupts the RequestRange and the close path releases the request."
+\* Literally: "Recycle: a recycle is requested for the blocked peer y; the
+\* block and request clear and, if the batch is still on for y, it ends
+\* and y's tracked count goes down; the waiter is woken."
+Recycle ==
+    /\ f.rcy /\ f.blk # None
+    /\ LET y == f.blk
+           live == f.on /\ f.peer = y
+       IN f' = [f EXCEPT !.blk = None, !.rcy = FALSE,
+                         !.on = IF live THEN FALSE ELSE @,
+                         !.pb = IF live THEN <<>> ELSE @,
+                         !.gen = IF live THEN 0 ELSE @,
+                         !.tracked[y] = IF live THEN @ - 1 ELSE @]
+    /\ sig' = Wake(sig)
+    /\ UNCHANGED <<pc, arg, own, g, edges, h, t, c, bus, pend, closed, hist>>
+
+\* In English: "RequestRange returns its error once the connection is
+\* recycled; the caller takes BF again and retries the range on another
+\* connection, unless the queue is closed or another batch began or is
+\* scheduled meanwhile (then it returns as a bound dispatch would): the
+\* retry is a dispatch entry, and every entry checks Busy."
+\* Literally: "RqFail(p): p at "rq", no primary blocked and BF free; p
+\* takes BF; if the queue is closed, or BusyCheck and Busy, p goes to its
+\* ret, else for some peer r other than y p dispatches to r from "d0"."
+RqFail(p) ==
+    /\ pc[p] = "rq" /\ f.blk = None /\ own["BF"] = None
+    /\ own' = [own EXCEPT !["BF"] = p]
+    /\ edges' = AddE(EH(Held(p), {"BF"}))
+    /\ IF f.closed \/ (BusyCheck /\ Busy)
+       THEN /\ pc' = [pc EXCEPT ![p] = arg[p].ret]
+            /\ UNCHANGED arg
+       ELSE \E r \in Peers \ {arg[p].y} :
+              /\ arg' = [arg EXCEPT ![p].y = r]
+              /\ pc' = [pc EXCEPT ![p] = "d0"]
+    /\ UNCHANGED <<g, h, f, t, c, bus, pend, closed, sig, hist>>
 
 \* In English: "The flush handler [N10], once it holds CS and BF: start a
 \* continuation if not closed, no batch runs, none is pending and headers
@@ -1952,31 +2083,47 @@ CloseTgt ==
     /\ \/ /\ pc["cl"] = "idle" /\ CloseOn
           /\ closed' = TRUE
           /\ pc' = [pc EXCEPT !["cl"] = "t2"]
-          /\ UNCHANGED t
+          /\ sig' = IF CloseStep = "dogearly" THEN [sig EXCEPT !.dc = TRUE] ELSE sig
+          /\ UNCHANGED <<t, own>>
        \/ /\ pc["cl"] = "t2" /\ pc["cs"] = "idle" /\ pc["bf"] = "idle"
           /\ pc["sw"] = "idle"
           /\ pc' = [pc EXCEPT !["cl"] = "t3", !["cs"] = "stopped",
                               !["bf"] = "stopped", !["sw"] = "stopped"]
-          /\ UNCHANGED <<t, closed>>
+          /\ UNCHANGED <<t, closed, own, sig>>
        \/ /\ pc["cl"] = "t3"
           /\ t' = [t EXCEPT !.fl = FALSE]
           /\ pc' = [pc EXCEPT !["cl"] = "t3w"]
-          /\ UNCHANGED closed
+          /\ UNCHANGED <<closed, own, sig>>
        \/ /\ pc["cl"] = "t3w" /\ pc["iw"] = "exit"
           /\ pc' = [pc EXCEPT !["cl"] = "t4"]
-          /\ UNCHANGED <<t, closed>>
+          /\ UNCHANGED <<t, closed, own, sig>>
        \/ /\ pc["cl"] = "t4" /\ pc["fw"] = "exit"
           /\ (TakeOn => pc["tk"] = "exit")   \* the group joins the Switcher too
           /\ pc' = [pc EXCEPT !["cl"] = "t4s"]
-          /\ UNCHANGED <<t, closed>>
+          /\ UNCHANGED <<t, closed, own, sig>>
        \/ /\ pc["cl"] = "t4s" /\ own["BF"] = None
           /\ t' = IF CloseStopsTimer THEN [t EXCEPT !.wd = FALSE] ELSE t
+          /\ pc' = [pc EXCEPT !["cl"] = IF DogOn THEN "t4d" ELSE "t5"]
+          /\ UNCHANGED <<closed, own, sig>>
+       \* [Q5] cancel the watchdog goroutine, then join it. Only the
+       \* "doglocked" mutation holds BF across the join; "dognojoin" skips
+       \* it.
+       \/ /\ pc["cl"] = "t4d"
+          /\ CloseStep = "doglocked" => own["BF"] = None
+          /\ sig' = [sig EXCEPT !.dc = TRUE]
+          /\ own' = IF CloseStep = "doglocked" THEN [own EXCEPT !["BF"] = "cl"]
+                    ELSE own
+          /\ pc' = [pc EXCEPT !["cl"] = IF CloseStep = "dognojoin" THEN "t5"
+                                        ELSE "t4j"]
+          /\ UNCHANGED <<t, closed>>
+       \/ /\ pc["cl"] = "t4j" /\ pc["dg"] = "exit"
+          /\ own' = IF own["BF"] = "cl" THEN [own EXCEPT !["BF"] = None] ELSE own
           /\ pc' = [pc EXCEPT !["cl"] = "t5"]
-          /\ UNCHANGED closed
+          /\ UNCHANGED <<t, closed, sig>>
        \/ /\ pc["cl"] = "t5" /\ pc["ap"] = "exit"
           /\ pc' = [pc EXCEPT !["cl"] = "done"]
-          /\ UNCHANGED <<t, closed>>
-    /\ UNCHANGED <<arg, own, g, edges, h, f, c, bus, pend, sig, hist>>
+          /\ UNCHANGED <<t, closed, own, sig>>
+    /\ UNCHANGED <<arg, g, edges, h, f, c, bus, pend, hist>>
 
 -----------------------------------------------------------------------------
 \* Environment
@@ -2041,6 +2188,8 @@ Step(p) ==
                      \/ AcSelect \/ AcChan \/ AcCall))
     \/ (p = "cx" /\ CxRun)
     \/ (p = "tk" /\ (TkCall \/ TkWait \/ TkWake \/ TkRecheck))
+    \/ (p = "dg" /\ DgLoop)
+    \/ RqFail(p)
 
 \* In English: "Nothing left to do: every goroutine is at rest."
 \* Literally: "Quiet holds when every pc[p] is one of idle, off, loop,
@@ -2057,19 +2206,21 @@ Quiet == \A p \in Procs : \/ pc[p] \in {"idle", "off", "loop", "exit", "stopped"
 \* expires, or (only when quiet) nothing changes, so that TLC reports every
 \* other stuck state as a deadlock."
 \* Literally: "Next is: some p in Procs takes Step(p), or FireWd, or
-\* FireFl, or some x has Expire(x), or Quiet holds and vars are unchanged."
+\* FireFl, or AwCancel, or Recycle, or some x has Expire(x), or Quiet
+\* holds and vars are unchanged."
 Next ==
     \/ \E p \in Procs : Step(p)
-    \/ FireWd \/ FireFl \/ AwCancel
+    \/ FireWd \/ FireFl \/ AwCancel \/ Recycle
     \/ \E x \in Peers : Expire(x)
     \/ (Quiet /\ UNCHANGED vars)
 
-\* In English: "Weak fairness for each goroutine and each timer."
+\* In English: "Weak fairness for each goroutine, each timer and the
+\* connection recycle."
 \* (WF_v(A): if A stays enabled it eventually happens.)
 \* Literally: "Fairness is the conjunction over p in Procs of WF_vars of
-\* Step(p), with WF_vars(FireWd) and WF_vars(FireFl)."
+\* Step(p), with WF_vars(FireWd), WF_vars(FireFl) and WF_vars(Recycle)."
 Fairness == /\ \A p \in Procs : WF_vars(Step(p))
-            /\ WF_vars(FireWd) /\ WF_vars(FireFl)
+            /\ WF_vars(FireWd) /\ WF_vars(FireFl) /\ WF_vars(Recycle)
 
 \* In English: "The safety and the liveness specifications."
 \* Literally: "Spec is Init and always [Next]_vars; LiveSpec is Spec and
@@ -2170,7 +2321,8 @@ LockOrder ==
     THEN \A e \in edges : e[1] \notin Leaves /\ Rank(e[1]) < Rank(e[2])
     ELSE \A e \in TC(edges) : e[1] # e[2]
 
-\* In English: "No timer fires after Close has returned."
+\* In English: "No timer fires after Close has returned, and the watchdog
+\* goroutine [Q5] neither sees a deadline nor runs the handler then."
 \* Literally: "NoTimerAfterClose: hist.late is FALSE."
 NoTimerAfterClose == ~hist.late
 

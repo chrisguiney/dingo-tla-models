@@ -153,7 +153,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `Reserve` | `"none"` (today and the pure refactor); `"restart"`: a fork restart defers to a pending continuation (probe); `"full"`: also a dispatch waiting for its drain is a reservation `Busy` counts (the F-N6 fix) |
 | `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
 | `Fork` | Intake: `"none"` (a goroutine per finished fork candidate, today); `"pull"`: `fetch.TakeCandidate` and one `fork.Switcher` (M5); `"overwrite"`, `"twotakers"`, `"guardnogen"`: mutations of `"pull"` (see "Fork hand-off as a pull") |
-| `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation; `"take"`: `"locked"` with the Switcher's loop parked in `TakeCandidate`, woken by the closing step; `"takenowake"`: mutation |
+| `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation; `"take"`: `"locked"` with the Switcher's loop parked in `TakeCandidate`, woken by the closing step; `"takenowake"`: mutation; `"dog"`, `"dogblock"` and the mutations `"doglocked"`, `"dognojoin"`, `"doginline"`, `"dogearly"`, plus the contrast `"loopblock"`: see "Watchdog goroutine" |
 | `Await` | target: `"none"` (no AwaitBatchEnd caller); `"end"`, `"idle"`, `"unlocked"`: the condition-variable wait and where it is woken (see "Fetch queue API"); `"<caller>-<wait>"`: the capacity waits as caller loops (see "Fork concurrency and the capacity waits") |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
@@ -171,7 +171,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `ResyncNotUnderIntake`, `ResyncAttached` | the LocalLedgerRollback resync is not published under CS; the resync subscriber is never detached (F-C1) |
 | `OwnerReadOrdered` | every pipeline-owner read is ordered with its writers by BF (F-C2) |
 | `LockOrder` | current: the order graph is acyclic; target: every pair goes outward-in by `Rank` and no leaf wraps another lock |
-| `NoTimerAfterClose`, `CloseJoins`, `ContJoined` | no timer fires after Close returns; Close joins every ledger-owned goroutine; no continuation runs after Close |
+| `NoTimerAfterClose`, `CloseJoins`, `ContJoined` | no timer fires after Close returns, and the watchdog goroutine neither sees a deadline nor runs the handler then; Close joins every ledger-owned goroutine; no continuation runs after Close |
 | `ObsRefines` | each step changes the observables (headers sent, last handled index per peer and kind, chain, resync publications) only as `ObsNext` allows; both modes refine it |
 | `NoBeginAfterClosed` | no batch begins after the queue's closing step set closed |
 | `NoLostWakeup` | an AwaitBatchEnd waiter is never parked, with BF free and no broadcast pending, while the batch is idle, the queue is closed or its cancelled context's callback has run |
@@ -1574,3 +1574,165 @@ neither config sets.
 | `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkCandidates) | none: witnesses that base has these behaviours | |
 | `CallerWakes` (Net) | `AwaitBatchEnd(ctx, seen)`: `check.Held(&q.mu)` where `ends` is incremented, before `Broadcast` | `TestAwaitBatchEndSeenAfterInterveningBatch` (mirrors `TargetAwaitCapCallDelayBug`: read `seen`, end a batch and begin another, the call returns at once) |
 | `NoSpin` (Net) | none | `TestAwaitBatchEndSeenWaitsWhileIdle` (mirrors `TargetAwaitHzCallBug`: idle batch, current `seen`: blocks until a batch end or ctx) |
+
+## Watchdog goroutine (M-DOG)
+
+Models the block-fetch watchdog as one goroutine owned by `fetch.Queue`
+instead of a `time.AfterFunc` callback run through `Workers.Run`
+(refactor head 098e92ccc, `chainsync.go` 10183-10196,
+`internal/fetch/internal/watchdog`). `Queue.Close` keeps its duties
+(closed flag, wake a parked `TakeCandidate`, drop untaken candidates) and
+also cancels the goroutine and joins it outside the fetch lock. New
+behaviour is behind new values of `CloseStep` (Net); every earlier config
+keeps its value and its exact counts.
+
+### What the model adds
+
+1. **The watchdog goroutine `dg`** (`CloseStep` in `DogVals`, each one
+   `"take"` plus `dg`). `DgLoop` is its wait: the armed deadline passes
+   (the generation it read is current, so it goes on to the handler at
+   `"w0"`) or its context is cancelled and it exits; both may be ready
+   at once and either is taken. `WdRun("dg")` is the handler in one BF
+   hold with the generation check (`t.fresh`). `FireWd` is off in these
+   modes: nothing else fires.
+2. **A primary `RequestRange` that blocks** (`"dogblock"`, and the
+   mutations below that need it). `DBegin` may (once) leave the request
+   blocked outside BF (`f.blk`, the dispatcher at `"rq"`) with the
+   watchdog already armed, as `armBlockfetchTimeoutLocked` does before the
+   request leaves the lock. The handler finds `Batch.Primary.Gen() != 0`
+   and does what `handleBlockfetchTimeoutLocked` (10336-10380) does:
+   strike, request a recycle of the connection (`f.rcy`) and return,
+   without re-arming (an event bus is configured). `Recycle` is the
+   connection manager closing the connection: the request is released and
+   `RequestRange` returns its error. `RqFail` is the caller retrying on
+   another connection, or returning if the queue is closed. A blocked
+   primary may fire regardless of `MaxTimeouts` (`FireOK`): a real timer
+   always fires, and the bound must not be what starves a blocked call.
+3. **The retry is handed to the fetch worker.** Today's unblocked branch
+   tears down and retries the range with `startQueuedBlockfetchOnLocked`,
+   which releases the lock and calls `RequestRange` on the handler's
+   goroutine. One long-lived goroutine cannot do that: if the retry
+   blocks, nothing is left to time it out (`TargetDogInlineBug`). In
+   `"dog"` the handler tears down and schedules a continuation (the
+   continuation flag and signal), which the fetch worker dispatches. Once
+   the queue is closed the handler does no teardown or retry, but a
+   blocked primary's recycle still runs: it starts nothing, and it is
+   what lets a blocked header path or continuation return.
+4. **Close cancels and joins `dg`** (`CloseTgt` `"t4d"`, `"t4j"`), after
+   the subscribers have stopped and the fetch worker and Switcher have
+   been joined, outside BF, then the apply loop; the DB closes after
+   Close returns (not modelled). `NoTimerAfterClose` now also records a
+   deadline seen or a handler run by `dg` after Close returns.
+
+Mutations: `"doglocked"` takes BF at the cancel and holds it across the
+join; `"dognojoin"` cancels without joining; `"doginline"` keeps today's
+inline retry; `"dogearly"` cancels `dg` together with the ledger's own
+cancellation, before the subscribers drain (where `Queue.Close` is called
+today, `state.go` 3392, after `Dog.Stop` at 3387). `"loopblock"` is the
+contrast for the pull-loop design (DESIGN-fetch-queue.md 28.5, "Next
+selects on the watchdog timer"): `"take"` with blocking, the watchdog
+handled by the fetch worker itself.
+
+Drift, each deliberate:
+
+| Code | Model | Why |
+| --- | --- | --- |
+| the retry excludes the timed-out and shadow connections and falls back once (10441-10560) | the continuation picks any peer; `RqFail` any other peer | which peer is this model's subject only as "another one"; `blockfetch-client` owns selection |
+| recycle is an event published after the unlock, acted on by the connection manager | `f.rcy`, then the environment step `Recycle` | publication order is `NoPublishUnderLock`'s subject; the recycle itself is outside the ledger |
+| a failed `RequestRange` goes through the caller's failure path (resync, fallback) | `RqFail` retries on another peer or returns | one blocking call per behaviour; the failure paths are not this model's subject |
+| `Dog.Stop` under the fetch lock at Close (3387) | `CloseStopsTimer` at `"t4s"`, after the joins | kept as it was; `"dogearly"` shows what the earlier position costs once a goroutine, not a callback, does the recycle |
+
+### Results
+
+TLC 2.19 through `heavy-run`, on a scratch copy of the spec directory;
+Bug configs with `-workers 1` (shortest traces, each read).
+
+| Config | Result | Distinct states | Depth | Time | Workers |
+| --- | --- | --- | --- | --- | --- |
+| `LedgerStateNetTargetDog.cfg` | passes | 13,300,504 | 88 | 04min 01s | 4 |
+| `LedgerStateNetTargetDogBlock.cfg` | passes | 5,795,412 | 82 | 01min 38s | 4 |
+| `LedgerStateNetLiveTargetDog.cfg` | passes `CloseReturns` | 4,974,118 | 76 | 09min 36s | 4 |
+| `LedgerStateNetLiveTargetDogBlock.cfg` | passes `AllFetched`, `RequestsClear` | 620,585 | 71 | 01min 20s | 4 |
+| `LedgerStateNetTargetDogLockedBug.cfg` | **fails**: deadlock | 125,821 | 27 | 06s | 1 |
+| `LedgerStateNetTargetDogNoJoinBug.cfg` | **fails** `NoTimerAfterClose` | 163,922 | 28 | 08s | 1 |
+| `LedgerStateNetTargetDogInlineBug.cfg` | **fails**: deadlock | 24,900 | 29 | 01s | 1 |
+| `LedgerStateNetTargetDogEarlyBug.cfg` | **fails**: deadlock | 15,421 | 19 | 01s | 1 |
+| `LedgerStateNetTargetLoopBlockBug.cfg` | **fails**: deadlock | 22,804 | 28 | 01s | 1 |
+
+`TargetDogBlock` with the apply loop was stopped past 20M distinct
+states, still growing; the apply loop reads nothing the blocking adds.
+The first `TargetDogBlock` failed `OneLiveRequest`: the retry after a
+recycle began a batch over one a header path had started meanwhile. The
+retry is a dispatch entry, so `RqFail` now checks `Busy` as every entry
+does (not read in the code's failure path; recorded as drift).
+
+Earlier configs, `-workers 1`, before (HEAD 9f5a3c5) and after this
+change: every verdict and count is the same.
+
+| Config | Before | After |
+| --- | --- | --- |
+| `LedgerStateNetCurrentClose.cfg` | passes, 273,590 / 59 | passes, 273,590 / 59 |
+| `LedgerStateNetTargetClose.cfg` | passes, 2,941,689 / 81 | passes, 2,941,689 / 81 |
+| `LedgerStateNetTargetCloseStep.cfg` | passes, 3,916,351 / 82 | passes, 3,916,351 / 82 |
+| `LedgerStateNetTargetTake.cfg` | passes, 1,442,519 / 77 | passes, 1,442,519 / 77 |
+| `LedgerStateNetLiveTargetClose.cfg` | passes, 1,020,504 / 69 | passes, 1,020,504 / 69 |
+| `LedgerStateNetTargetCloseStepBug.cfg` | fails `NoBeginAfterClosed`, 942 / 14 | the same |
+| `LedgerStateNetTargetTakeAfterCloseBug.cfg` | fails `CloseWakesTake`, 128 / 6 | the same |
+| `LedgerStateNetTargetTimerBug.cfg` | fails `NoTimerAfterClose`, 15,782 / 24 | the same |
+| `LedgerStateNetCurrentLateTimerBug.cfg` | fails `NoTimerAfterClose`, 5,287 / 20 | the same |
+| `LedgerStateNetCurrentJoinBug.cfg` | fails `CloseJoins`, 339 / 13 | the same |
+
+The other earlier configs were not re-run: each new step is gated on a
+`CloseStep` value no earlier config sets, or on a primary being blocked,
+which only those values allow; the new record fields are constant there.
+
+Traces (each read):
+
+- `TargetDogNoJoinBug`: a header path begins a batch; the watchdog fires
+  and `dg` waits for BF; Close runs to the end, cancelling `dg` without
+  joining it; `dg` then runs the handler.
+- `TargetDogLockedBug`: `dg` has seen the deadline and waits for BF at
+  `"w0"`; Close takes BF and waits for `dg` to exit. Neither moves.
+- `TargetDogInlineBug`: a batch times out; `dg` retries the range itself
+  and that `RequestRange` blocks with the new watchdog armed; `dg` is the
+  only goroutine that can see that deadline. Nothing recycles the
+  connection.
+- `TargetDogEarlyBug`: a header path blocks in `RequestRange` holding the
+  intake lock; Close cancels `dg`, which exits; Close then waits for the
+  chain-sync subscriber to go idle, which needs the recycle that only
+  `dg` would have requested.
+- `TargetLoopBlockBug`: a continuation on the fetch worker blocks in
+  `RequestRange`; its watchdog fires and signals the fetch worker, the
+  one goroutine that cannot take the signal.
+
+### Findings
+
+1. **The watchdog cannot be a case of the fetch loop**
+   (`TargetLoopBlockBug`). A continuation dispatches on the loop's own
+   goroutine, and only the timeout handler can unblock its
+   `RequestRange`. DESIGN-fetch-queue.md 28.5 ("Next selects on ... the
+   watchdog timer") has this defect; so does every earlier target config,
+   which never let `RequestRange` block.
+2. **The handler must not call `RequestRange`** (`TargetDogInlineBug`).
+   Today a re-armed watchdog fires on a new `AfterFunc` goroutine, so an
+   inline retry that blocks is still timed out. With one goroutine the
+   retry has to go to the continuation path.
+3. **The watchdog must outlive every goroutine that can block in
+   `RequestRange`** (`TargetDogEarlyBug`): the chain-sync and block-fetch
+   subscribers, the continuations and the fork loop. `Queue.Close` at
+   `state.go` 3392 runs before all of them are joined (3531-3538 and the
+   unsubscribes after). Waking `TakeCandidate` must happen before the
+   fork loop's join, and cancelling the watchdog after it, so one call
+   cannot do both at one position. The refactor branch's `Dog.Stop` at
+   3387 already has this cost today: a header path blocked in
+   `RequestRange` at Close is never recycled (base never stopped the
+   watchdog, F-N2, so it was).
+4. **Joining outside the fetch lock is required** (`TargetDogLockedBug`).
+
+### Invariants, runtime checks and Go tests
+
+| Invariant (spec) | Runtime check | Go test |
+| --- | --- | --- |
+| `NoTimerAfterClose`, `CloseJoins` (Net) | the goroutine's exit is the join point; `check.Post` in Close that the join returned | `TestQueueCloseJoinsWatchdog` (a handler waiting for the lock when Close starts: Close returns only after it, and no handler runs after) |
+| deadlock (`TargetDogLockedBug`) | a debug-build assertion that the caller does not hold the fetch lock before the join | the test above, with Close called while another goroutine holds the lock and releases it |
+| progress with a blocked `RequestRange` (`TargetDogBlock`, `LiveTargetDogBlock`) | none | `TestWatchdogRecyclesBlockedContinuation` (a `RequestRange` stub that blocks until its connection is recycled, called from a continuation: the recycle is requested and the range completes elsewhere); the same from the header path |

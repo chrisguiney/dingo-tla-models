@@ -213,6 +213,21 @@ Plain-language definitions, with a Go comparison where one helps.
   `Next` returns an error once `ctx` is cancelled, which ends the loop. See
   `specs/ledgerstate-hdr` (`HdrEra`, `Mode = "pull"`).
 
+**Watchdog goroutine** (Dingo design term)
+: The block-fetch timeout as one long-lived goroutine owned by the fetch
+  queue, instead of a `time.AfterFunc` callback per arm. It waits until the
+  armed deadline passes, the deadline is re-armed or its context is
+  cancelled, then runs the timeout handler under the fetch lock. The queue's
+  `Close` cancels it and joins it after releasing the fetch lock: the handler
+  may be waiting for that lock, so joining while holding it never returns.
+  See `specs/ledgerstate-net` (`CloseStep = "dog"`).
+
+**Connection recycle** (Dingo term)
+: Asking the connection manager to close and reopen a peer connection
+  (`ConnectionRecycleRequestedEvent`). The block-fetch timeout uses it on a
+  range request still blocked in `RequestRange`: closing the connection is
+  the only thing that makes that call return.
+
 **Writer preference** (Go term)
 : Once a goroutine has called `Lock` on a `sync.RWMutex`, new `RLock` calls
   wait until that writer has had its turn. Two goroutines that each hold a
