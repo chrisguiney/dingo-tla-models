@@ -144,6 +144,8 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `CloseStopsTimer` | target: `fetch.Queue.Close` stops the watchdog |
 | `LsStay` | reader functions ("mithril", "audit", "switch", "recover") left on `ls.RLock` in a target |
 | `ResyncInline` | the peer rollback publishes LocalLedgerRollback inline under CS and RB (today, and the pure-refactor target) |
+| `ReconcileFrom` | where an over-k reconcile starts (F-C1's second route): `"hdr"`, fork resolution on the header path (`MismatchDeep`); `"rb"`, a peer rollback refused as too deep (`CsRollbackDeep`); `{}` in every earlier config |
+| `ReconcileInline` | the reconcile publishes LocalLedgerRollback inline under CS and RB (`RcPub`; today); FALSE queues it on `pendingPublishes` |
 | `Detach` | a publisher blocked by a subscriber that waits for the publisher's own lock times out and detaches it (the bus's policy); FALSE waits forever |
 | `OwnerReadUnderFetch` | the replay reads the pipeline owner under BF (target) |
 | `MaxSwitch` | chain-switch events |
@@ -474,6 +476,21 @@ every verdict is unchanged.
 | `LedgerStateIntakeTargetOrder.cfg` | passes | 12 | 9 | 00s |
 | `LedgerStateIntakeCurrentSites.cfg` | passes | 10,179,388 | 30 | 46s |
 
+F-C1's second route (2026-12-01, `-workers 1` for Bug configs, 8 otherwise).
+Adding `ReconcileFrom = {}` and `ReconcileInline = TRUE` to every earlier
+config leaves its count unchanged (`CurrentResyncUnderLockBug` 34,528,
+`CurrentResyncDeadlockBug` 75,811, `TargetResyncInlineBug` 3,773 at one
+worker; `TargetResyncQueued` 50,545; `Current` 931,139; before and after).
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateNetCurrentReconcileHdrBug.cfg` | **fails** `ResyncAttached` | 573 | 20 | 1s |
+| `LedgerStateNetCurrentReconcileHdrDeadlockBug.cfg` | **fails**: deadlock | 715 | 21 | 1s |
+| `LedgerStateNetCurrentReconcileRbBug.cfg` | **fails** `ResyncAttached` | 9,625 | 30 | 1s |
+| `LedgerStateNetCurrentReconcileQueued.cfg` | passes | 325,815 | 95 | 6s |
+| `LedgerStateNetTargetReconcileInlineBug.cfg` | **fails** `ResyncAttached` | 1,807 | 32 | 1s |
+| `LedgerStateNetTargetReconcileQueued.cfg` | passes | 53,965 | 82 | 1s |
+
 ### Coverage
 
 | Property | Configs |
@@ -531,6 +548,22 @@ loop at `a4`).
   Kept by the pure refactor (`TargetResyncInlineBug`); queuing it on
   `pendingPublishes` passes (`TargetResyncQueued`). Needs 1024 resyncs queued
   behind one held CS in the code (`BusCap = 0` stands for that).
+- **F-C1, second route: reproduced.** `reconcilePrimaryChainTipWithLedgerTip`
+  (`state.go` 12304 at 88c6bfcca) publishes the same LocalLedgerRollback
+  inline (12448, 12710) inside `withRollbackBoundary`, reached with CS held
+  from a peer rollback refused as deeper than k (`chainsync.go` 3421) and
+  from fork resolution deeper than k on the header path
+  (`tryResolveForkPinned` 6310, which has released the generation pin and
+  BF). With the peer rollback's publish already queued (`ResyncInline =
+  FALSE`), `CurrentReconcileHdrBug` (20 states deep) and
+  `CurrentReconcileRbBug` still fail `ResyncAttached`, and
+  `CurrentReconcileHdrDeadlockBug` deadlocks: queuing only the first route
+  does not fix the second. Queuing both passes (`CurrentReconcileQueued`,
+  `TargetReconcileQueued`). Drift: whether the chain and the ledger diverged
+  is not modelled, so every reconcile publishes, and it changes no chain or
+  ledger state; the reconcile ends the handler (a replay's remaining
+  buffered headers are not handled); `withDestructiveDatabaseTransition`,
+  held across the publish too, is not modelled.
 - **F-C2 pipeline-conn-race: reproduced.** `CurrentPipelineRaceBug` fails
   `OwnerReadOrdered`: the replay goroutine reads `headerPipelineConnId`
   (3406) holding only CS while BatchDone, holding BF, clears it (2303). A

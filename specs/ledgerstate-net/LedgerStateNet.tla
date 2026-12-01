@@ -170,6 +170,11 @@ CONSTANTS
     MaxApply,             \* chunk commits the apply loop may make in all
     LsStay,               \* ls-read functions a target fix leaves on ls.RLock
     ResyncInline,         \* the peer rollback publishes its resync inline
+    ReconcileFrom,        \* where an over-K reconcile can start: a subset
+                          \* of {"hdr" (fork resolution on the header
+                          \* path), "rb" (a peer rollback refused as too
+                          \* deep)}; {} as in every earlier config
+    ReconcileInline,      \* the reconcile publishes its resync inline
     Detach,               \* a publisher stalled on a full buffer detaches
     OwnerReadUnderFetch,  \* the replay reads the pipeline owner under BF
     MaxSwitch,            \* chain-switch events the selector may publish
@@ -941,6 +946,70 @@ RbPub(p) ==
                  /\ UNCHANGED hist
        ELSE /\ pc' = [pc EXCEPT ![p] = "fin"]
             /\ UNCHANGED <<pend, hist>>
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, closed, sig>>
+
+\* F-C1's second route. reconcileLivePrimaryChainLedgerDivergence
+\* (state.go 12767 at 88c6bfcca; 13235 on main 25cf8b57e) runs
+\* reconcilePrimaryChainTipWithLedgerTip under withRollbackBoundary (RB),
+\* which publishes LocalLedgerRollback inline (12448, 12710; main 12916,
+\* 13178) before RB is released. Two callers hold CS: a peer rollback
+\* refused as deeper than k (handleEventChainsyncRollback, chainsync.go
+\* 3421; main 3932) and fork resolution deeper than k on the header path
+\* (tryResolveForkPinned 6310 from handleEventChainsyncBlockHeaderWithPending
+\* 4805; main 6879 from 5346), which has released the generation pin
+\* (6285-6289; main 6858) and the fetch lock (fetch.Do around
+\* clearQueuedHeaders) first. Whether the ledger and the primary chain
+\* diverged is not modelled: every reconcile publishes (drift).
+
+\* In English: "A peer rollback the chain refuses as deeper than k: the
+\* subscriber takes CS (as CsRollback does), nothing on the chain changes,
+\* and the handler goes on to reconcile."
+\* Literally: "CsRollbackDeep(x): "rb" in ReconcileFrom, cs idle, a
+\* rollback left, the chain non-empty and CS free; cs records x, takes CS
+\* and goes to "vr"."
+CsRollbackDeep(x) ==
+    /\ "rb" \in ReconcileFrom
+    /\ pc["cs"] = "idle" /\ h.rb < MaxRollbacks /\ Len(c.chain) >= 1
+    /\ own["CS"] = None
+    /\ h' = [h EXCEPT !.rb = @ + 1]
+    /\ arg' = [arg EXCEPT !["cs"] = [NoArg EXCEPT !.x = x]]
+    /\ own' = [own EXCEPT !["CS"] = "cs"]
+    /\ pc' = [pc EXCEPT !["cs"] = "vr"]
+    /\ UNCHANGED <<g, edges, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "A header that does not fit, resolved as a fork deeper than
+\* k: under BF the queue and owner are cleared, the header is handled, the
+\* pin is released, and the handler goes on to reconcile instead of
+\* requesting a resync."
+\* Literally: "MismatchDeep(p): "hdr" in ReconcileFrom, pc[p] = "hm" and
+\* BF free; the queue and owner are cleared, the header handled, p leaves
+\* G's readers, the pair for BF is recorded and p goes to "vr"."
+MismatchDeep(p) ==
+    /\ "hdr" \in ReconcileFrom
+    /\ pc[p] = "hm" /\ own["BF"] = None
+    /\ LET hd == Handle(h, hist, arg[p].x, arg[p].k, arg[p].i)
+       IN /\ h' = [hd[1] EXCEPT !.hq = <<>>, !.owner = None]
+          /\ hist' = hd[2]
+    /\ g' = [g EXCEPT !.r = @ \ {p}]
+    /\ edges' = AddE(EH(Held(p), {"BF"}))
+    /\ pc' = [pc EXCEPT ![p] = "vr"]
+    /\ UNCHANGED <<arg, own, f, t, c, bus, pend, closed, sig>>
+
+\* In English: "With RB taken, the reconcile publishes LocalLedgerRollback:
+\* inline with CS and RB held today, or, with ReconcileInline = FALSE (a
+\* fix), queued on pendingPublishes and published after the unlock."
+\* Literally: "RcPub(p): pc[p] = "vp". With ReconcileInline "L" is put
+\* first in pend[p], resyncLocked is recorded and p goes to "pubL";
+\* otherwise "L" is appended to pend[p] and p goes to "fin"."
+RcPub(p) ==
+    /\ pc[p] = "vp"
+    /\ IF ReconcileInline
+       THEN /\ pend' = [pend EXCEPT ![p] = <<"L">> \o @]
+            /\ hist' = [hist EXCEPT !.resyncLocked = TRUE]
+            /\ pc' = [pc EXCEPT ![p] = "pubL"]
+       ELSE /\ pend' = [pend EXCEPT ![p] = Append(@, "L")]
+            /\ pc' = [pc EXCEPT ![p] = "fin"]
+            /\ UNCHANGED hist
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, closed, sig>>
 
 -----------------------------------------------------------------------------
@@ -2297,6 +2366,7 @@ Step(p) ==
     \/ Acquire(p, "GA", "rg", "r1") \/ RbPub(p)
     \/ Acquire(p, "BF", "r1", "r2")
     \/ Acquire(p, "W", "r2", "r3") \/ RbChain(p) \/ RbQueue(p)
+    \/ MismatchDeep(p) \/ Acquire(p, "RB", "vr", "vp") \/ RcPub(p)
     \/ DBegin(p) \/ DBind(p) \/ DWait(p) \/ DWake(p) \/ DTimeout(p)
     \/ HdrRestart(p)
     \/ ContSpawn(p) \/ ContRun(p)
@@ -2305,7 +2375,8 @@ Step(p) ==
     \/ FlRun(p)
     \/ RpStart(p)
     \/ Finish(p) \/ Publish(p) \/ PublishLocked(p) \/ DetachPub(p)
-    \/ (p = "cs" /\ \E x \in Peers : CsHeader(x) \/ CsRollback(x))
+    \/ (p = "cs" /\ \E x \in Peers : CsHeader(x) \/ CsRollback(x)
+                                    \/ CsRollbackDeep(x))
     \/ (p = "bf" /\ BfStep)
     \/ (p = "rs" /\ RsStep)
     \/ (p = "sw" /\ SwStep)
