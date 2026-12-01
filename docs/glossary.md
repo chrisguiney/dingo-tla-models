@@ -206,6 +206,13 @@ Plain-language definitions, with a Go comparison where one helps.
   timeout, for good; Block keeps the publisher waiting until the subscriber
   drains, unsubscribes or the bus stops. See `specs/event-bus`.
 
+**Pull loop, `Next(ctx)`** (Dingo design term)
+: A background job written as a method that waits for one unit of work and
+  returns it (`Next(ctx)`), called in a loop by a goroutine its caller owns
+  and joins. Requests go into a pending slot under the component's own lock;
+  `Next` returns an error once `ctx` is cancelled, which ends the loop. See
+  `specs/ledgerstate-hdr` (`HdrEra`, `Mode = "pull"`).
+
 **Writer preference** (Go term)
 : Once a goroutine has called `Lock` on a `sync.RWMutex`, new `RLock` calls
   wait until that writer has had its turn. Two goroutines that each hold a

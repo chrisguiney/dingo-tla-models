@@ -77,7 +77,7 @@ joined by Close (3839-3841). The stability goroutine (11750) is in no group.
 | --- | --- | --- |
 | `HdrLocks` | paths of the owners against `ls`, fence, writer, intake, gather, fetch; deadlock search | `Current`, `Target` (three threads); Bug: `TargetEraBookFirst`, `TargetNbUnderLs`, `CurrentVerifyUnderPin`, `CurrentMithrilBf`, `TargetMithrilBf`; `TargetVerifyUnderPin` passes |
 | `HdrMarkers` | deferred markers: admission, bound, apply, AfterCommit delete, crash, rollback | `HdrMarkers`; Bug: `DeleteBeforeCommit`, `DelBeforeFloor`, `ResidualPin`, `NoRestore` |
-| `HdrEra` | trigger evaluation goroutines, generation, Close | `Current`, `Target`, `CurrentLive`, `TargetLive`; Bug: `CurrentHfiAfterClose`, `CurrentStaleCommit`, `TargetStaleCommit`, `TargetCloseHoldsLs`, `TargetJoinBeforeCancel`, `TargetNoRerun` |
+| `HdrEra` | trigger evaluation goroutines, generation, Close; `Mode = "pull"`: the P5 scans as standing `Next(ctx)` loops | `Current`, `Target`, `TargetPull`, `CurrentLive`, `TargetLive`, `TargetPullLive`; Bug: `CurrentHfiAfterClose`, `CurrentStaleCommit`, `TargetStaleCommit`, `TargetCloseHoldsLs`, `TargetJoinBeforeCancel`, `TargetNoRerun`, `TargetPullNoRerun`, `TargetPullNoWake` |
 | `HdrNonce` | tip nonce and epoch cache writers, the two-store publication, the rollback heal | `Current`, `Target`, `TargetAtomic`, `TargetGuarded`; Bug: `CurrentGapWindow`, `CurrentTornRead`, `CurrentEagerStale`, `TargetEagerStale`, `TargetNoHeal`, `TargetRestoreEarly`, `TargetRolloverNoCache` |
 | `HdrNonceReady` | the `nextNonceReadyEpoch` gate: slot-tick Load/read/Store against the rollback's reset and publish, and the leader schedule consumer | `Current`, `Locked`, `Keyed`; Bug: `CurrentGate`, `CurrentSchedule`, `CurrentStaleEvent`, `CurrentBelowCutoff`, `CasGate`, `KeyedStaleEvent`, `KeyedBelowCutoff` |
 
@@ -110,7 +110,12 @@ block. Fails in the code (the documented residual, `ResidualPin`).
 (`HdrEra`): a result computed before a rollback is never committed after it;
 after Close returns no evaluation reads the database; no evaluation goroutine
 outlives Close; a request that arrives during a flight is evaluated; every
-started evaluation finishes.
+started evaluation finishes. `RequestServed` (`Mode = "pull"`): the version
+loop never parks in `Next` with an empty slot while a request made before the
+transition became Known is still untaken. *Literally:* a ghost `pvOwed` is set
+by every request and cleared when `Next` takes a snapshot or the commit makes
+the transition Known; it is FALSE whenever the loop is in `Next` with no
+pending request and the transition is not Known.
 
 `GateFresh`, `ScheduleFresh`, `NoStaleEvent`, `NoEventBelowCutoff`, `NoStaleSchedule`
 (`HdrNonceReady`): once the rollback and the replay are done and a tick has run
@@ -135,7 +140,7 @@ and `EagerFresh` fail in the code.
 
 `Mode`, `Mut`; `HdrLocks`: `Threads`, `Runs`; `HdrMarkers`: `NB` blocks,
 `Limit` (marker cap), `MaxAdm`, `MaxCrash`, `MaxRb`; `HdrEra`: `MaxSites`,
-`MaxEpoch`, `CloseOn`, `JobNever`; `HdrNonce`: `NT` tips, `EL` tips per epoch,
+`MaxEpoch`, `CloseOn`, `JobNever` (`Mode` may be `"pull"`); `HdrNonce`: `NT` tips, `EL` tips per epoch,
 `MaxEp`, `MaxRb`, `Gap` (a rollback may leave the nonce empty),
 `UnpairedOn`, `Atomic`, `EagerGuard`; `HdrNonceReady`: `Mode`, `RestoreOn`,
 `MaxTicks`.
@@ -158,6 +163,16 @@ and `EagerFresh` fail in the code.
    target joins both in `era.Book.Close`, which must run after `publishCtx` is
    cancelled (`TargetJoinBeforeCancelBug`) and must not hold `ls`
    (`TargetCloseHoldsLsBug`).
+   The pull shape (`Mode = "pull"`, DESIGN-header 4.3 and 7.2) keeps every
+   property: a request fills a one-slot pending request, the loop takes it in
+   `Next`, the publisher commits under the generation guard and `Settle`
+   promotes a request that arrived during the flight (`TargetPull`,
+   `TargetPullLive`). `RequestServed` fails when a request during a flight is
+   dropped (`TargetPullNoRerun`). A `Next` that waits only for a request and
+   not for `ctx.Done()` (`TargetPullNoWake`) does not let Close return with a
+   live loop: `g.Wait()` blocks for ever with both loops parked in `Next`, so
+   the failure is a deadlock at the join, not a `CloseJoined` violation (no
+   join that waits can return early).
 3. **Markers.** The move must keep: floor persisted before any row delete; row
    delete in `AfterCommit` only; re-test and restore after a delete.
 4. **Nonce.** The rollback publishes the new tip with an empty nonce and repairs
