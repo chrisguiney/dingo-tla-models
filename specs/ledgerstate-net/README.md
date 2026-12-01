@@ -2082,7 +2082,7 @@ FALSE` (the claim context replaces the stall goroutine's lapse wake),
 | #4 `KeepUnbound` | as before (`Drop` keeps an unbound batch request's deadline in `zom`; `DgRun` recycles) | `TargetReleasedBlock`, `LiveTargetReleasedBlock` pass; `*ReleasedBlockBug` still fail |
 | #5 narrow candidate recycle | the deadline armed at `QBegin`; `XEff` recycles only an unbound request. `CandidateTimeoutNeverRecycles` is replaced by `CandidateTimeoutSparesBound` (as implemented) and `CandidateTimeoutSparesReturned` (as worded) | `TargetCandBlock`, `LiveTargetCandBlock` pass (with `CandCloseRecycle`); `CandidateRecycleBug` (`"always"`) fails `SparesBound`; `TargetCandReturnedBug` fails `SparesReturned`; `TargetCandCloseBug` deadlocks; `TargetCandBlockBug` (base's arming) still deadlocks |
 | #8 `peer.Fence` | not modelled: the fence is not in this model (drift table), and splitting one leaf into two with disjoint state adds no interleaving; its one writer is the pump's stall handler under the pump lock | none |
-| #10, #11 refusals | `Gated` refuses a direct start once sealed; `InReplace` refuses (goes home) once sealed. `Reset` and `Forget` still run. `NoBeginAfterClosed`, `NoInstallAfterSealed` | target pass configs hold both; `BaseBeginAfterCloseBug` (F-C9) and `BaseInstallAfterCloseBug` fail them (expected differences); `TargetDirectStartBug`, `TargetInstallAfterSealBug` (`SealRefuses = FALSE`) fail them |
+| #10, #11 refusals | `Gated` refuses a direct start once sealed; `InReplace` refuses (goes home) once sealed. `Reset` and `Forget` still run. `NoBeginAfterClosed`, `NoInstallAfterSealed` | target pass configs hold both; `BaseBeginAfterCloseBug` (F-C9) and `BaseInstallAfterCloseBug` fail them (expected differences); `TargetDirectStartBug`, `TargetInstallAfterSealBug` (`SealRefuses = FALSE`) fail them. Install's refusal and `NoInstallAfterSealed` are superseded by 35.21 (see "Fork switch at shutdown") |
 | #10 `Switch` refuses | not in Spec A (no switch); in Net the switch's only begin, the replay, is already gated by `closed`, set in the seal's step with `"split"`, and no property reads the handoff after Close. Net unchanged | none |
 | #10 `Close` returns the drain-timeout error | the model has no drain timeout | none |
 
@@ -2252,3 +2252,62 @@ invariants, which it fails) `TargetReleasedBlock` gives 2,978,416 / 72.
    finishes (`SealAfterSwitch`), or Install does not refuse a switch that
    passed the check. With 35.20 #4's deadline, a Close that stops waiting
    reopens it; not modelled.
+
+### Fork switch at shutdown (DESIGN-fetch-queue.md 35.21)
+
+35.21 replaces the correction above. Close stores `closed` under
+`rollbackMutex`, which a switch holds from its check through its
+rollback, and Install no longer refuses after Seal.
+
+- `InCheck` now runs for `"check"` as well as `"split"`; both refuse a
+  switch whose check sees `closed`. `RollbackHeld` (intake at `"ir"`,
+  between the check and the rollback) is the lock: with `"check"`,
+  Close's first step waits while it is held. `"split"` is the same check
+  without that wait (Close stores `closed` under base's `closeMu`).
+- `SealAfterSwitch` is removed. `InstallRefuses` (new, mutation only)
+  makes Install refuse once sealed; `SealRefuses` now covers only the
+  direct start (35.16 #11).
+- `NoInstallAfterSealed` is renamed `NoInstallAfterClosedCheck`: no
+  switch whose check ran after Close started reaches Install. An install
+  after Seal by a switch checked before Close is allowed. The old name
+  would read as forbidding exactly that. History `instSealed` becomes
+  `instLate`, set from the scratch flag `arg.ck`, which records `closed`
+  at the check where nothing refuses on it (`"none"`, `"install"`).
+- `TargetInstallAfterSealBug` is renamed `TargetSwitchUncheckedBug`: the
+  target with `SwitchRefuse = "none"` (the check ignores Close). It must
+  fail the narrowed invariant. `SealRefuses = FALSE` no longer reaches
+  that invariant.
+
+| Config | Result | Distinct states | Depth |
+| --- | --- | --- | --- |
+| `LedgerStateBlocksTargetSwitchSplitBug.cfg` | **fails** `NoRollbackAfterClosed` | 3,713 | 14 |
+| `LedgerStateBlocksTargetSealMidSwitchBug.cfg` (`InstallRefuses = TRUE`) | **fails** `RollbackInstalls` | 10,855 | 17 |
+| `LedgerStateBlocksTargetRefuseAtInstallBug.cfg` | **fails** `RollbackInstalls` | 3,714 | 14 |
+| `LedgerStateBlocksTargetSwitchUncheckedBug.cfg` | **fails** `NoInstallAfterClosedCheck` | 3,714 | 14 |
+
+Every config with `ForkOn = TRUE` re-run, before (HEAD `9cc52cd`, the
+table above) and after:
+
+| Config | Before | After |
+| --- | --- | --- |
+| `Base` | passes, 3,211,529 / 62 | passes, 3,211,529 / 62 |
+| `TargetArrivals` | passes, 5,336,465 / 64 | passes, 5,821,353 / 66 |
+| `TargetRefinement` | passes, 591,205 / 64 | passes, 620,101 / 65 |
+| `TargetReleasedBlock` | passes, 2,759,057 / 72 | passes, 2,863,983 / 73 |
+| `LiveTargetReleasedBlock` | passes, 843,380 / 60 | passes, 887,662 / 61 |
+| `TargetSwitchSplitBug` | fails `NoRollbackAfterClosed`, 3,713 / 14 | the same, 3,713 / 14 |
+| `TargetSealMidSwitchBug` | fails `RollbackInstalls`, 7,867 / 16 | the same, 10,855 / 17 |
+| `TargetRefuseAtInstallBug` | fails `RollbackInstalls`, 3,714 / 14 | the same, 3,714 / 14 |
+| `TargetInstallAfterSealBug` -> `TargetSwitchUncheckedBug` | fails `NoInstallAfterSealed`, 8,208 / 16 | fails `NoInstallAfterClosedCheck`, 3,714 / 14 |
+| `BaseInstallAfterCloseBug` | fails `NoInstallAfterSealed`, 1,150 / 12 | fails `NoInstallAfterClosedCheck`, 1,150 / 12 |
+| `BaseRollbackAfterCloseBug` | fails `NoRollbackAfterClosed`, 742 / 11 | the same, 742 / 11 |
+| `InstallSplitBug` | fails `InstallAtomic`, 9,487 / 22 | the same, 11,568 / 23 |
+| `TargetReleasedBlockBug` | deadlock, 257,392 / 32 | deadlock, 292,804 / 33 |
+| `BaseReleasedBlockBug` | deadlock, 93,920 / 37 | deadlock, 93,920 / 37 |
+
+Base configs are unchanged: base takes `"none"` and has no separate
+check step. The target grows from the separate check step (one step of
+depth) and from dropping the Seal wait. A switch now installs after
+Seal. Close's intake stop (`k3`) still waits for intake to be idle, so
+the install finishes before `Pump.Close`. 35.20 #4's shared deadline,
+which could stop that wait, is not modelled.

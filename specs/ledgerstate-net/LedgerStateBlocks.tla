@@ -96,19 +96,18 @@ CONSTANTS
                     \* of the unbound request it discards (its deadline goes
                     \* with the discard, and its expiry goroutine is joined
                     \* before intake stops)
-    SealRefuses,    \* 35.16 #10, #11: a direct start (Fetch, Refetch) and
-                    \* Install refuse after Seal (FALSE: base, F-C9)
-    SwitchRefuse,   \* 35.20 #3, where a fork switch refuses once Close has
+    SealRefuses,    \* 35.16 #11: a direct start (Fetch, Refetch) refuses
+                    \* after Seal (FALSE: base, F-C9)
+    SwitchRefuse,   \* 35.21 #1, where a fork switch refuses once Close has
                     \* started: "none" (base: it rolls back and installs);
-                    \* "check" (the freshness check before the rollback, in
-                    \* the rollback's hold); "split" (the check one step
-                    \* ahead of the rollback, so Close can start between:
-                    \* base's preflight reads under rollbackMutex, Close
-                    \* stores closed under closeMu); "install" (at Install
-                    \* only: mutation)
-    SealAfterSwitch, \* correction: Close's Seal waits for a switch past its
-                    \* check to install (FALSE: Seal ahead of the intake
-                    \* stop, as T5 orders it)
+                    \* "check" (the preflight check refuses, and Close
+                    \* stores closed under rollbackMutex, which the switch
+                    \* holds from its check through its rollback); "split"
+                    \* (the same check, but Close stores closed without
+                    \* rollbackMutex: base's closeMu, mutation); "install"
+                    \* (at Install only: mutation)
+    InstallRefuses, \* Install refuses once sealed (35.16 #10, reversed by
+                    \* 35.21 #2: mutation; FALSE: target and base)
     CapNote,        \* "unlock" (as designed), "mid" (a note inside the
                     \* hold), "late" (the subscriber notes after its unlock)
     FlushBy,        \* what a flush inserts of the held blocks: "ticket" (the
@@ -156,12 +155,13 @@ Home(p) == IF p \in {"dg", "fw", "ex"} THEN "loop" ELSE "idle"
 
 \* In English: "Scratch: the connection and ticket a call works on, a
 \* shadow's, the event in hand and its route, the expiry in hand, a stamp,
-\* the end count a waiter saw, and a reading the subscriber still owes."
+\* the end count a waiter saw, a reading the subscriber still owes, and
+\* whether the fork switch in hand passed its check with Close started."
 \* Literally: "NoArg is the record with every field at its empty value."
 NoRd == [e |-> 0, i |-> TRUE]
 NoArg == [c |-> None, tk |-> 0, c2 |-> None, sk |-> 0, id |-> 0, k |-> "",
           o |-> "", st |-> FALSE, lap |-> FALSE, z |-> FALSE, g |-> 0, e |-> 0,
-          rd |-> NoRd]
+          rd |-> NoRd, ck |-> FALSE]
 
 \* In English: "No candidate requested."
 \* Literally: "NoQ is the record with no connection, phase or ticket."
@@ -190,7 +190,7 @@ NoHist == [lapsed |-> FALSE, lost |-> FALSE, misroute |-> FALSE,
            staleExp |-> FALSE, candRcy |-> FALSE, mid |-> FALSE,
            older |-> FALSE, late |-> FALSE, overflow |-> FALSE,
            pre |-> FALSE, lapBegin |-> FALSE, beginSealed |-> FALSE,
-           cfor |-> FALSE, candRet |-> FALSE, instSealed |-> FALSE,
+           cfor |-> FALSE, candRet |-> FALSE, instLate |-> FALSE,
            rbClose |-> FALSE, rbDrop |-> FALSE]
 
 \* In English: "The start: nothing requested, claimed, fetched or held;
@@ -1175,47 +1175,48 @@ InForget2 ==
 \* generation. Base holds BF across both, so no block is queued between
 \* them; the target's Deliver takes no pump lock. Close having started
 \* (cq.closed, set by Close's first step in both modes) counts as stale
-\* where SwitchRefuse puts the check (35.20 #3), and Install refuses once
-\* sealed with SealRefuses (35.16 #10). A refused Install leaves the
-\* chain rolled back without the fork."
+\* at the check with "check" or "split" (35.21 #1); from the check to the
+\* end of the rollback the switch holds rollbackMutex. A switch that
+\* passed its check installs even once sealed (35.21 #2) unless
+\* InstallRefuses. A refused Install leaves the chain rolled back without
+\* the fork."
 \* Literally: "InTake: in idle, ForkOn, a fork parked: fe lowered, "ia".
-\* InCheck ("split" only): "ia": home if closed, else "ir". InReset: "ia"
-\* (or "ir" with "split"), P free: home if "check" and closed; else gen
-\* raised, the batch and queue cleared, rbClose records closed, "ib".
-\* InReplace: "ib", P free: home with rbDrop if refused, else held is the
-\* fork's block, P held, "ic". InFlush: "ic": Ins inserted, mixed
-\* recorded, P released, home."
+\* InCheck ("check" or "split"): "ia": home if closed, else "ir".
+\* InReset: "ir" (or "ia" without a check), P free: gen raised, the batch
+\* and queue cleared, rbClose records closed, ck records closed where
+\* nothing checked it, "ib". InReplace: "ib", P free: home with rbDrop if
+\* refused, else held is the fork's block, instLate records ck, P held,
+\* "ic". InFlush: "ic": Ins inserted, mixed recorded, P released, home."
+Checked == SwitchRefuse \in {"check", "split"}
 InTake ==
     /\ ForkOn /\ pc["in"] = "idle" /\ cq.fe > 0
     /\ cq' = [cq EXCEPT !.fe = @ - 1]
     /\ Go("in", "ia")
     /\ UNCHANGED <<arg, hold, tbl, pm, ar, cap, srv, up, env, hist>>
 InCheck ==
-    /\ SwitchRefuse = "split" /\ pc["in"] = "ia"
+    /\ Checked /\ pc["in"] = "ia"
     /\ IF cq.closed THEN GoHome("in") ELSE Go("in", "ir") /\ UNCHANGED arg
     /\ UNCHANGED <<hold, tbl, pm, cq, ar, cap, srv, up, env, hist>>
 InReset ==
-    /\ pc["in"] = IF SwitchRefuse = "split" THEN "ir" ELSE "ia"
+    /\ pc["in"] = IF Checked THEN "ir" ELSE "ia"
     /\ hold = None
-    /\ IF SwitchRefuse = "check" /\ cq.closed
-       THEN /\ GoHome("in")
-            /\ UNCHANGED <<tbl, pm, ar, cap, hist>>
-       ELSE LET r == Rec(tbl, pm, ar)
-                t1 == IF r.m.on THEN TearT(r.t, r.m) ELSE r.t
-            IN /\ PSet(t1, [TearM(r.m, FALSE) EXCEPT !.hq = 0, !.cont = FALSE],
-                       [hist EXCEPT !.rbClose = @ \/ cq.closed])
-               /\ ar' = [r.a EXCEPT !.held = {}, !.gen = @ + 1]
-               /\ Go("in", "ib") /\ UNCHANGED arg
+    /\ LET r == Rec(tbl, pm, ar)
+           t1 == IF r.m.on THEN TearT(r.t, r.m) ELSE r.t
+       IN /\ PSet(t1, [TearM(r.m, FALSE) EXCEPT !.hq = 0, !.cont = FALSE],
+                  [hist EXCEPT !.rbClose = @ \/ cq.closed])
+          /\ ar' = [r.a EXCEPT !.held = {}, !.gen = @ + 1]
+    /\ arg' = IF Checked THEN arg ELSE [arg EXCEPT !["in"].ck = cq.closed]
+    /\ Go("in", "ib")
     /\ UNCHANGED <<cq, hold, srv, up, env>>
 InReplace ==
     /\ pc["in"] = "ib" /\ hold = None
-    /\ IF (SealRefuses /\ pm.sealed) \/ (SwitchRefuse = "install" /\ cq.closed)
+    /\ IF (InstallRefuses /\ pm.sealed) \/ (SwitchRefuse = "install" /\ cq.closed)
        THEN /\ GoHome("in")
             /\ hist' = [hist EXCEPT !.rbDrop = TRUE]
             /\ UNCHANGED <<ar, hold>>
        ELSE /\ ar' = [ar EXCEPT !.held = {[tk |-> 0, g |-> ar.gen]}]
             /\ hold' = "in"
-            /\ hist' = [hist EXCEPT !.instSealed = @ \/ pm.sealed]
+            /\ hist' = [hist EXCEPT !.instLate = @ \/ arg["in"].ck]
             /\ Go("in", "ic") /\ UNCHANGED arg
     /\ UNCHANGED <<tbl, pm, cq, cap, srv, up, env>>
 InFlush ==
@@ -1272,8 +1273,14 @@ WtCancel ==
 -----------------------------------------------------------------------------
 \* Close [T5]
 
+\* In English: "A fork switch holds rollbackMutex from its check through
+\* its rollback; with "check", Close stores closed under it (35.21 #1)."
+\* Literally: "RollbackHeld: in is at "ir"."
+RollbackHeld == pc["in"] = "ir"
+
 \* In English: "Target: candidates.Close (discard the request in flight,
-\* drop the untaken forks, closed) and the cancel of its expiry goroutine,
+\* drop the untaken forks, closed, stored under rollbackMutex with
+\* "check") and the cancel of its expiry goroutine,
 \* then its join; Seal (a flag, one pump hold); intake and the subscriber
 \* stop once at rest; Pump.Close cancels the batch loop and joins it, then
 \* cancels the stall goroutine and joins it. Base: in one BF hold the
@@ -1286,6 +1293,7 @@ Stop(l) == pc' = [pc EXCEPT !["cl"] = l, !["in"] = "stopped", !["sub"] = "stoppe
 CloseT ==
     /\ IsTarget
     /\ \/ /\ pc["cl"] = "idle"
+          /\ SwitchRefuse = "check" => ~RollbackHeld
           /\ tbl' = DiscT(tbl, cq.rq)
           /\ cq' = [rq |-> NoQ, fe |-> 0, closed |-> TRUE]
           /\ env' = Rcy([env EXCEPT !.exc = TRUE],
@@ -1293,7 +1301,6 @@ CloseT ==
                         THEN cq.rq.c ELSE None)
           /\ Go("cl", "k1") /\ UNCHANGED <<pm, cap, hist, ar>>
        \/ /\ pc["cl"] = "k1" /\ pc["ex"] = "exit" /\ hold = None
-          /\ SealAfterSwitch => pc["in"] \notin {"ir", "ib", "ic"}
           /\ LET r == Rec(tbl, pm, ar) IN
              /\ PSet(r.t, [r.m EXCEPT !.sealed = TRUE], hist)
              /\ ar' = r.a
@@ -1614,15 +1621,16 @@ NoTimerAfterClose == ~hist.late
 
 \* In English: "NoBeginAfterClosed: no batch begins once the pump is
 \* sealed, continuation or direct start (35.16 #11; base fails it on a
-\* direct start, F-C9). NoInstallAfterSealed: no install's Replace runs
-\* once sealed (35.16 #10)."
+\* direct start, F-C9). NoInstallAfterClosedCheck: no fork switch whose
+\* check ran after Close started reaches Install's Replace (35.21 #2;
+\* an install after Seal by a switch checked before Close is allowed)."
 \* Literally: "NoBeginAfterClosed: hist.beginSealed is FALSE;
-\* NoInstallAfterSealed: hist.instSealed is FALSE."
+\* NoInstallAfterClosedCheck: hist.instLate is FALSE."
 NoBeginAfterClosed == ~hist.beginSealed
-NoInstallAfterSealed == ~hist.instSealed
+NoInstallAfterClosedCheck == ~hist.instLate
 
 \* In English: "NoRollbackAfterClosed: no fork switch rolls the chain back
-\* once Close has started (35.20 #3; base fails it). RollbackInstalls: no
+\* once Close has started (35.21 #1; base fails it). RollbackInstalls: no
 \* switch rolls back and then drops its fork."
 \* Literally: "NoRollbackAfterClosed: hist.rbClose is FALSE;
 \* RollbackInstalls: hist.rbDrop is FALSE."
