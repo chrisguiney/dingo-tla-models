@@ -154,7 +154,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `TrackLastAct` | Intake: record `lastActiveConnId` (needed only by `NoResidue`; TRUE in `IntakeCurrentResidueBug`) |
 | `Fork` | Intake: `"none"` (a goroutine per finished fork candidate, today); `"pull"`: `fetch.TakeCandidate` and one `fork.Switcher` (M5); `"overwrite"`, `"twotakers"`, `"guardnogen"`: mutations of `"pull"` (see "Fork hand-off as a pull") |
 | `CloseStep` | target: `"none"` (the fetch worker just exits); `"locked"`: the `Next(ctx)` step that observes cancellation sets the queue's closed flag under BF; `"unlocked"`: mutation; `"take"`: `"locked"` with the Switcher's loop parked in `TakeCandidate`, woken by the closing step; `"takenowake"`: mutation |
-| `Await` | target: `"none"` (no AwaitBatchEnd caller); `"end"`, `"idle"`, `"unlocked"`: the condition-variable wait and where it is woken (see "Fetch queue API") |
+| `Await` | target: `"none"` (no AwaitBatchEnd caller); `"end"`, `"idle"`, `"unlocked"`: the condition-variable wait and where it is woken (see "Fetch queue API"); `"<caller>-<wait>"`: the capacity waits as caller loops (see "Fork concurrency and the capacity waits") |
 | `ForkMismatch` | a header that fits by number may still mismatch (a fork header), so the pin can be held on a mismatch while a batch adds blocks |
 | `PublishUnderLock`, `VerifyUnderFetch`, `LeafWrapsCall`, `HistoryWrapsVerifier`, `ContGateUnlocked`, `Coalesce = FALSE`, `BusyCheck = FALSE`, `ReplayNewestFirst` | mutations |
 
@@ -180,6 +180,8 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `NoStaleSwitch` | Intake: no switch to a candidate whose tip or generation the ledger moved past since it was requested |
 | `CloseWakesTake` | Net: a parked `TakeCandidate` is never left parked, with BF free and no broadcast pending, once the queue is closed |
 | `FetchedEventuallyTaken` | Intake liveness: a fetched candidate is taken or discarded |
+| `CallerWakes`, `NoSpin` | Net: a capacity-wait caller is woken as today's captured channel wakes it; its batch-end wait never returns at once with no end since its capture (M-FORKCONC) |
+| `BaseRefined`, `NotLostToRequest`, `NotLostToReset`, `ParkIntoEmpty` | ForkConc: the take window refines base; a fetched candidate is lost to no request, reset or close; one fetched slot is never overwritten (M-FORKCONC) |
 | `AllFetched`, `RequestsClear`, `CloseReturns`, `AwaitReturns` | liveness |
 
 `ObsRefines` is the refinement argument: the observable variables of either
@@ -1323,3 +1325,252 @@ place of the submit after close), `IntakeTargetPullClosedActionBug`.
 | `FetchedEventuallyTaken` (Intake, liveness) | model-only (fairness) | |
 | `HoldDrains`, `NoActionAfterClose` under the pull (F-C7, F-C8 kept) | none while kept | `TestSwitchForkAfterHoldDiscardKept`, `TestSwitchForkAfterConnCloseKept` (pin `IntakeTargetPullHoldBug`, `IntakeTargetPullClosedActionBug`) |
 | `NoLostWakeup` (Net), idle wake sites | as M-FETCH-API | `TestAwaitBatchEndWakesOnContinuationIdle` (pins `TargetAwaitEndBug`; passes as `TargetAwaitEndFixed`) |
+
+## Fork concurrency and the capacity waits (M-FORKCONC)
+
+Two questions before the fetch rework goes on, under the rule "stay as
+close as possible to today's behaviour": what the fork-candidate take
+window changes against base, and whether the two capacity waits keep
+their wakeups when the capacity channel is replaced by `AwaitBatchEnd`.
+Base is `9c3aae104`; the refactor head is `fc9852c09`. Every new
+behaviour is behind a new module or a new value of `Await`, so every
+earlier config keeps its counts and verdicts.
+
+### Q1: fork candidates, base against the take window
+
+`LedgerStateForkConc.tla` models the fork candidate's life alone: the
+request rules, the range's terminal event, the hand-off to a validation
+goroutine, the switch under the intake lock with its stale guard, and the
+environment steps that touch a candidate (a tip move, a generation move,
+a reset, the hold, a connection close). Intake has one fork worker, once,
+and cannot show two validations at once, which is the question.
+
+| Code | Model |
+| --- | --- |
+| `startForkCandidateValidation` (`fork_candidate.go:112-205`): same tip no-op, same-connection extension sets the tail, otherwise discard the in-flight candidate and start the new one | `Req(x, t)` on `rq`; tips `a`, `a2` (extends `a`), `b` |
+| `handleForkCandidateBlockfetchEventLocked` (225-270): clear `ls.forkCandidate` and spawn the worker in one BF hold | `Done` (base: straight into `wk`) |
+| the take design: park, then `TakeCandidate` frees the slot and the loop hands the candidate to a goroutine | `Done` into `fe`, then `Take` (`fe` to `wk`) |
+| `finishForkCandidate` (289-385): validate, CS, tip check, guard (tip and generation), install, drain or resync | `Switch(c)`, one step |
+| `resetChainsyncResyncState` (`chainsync.go:4192`), the close handler (1558-1561): discard the in-flight candidate only | `Reset`, `HoldDiscard`, `Close(x)` clear `rq`; `fe` too only with `FetchedDiscard` |
+| refactor head: `Waiting()` refuses (`fork_candidate.go:101`); the header site turns the error into a resync (`chainsync.go:6908-6915`, as base does for any start error) | `Window = "refuse"`: `rs` gets a `refused` entry |
+
+Constants: `Mode` (`"base"`, `"take"`), `Window` (`"inflight"` option (i),
+`"slots"` option (ii), `"refuse"` the refactor head, `"none"` the committed
+pull), `Validators` (`"many"`: a goroutine per taken candidate; `"one"`: one
+Switcher), `FetchedDiscard`, `Guard`, the two fixes, `MaxReq = 3`, two
+connections, every environment step once.
+
+**Why two concurrent validations are enough.** Validations share nothing
+but the intake lock and the ledger's tip and generation, which every
+switch moves. Any interaction is between one switch and the candidates
+pending at that moment: the switch makes each of them stale. Two pending
+candidates already give both orders of that race (`BaseOvertakeBug`); a
+third adds only more orders of the same pairwise race. The configs allow
+three requests in all, so up to three are pending at once.
+
+**Refinement, checked.** `LedgerStateForkConcRefines.tla` instantiates
+the module in base mode with `rq <- rq`, `wk <- wk \cup Range(fe)`,
+`fe <- <<>>` (a fetched, untaken candidate is a base goroutine spawned
+and not yet at CS) and the flags base never sets hidden.
+`BaseRefined == Base!Spec`. Every take step is then a base step on the
+mapped state or a stutter: the take is a stutter; `Done` is base's
+spawn; `Switch` is the same switch of the same candidate; a request
+must follow base's rule, a reset or close must leave what base leaves,
+and the resyncs must be base's.
+
+**The converse, argued.** Every base behaviour is a take behaviour in
+which each `Done` is followed at once by `Take`: with `Validators =
+"many"` the take is enabled whenever a candidate waits, and it lands in
+the base state. TLC cannot check this direction as a stuttering
+refinement (one base step is two take steps), so it rests on that
+construction. With both directions, option (ii) with the window hidden
+has exactly base's behaviours: the same candidates switched, in the same
+orders, with the same resyncs.
+
+What each option keeps and changes against base (results below):
+
+| Option | Against base | Trace (shortest) |
+| --- | --- | --- |
+| (ii) `slots`, many, untaken kept across resets and closes | **refines base** (`TakeSlots`); converse by construction | |
+| (ii) with one Switcher | refines base, but removes overtaking and concurrent validation (`TakeSlotsOne` holds `NoOvertake`, `OneSwitchAtATime`; base fails both) | `BaseOvertakeBug`: candidate 1 (`a`, c1) spawned; a request for the same tip starts candidate 2 (`ls.forkCandidate` is nil); 2 is fetched and switches first; 1 is then stale |
+| (ii) with `FetchedDiscard` | diverges (`TakeSlotsDiscardBug`) | `a` fetched, a reset drops it; base validates and switches it |
+| (i) `inflight` | diverges (`TakeInflightBug`); a request discards a fetched candidate (`TakeInflightLostBug` fails `NotLostToRequest`) | `a` (c1) fetched; a request for `b` on c1 discards it and starts `b`; base would validate `a` beside `b`, either may switch. A request for `a2` on c1 sets the tail on the fetched `a` where base fetches `a2` in full; a same-tip request is a no-op where base fetches a duplicate |
+| refactor head: `refuse`, one Switcher, untaken dropped on reset and close | diverges (`TakeRefuseBug`; the refusal alone, `TakeRefuseManyBug`) | `a` (c1) fetched; a request on c1 is refused and resynced; base accepts it |
+| committed pull: `none`, one Switcher, dropped on reset and close | diverges (`PullBug`) | `a` (c1) requested; a second request is refused and resynced; base would no-op, set the tail, or replace. It also removes replacement (`NoReplace`), tails (`NoTail`), overtaking and concurrent validation: `Pull` holds all four, base fails each (`BaseReplaceBug`, `BaseTailBug`, `BaseOvertakeBug`, `BaseConcurrentBug`); and it adds refusal resyncs (`PullRefusalBug`) |
+
+Safety under option (ii): `NoStaleSwitch` holds (`TakeSlots`), with teeth
+(`TakeSlotsGuardNoGenBug`). `CandidateNotLost`, restated for base's shape:
+a candidate whose bodies all arrived is validated, and leaves only by its
+switch or the stale guard; no request (`NotLostToRequest`) and no reset or
+close (`NotLostToReset`) drops it, as none reaches a spawned goroutine in
+base. Both hold in `Base` and `TakeSlots`. `ParkIntoEmpty` (the one-slot
+`check.Pre` in `Park`) holds in every one-slot window; option (ii) parks
+into a FIFO. F-C7 and F-C8 are still shown in base and under (ii)
+(`BaseHoldBug`, `BaseClosedActionBug`, `TakeSlotsHoldBug`,
+`TakeSlotsClosedActionBug`); the switch's two re-checks fix both, and the
+fixed option (ii) still refines the fixed base (`TakeSlotsFixed`).
+
+**Recommendation: option (ii) with a goroutine per taken candidate and
+the untaken candidate left alone by resets and closes.** It is the only
+option that refines base, and the converse holds by construction. In the
+refactor that is: `Candidates.fetched` a FIFO instead of one pointer;
+`requestForkCandidateLocked` without the `Waiting()` refusal (the base
+rules apply to `Requested` only); the reset and close paths discard
+`Requested` only (drop `DropFetched` from `chainsync.go:1525` and from the
+reset's `discardFetchedForkCandidateLocked`); `Queue.Close` still drops
+the untaken ones (base does not spawn after `closed`); the fork loop
+takes and starts each validation on its errgroup. Dropping an untaken
+candidate on a reset or a close is a narrowing that also closes F-C7 and
+F-C8 inside the window only; it is a behaviour change and fails
+`BaseRefined`.
+
+Drift: the Intake model's `FkBody` discards a candidate requested since
+the take; the base switch does not (`rollbackChainAndStateDeferredIf` and
+`installForkCandidate` never call `discardForkCandidateLocked`), so here
+the switch leaves `rq`, which the tip check then drops as stale. Validation
+failure, the candidate timer and `RequestRange` errors are folded into
+`Done`'s failed branch, the same in every mode.
+
+### Q2: the two capacity waits
+
+Net models both waits as a caller loop on the waiter `wt`, with
+`Await = "<caller>-<wait>"` (`IdleWake` on):
+
+- `cap`, `AwaitChainsyncHeaderCapacity` (refactor `chainsync.go:1762`):
+  one fetch hold reads `started` (`~BatchIdle`) and captures the
+  channel; not started returns; then the wait.
+- `hz`, `awaitForecastHorizon` (5340): one fetch hold captures the
+  channel; it does not read the batch state, so it also waits while the
+  batch is idle.
+- The wait: `chan` (today: park until the captured channel is closed, or
+  ctx ends), `call` (`AwaitBatchEnd(ctx)`: the batch running at the call),
+  `gen` (`AwaitBatchEnd(ctx, seen)`, `seen` the end count read in the
+  caller's own hold), `nocheck` (mutation: park for the next broadcast
+  without a check). After a wake the caller loops and checks again.
+- Every broadcast also counts one batch end, `sig.eg`: `Capacity.Signal`
+  is called at exactly the wake sites (`IdleWake`), so "the captured
+  channel is closed" is "`sig.eg` moved since the capture".
+- The other wake source (the header count dropping; a snapshot being
+  published) is not modelled. That is the worst case for the batch-end
+  wake, which must then release the waiter by itself; with it silent,
+  `firstOf(ctx, waitA, waitB)` returns when the batch-end wait does (the
+  loser is cancelled and joined; its cancellation callback only
+  broadcasts). A `-nc` value never cancels the caller's context, so a
+  caller parked at quiescence is a TLC deadlock rather than something the
+  cancellation releases; `hz` parked is a rest state (it also waits for
+  publication).
+
+Properties: `CallerWakes` (the caller is woken as today's channel wakes
+it: parked in the cond wait with BF free and no broadcast pending, no
+batch has ended since its capture, the queue is not closed, and its
+context is not cancelled with the callback run); `NoSpin` (the batch-end
+wait never returns at once with no end since the capture); the deadlock
+check; `AwaitReturns` (liveness).
+
+Findings:
+
+- **No lost wakeup, no stuck waiter with `AwaitBatchEnd(ctx)` in the
+  capacity wait** (`TargetAwaitCapCall`, `TargetAwaitCapCallNoCancel`
+  pass the deadlock check and `NoLostWakeup`; `LiveTargetAwaitCapCall`
+  passes `AwaitReturns`).
+- **It delays a wake** (`TargetAwaitCapCallDelayBug` fails
+  `CallerWakes`): the caller captures with a batch running; the batch
+  ends into a pending continuation (`continuing`, so not idle) before
+  the call; `AwaitBatchEnd(ctx)` sees a batch still not idle and parks.
+  Today the closed channel sends the loop round at once, and the loop
+  admits if `HeaderCount() < pauseAt`; the proposal's other wait fires
+  only at `resumeAt + 1 = pauseAt - BlockfetchBatchSize + 1`, so
+  admission waits for the next batch end instead. Bounded (the next end
+  always broadcasts), but a change.
+- **The horizon wait spins** (`TargetAwaitHzCallBug` fails `NoSpin`):
+  with the batch idle, `AwaitBatchEnd(ctx)` returns at once, `firstOf`
+  returns, the loop runs its checks and calls again, until a snapshot is
+  published. Today it parks on the two channels.
+- **A real lost wakeup** (`TargetAwaitCapNoCheckBug` fails
+  `CallerWakes`; `TargetAwaitCapNoCheckStuckBug` deadlocks): a wait that
+  parks for the next broadcast without checking misses the end between
+  the caller's capture and the call. The deadlock state: every goroutine
+  at rest, the batch idle, `wt` parked in the cond wait.
+- **`AwaitBatchEnd(ctx, seen)` with an end count is today's channel**
+  (`TargetAwaitCapGen`, `TargetAwaitCapGenNoCancel`,
+  `TargetAwaitCapGenClose`, `TargetAwaitHzGen` pass `CallerWakes`, `NoSpin`
+  and the deadlock check, as `TargetAwaitCapChan`, `TargetAwaitHzChan`
+  do).
+
+**Recommended shape**: the queue keeps `ends uint64`, incremented with
+every `batchEnded` broadcast (every site that calls `Capacity.Signal`
+today: wherever `Idle()` can turn true, teardown, the closing step). The
+caller reads it in the same fetch hold as its own check (for the capacity
+wait, one call returning `started` and `seen`; for the horizon wait,
+`seen` alone), and calls `AwaitBatchEnd(ctx, seen) error`, which returns
+once `ends != seen`, on `ErrClosed`, or on ctx's error. A begin generation
+is the wrong counter: "the batch seen at `gen` has ended" is true at once
+while idle, which is the horizon spin.
+
+### Results
+
+TLC 2.19, `-workers 8`, through `heavy-run`, on a scratch copy of the spec
+directory. Bug traces were read from single-worker reruns (shortest).
+
+| Config | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `LedgerStateForkConcBaseClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 1,701 | 6 | 00s |
+| `LedgerStateForkConcBaseConcurrentBug.cfg` | **fails** `OneSwitchAtATime` | 870 | 6 | 00s |
+| `LedgerStateForkConcBaseFixed.cfg` | passes | 1,350,132 | 19 | 02s |
+| `LedgerStateForkConcBaseGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 1,356 | 6 | 00s |
+| `LedgerStateForkConcBaseHoldBug.cfg` | **fails** `HoldDrains` | 5,767 | 7 | 00s |
+| `LedgerStateForkConcBaseOvertakeBug.cfg` | **fails** `NoOvertake` | 3,329 | 7 | 00s |
+| `LedgerStateForkConcBase.cfg` | passes | 1,900,808 | 19 | 03s |
+| `LedgerStateForkConcBaseReplaceBug.cfg` | **fails** `NoReplace` | 42 | 3 | 00s |
+| `LedgerStateForkConcBaseTailBug.cfg` | **fails** `NoTail` | 158 | 5 | 00s |
+| `LedgerStateForkConcPullBug.cfg` | **fails** `BaseRefined` | 30 | 3 | 00s |
+| `LedgerStateForkConcPull.cfg` | passes | 965,184 | 21 | 01s |
+| `LedgerStateForkConcPullRefusalBug.cfg` | **fails** `NoRefusal` | 40 | 3 | 00s |
+| `LedgerStateForkConcTakeInflightBug.cfg` | **fails** `BaseRefined` | 224 | 5 | 00s |
+| `LedgerStateForkConcTakeInflightLostBug.cfg` | **fails** `NotLostToRequest` | 371 | 5 | 00s |
+| `LedgerStateForkConcTakeInflight.cfg` | passes | 3,191,516 | 22 | 05s |
+| `LedgerStateForkConcTakeRefuseBug.cfg` | **fails** `BaseRefined` | 234 | 5 | 00s |
+| `LedgerStateForkConcTakeRefuseManyBug.cfg` | **fails** `BaseRefined` | 230 | 6 | 00s |
+| `LedgerStateForkConcTakeRefuse.cfg` | passes | 2,935,284 | 24 | 04s |
+| `LedgerStateForkConcTakeSlotsClosedActionBug.cfg` | **fails** `NoActionAfterClose` | 5,040 | 7 | 00s |
+| `LedgerStateForkConcTakeSlotsDiscardBug.cfg` | **fails** `BaseRefined` | 261 | 6 | 00s |
+| `LedgerStateForkConcTakeSlotsFixed.cfg` | passes | 3,267,836 | 22 | 21s |
+| `LedgerStateForkConcTakeSlotsGuardNoGenBug.cfg` | **fails** `NoStaleSwitch` | 5,109 | 7 | 00s |
+| `LedgerStateForkConcTakeSlotsHoldBug.cfg` | **fails** `HoldDrains` | 15,551 | 8 | 00s |
+| `LedgerStateForkConcTakeSlotsOne.cfg` | passes | 2,276,744 | 22 | 10s |
+| `LedgerStateForkConcTakeSlotsOvertakeBug.cfg` | **fails** `NoOvertake` | 44,123 | 9 | 00s |
+| `LedgerStateForkConcTakeSlots.cfg` | passes | 4,177,592 | 22 | 24s |
+| `LedgerStateNetLiveTargetAwaitCapCall.cfg` | passes | 576,358 | 74 | 33s |
+| `LedgerStateNetTargetAwaitCapCallDelayBug.cfg` | **fails** `CallerWakes` | 4,346 | 22 | 00s |
+| `LedgerStateNetTargetAwaitCapCallNoCancel.cfg` | passes | 288,184 | 74 | 03s |
+| `LedgerStateNetTargetAwaitCapCall.cfg` | passes | 881,398 | 76 | 07s |
+| `LedgerStateNetTargetAwaitCapChanNoCancel.cfg` | passes | 221,938 | 71 | 03s |
+| `LedgerStateNetTargetAwaitCapChan.cfg` | passes | 693,313 | 73 | 08s |
+| `LedgerStateNetTargetAwaitCapGenClose.cfg` | passes | 17,265,480 | 82 | 02min 29s |
+| `LedgerStateNetTargetAwaitCapGenNoCancel.cfg` | passes | 272,357 | 71 | 04s |
+| `LedgerStateNetTargetAwaitCapGen.cfg` | passes | 831,828 | 73 | 10s |
+| `LedgerStateNetTargetAwaitCapNoCheckBug.cfg` | **fails** `CallerWakes` | 1,659 | 19 | 00s |
+| `LedgerStateNetTargetAwaitCapNoCheckStuckBug.cfg` | **fails**: deadlock | 36,902 | 36 | 01s |
+| `LedgerStateNetTargetAwaitHzCallBug.cfg` | **fails** `NoSpin` | 46 | 8 | 00s |
+| `LedgerStateNetTargetAwaitHzChan.cfg` | passes | 842,384 | 73 | 10s |
+| `LedgerStateNetTargetAwaitHzGen.cfg` | passes | 1,223,806 | 73 | 09s |
+
+Every earlier config except `Current3` and `Target3` was re-run on this
+spec (77, including the `3Switch` and `3Empty` configs): every verdict and
+every passing count is unchanged, and each Bug config fails its named
+property or deadlock as before. `NetTargetRollback` (34.4M) and
+`NetTargetSwitch` (46.1M) were stopped past 20M distinct states with no
+violation (the run's cap); the edit to Net adds two constant fields
+(`sig.eg`, `hist.spin`) and gates every new step behind `AwCaller`, which
+neither config sets.
+
+### Invariants, runtime checks and Go tests
+
+| Invariant (spec) | Runtime check | Go test |
+| --- | --- | --- |
+| `BaseRefined` (ForkConc) | model-only | `TestForkCandidatesValidateConcurrently` (two candidates fetched and taken before either switches; the first to switch wins, the other is dropped as stale) |
+| `NotLostToRequest` (ForkConc) | `requestForkCandidateLocked`: `check.Post(len(fetched) == before)` (a request touches `Requested` only) | `TestFetchCandidateWhileOneWaitsStartsNew` (mirrors `TakeInflightLostBug` and `TakeRefuseManyBug`: a fetched candidate waits, a new request is accepted, both are validated) |
+| `NotLostToReset` (ForkConc) | the reset and close paths: `check.Post(len(fetched) == before)` | `TestResetKeepsFetchedCandidate` (mirrors `TakeSlotsDiscardBug`) |
+| `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkConc) | none: witnesses that base has these behaviours | |
+| `CallerWakes` (Net) | `AwaitBatchEnd(ctx, seen)`: `check.Held(&q.mu)` where `ends` is incremented, before `Broadcast` | `TestAwaitBatchEndSeenAfterInterveningBatch` (mirrors `TargetAwaitCapCallDelayBug`: read `seen`, end a batch and begin another, the call returns at once) |
+| `NoSpin` (Net) | none | `TestAwaitBatchEndSeenWaitsWhileIdle` (mirrors `TargetAwaitHzCallBug`: idle batch, current `seen`: blocks until a batch end or ctx) |

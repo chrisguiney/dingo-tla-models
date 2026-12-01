@@ -175,7 +175,16 @@ CONSTANTS
                           \* design as written); "idle": also wherever the
                           \* batch turns idle without ending (a continuation
                           \* that clears, a reservation that ends); "unlocked":
-                          \* "idle" with a callback that skips BF (mutation)
+                          \* "idle" with a callback that skips BF (mutation);
+                          \* "<caller>-<wait>" (M-FORKCONC): "idle" with the
+                          \* waiter a caller loop, "cap" (the header-capacity
+                          \* wait) or "hz" (the forecast-horizon wait), whose
+                          \* batch-end wait is "chan" (today's capacity
+                          \* channel), "call" (AwaitBatchEnd(ctx), the batch
+                          \* seen at the call), "gen" (AwaitBatchEnd(ctx,
+                          \* seen), the end count the caller saw) or
+                          \* "nocheck" (mutation: wait for the next
+                          \* broadcast without checking)
 
 None == "none"
 
@@ -195,7 +204,22 @@ IsTarget == Mode = "target"
 \* waiter wt (the chain-sync client goroutine) and cx, the goroutine
 \* context.AfterFunc runs the cancellation callback on."
 AwOn == IsTarget /\ Await # "none"
-IdleWake == Await \in {"idle", "unlocked"}
+\* In English: "M-FORKCONC: the waiter is one of the two capacity waits,
+\* a loop around a batch-end wait (CallerKind), and how that wait is made
+\* (WaitKind)."
+\* A "-nc" value never cancels the caller's context (the peer stays
+\* connected), so a caller parked at quiescence is a TLC deadlock rather
+\* than something the cancellation releases.
+NoCancelVals == {"cap-chan-nc", "cap-call-nc", "cap-gen-nc", "cap-nocheck-nc"}
+CallerVals == {"cap-chan", "cap-call", "cap-gen", "cap-nocheck",
+               "hz-chan", "hz-call", "hz-gen"} \cup NoCancelVals
+AwCaller == AwOn /\ Await \in CallerVals
+CallerKind == IF Await \in {"hz-chan", "hz-call", "hz-gen"} THEN "hz" ELSE "cap"
+WaitKind == CASE Await \in {"cap-chan", "hz-chan", "cap-chan-nc"} -> "chan"
+              [] Await \in {"cap-call", "hz-call", "cap-call-nc"} -> "call"
+              [] Await \in {"cap-gen", "hz-gen", "cap-gen-nc"} -> "gen"
+              [] OTHER -> "nocheck"
+IdleWake == Await \in {"idle", "unlocked"} \cup CallerVals
 \* In English: "The fork Switcher's loop tk is modelled (target only)."
 TakeOn == IsTarget /\ CloseStep \in {"take", "takenowake"}
 Procs == IF IsTarget THEN {"cs", "bf", "rs", "ap", "cl", "sw", "iw", "fw"}
@@ -411,7 +435,16 @@ Stopped == f.closed \/ sig.ctx
 \* In English: "batchEnded.Broadcast(): a waiter parked in Wait gets a
 \* pending notification; with no waiter parked it does nothing (a later
 \* Wait takes a newer ticket)."
-Wake(ss) == IF AwOn THEN [ss EXCEPT !.bc = @ \/ pc["wt"] = "cw"] ELSE ss
+\* With a caller loop (M-FORKCONC) every broadcast is also one batch-end
+\* signal, sig.eg: today's capacity channel is closed at exactly these
+\* sites (Capacity.Signal), so "the channel the caller captured is
+\* closed" is "sig.eg moved since the capture". Counted only while the
+\* caller is in a call: nothing reads it otherwise.
+Wake(ss) == IF AwOn
+            THEN [ss EXCEPT !.bc = @ \/ pc["wt"] = "cw",
+                            !.eg = IF AwCaller /\ pc["wt"] # "idle"
+                                   THEN @ + 1 ELSE @]
+            ELSE ss
 
 \* In English: "candidateFetched.Broadcast() from the closing step: a parked
 \* TakeCandidate gets a pending notification (not with "takenowake")."
@@ -450,10 +483,11 @@ Init ==
     /\ pend = [p \in Procs |-> <<>>]
     /\ closed = FALSE
     /\ sig = [replay |-> None, flush |-> FALSE, cont |-> FALSE, wd |-> FALSE,
-              bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE]
+              bc |-> FALSE, ctx |-> FALSE, aw |-> 0, kb |-> FALSE, eg |-> 0]
     /\ hist = [late |-> FALSE, pubLocked |-> FALSE, overflow |-> FALSE,
                disorder |-> FALSE, resyncLocked |-> FALSE, detached |-> FALSE,
-               race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE]
+               race |-> FALSE, over |-> FALSE, beginClosed |-> FALSE,
+               spin |-> FALSE]
 
 -----------------------------------------------------------------------------
 \* Taking and releasing locks held across steps.
@@ -884,7 +918,8 @@ DBegin(p) ==
                 f1 == [f EXCEPT !.on = TRUE, !.peer = y, !.gen = c.gen,
                                 !.pb = <<>>, !.tracked[y] = @ + 1,
                                 !.rsv = FALSE,
-                                !.bg = IF AwOn THEN 1 - @ ELSE @]
+                                !.bg = IF AwCaller THEN @ + 1
+                                       ELSE IF AwOn THEN 1 - @ ELSE @]
             IN /\ hist' = [hist EXCEPT !.over = @ \/ f.on,
                                        !.beginClosed = @ \/ f.closed]
                /\ UNCHANGED sig
@@ -1395,6 +1430,13 @@ FwExit ==
 
 AwCalls == 1
 
+\* In English: "The cond wait is satisfied: for "call" the batch seen at
+\* the call has ended; for "gen" the end count moved since the caller's
+\* capture; for "nocheck" any broadcast."
+AcReady == CASE WaitKind = "call" -> Ended(arg["wt"].n)
+             [] WaitKind = "gen" -> sig.eg # arg["wt"].i
+             [] OTHER -> TRUE
+
 \* In English: "A call: take BF; if the queue is stopped or the batch is
 \* idle, return at once (waited false, or the error); otherwise remember
 \* the begin generation and go on to Wait, still holding BF."
@@ -1402,6 +1444,7 @@ AwCalls == 1
 \* up; if Stopped or BatchIdle wt stays idle, else wt holds BF, records
 \* f.bg and goes to "ce"."
 AwCall ==
+    /\ ~AwCaller
     /\ pc["wt"] = "idle" /\ sig.aw < AwCalls /\ own["BF"] = None
     /\ IF Stopped \/ BatchIdle
        THEN /\ sig' = [sig EXCEPT !.aw = @ + 1]
@@ -1439,7 +1482,15 @@ AwWake ==
 \* and goes to "ce"."
 AwRecheck ==
     /\ pc["wt"] = "cr" /\ own["BF"] = None
-    /\ IF Stopped \/ Ended(arg["wt"].n)
+    /\ IF Stopped
+       THEN /\ pc' = [pc EXCEPT !["wt"] = "idle"]
+            /\ arg' = [arg EXCEPT !["wt"] = NoArg]
+            /\ UNCHANGED own
+       ELSE IF AwCaller /\ AcReady
+       THEN /\ pc' = [pc EXCEPT !["wt"] = "lp"]
+            /\ arg' = [arg EXCEPT !["wt"].n = 0]
+            /\ UNCHANGED own
+       ELSE IF ~AwCaller /\ Ended(arg["wt"].n)
        THEN /\ pc' = [pc EXCEPT !["wt"] = "idle"]
             /\ arg' = [arg EXCEPT !["wt"] = NoArg]
             /\ UNCHANGED own
@@ -1448,12 +1499,104 @@ AwRecheck ==
             /\ UNCHANGED arg
     /\ UNCHANGED <<g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
 
+-----------------------------------------------------------------------------
+\* The two capacity waits as callers (M-FORKCONC; Await = "<caller>-<wait>",
+\* refactor fc9852c09). Both are loops on the gouroboros chain-sync client
+\* goroutine that wait for "A, or a batch ended":
+\*  cap: AwaitChainsyncHeaderCapacity (chainsync.go:1762): one fetch hold
+\*       reads started (ActiveDone or Continuing: ~BatchIdle) and captures
+\*       Capacity.Ch; not started returns; the header count is read with
+\*       the fetch lock released; then WaitForHeaderCountBelowOrSignal
+\*       selects on the chain's header change and the captured channel.
+\*  hz:  awaitForecastHorizon (chainsync.go:5340): one fetch hold captures
+\*       Capacity.Ch (and the published channel before it); the horizon and
+\*       ancestry checks and the flush run with the fetch lock released;
+\*       then it selects on published and the captured channel. It does
+\*       not read the batch state: an idle batch is still waited on.
+\* A (the header count dropping, a snapshot being published) is not
+\* modelled: it is the worst case for the batch-end wake, which must then
+\* release the waiter on its own. With firstOf(ctx, waitA, waitB) the loser
+\* is cancelled and joined; with A silent, firstOf returns when the
+\* batch-end wait does. The proposal's wait:
+\*  "chan"    today: park until the captured channel is closed
+\*            (sig.eg moved since the capture) or ctx ends;
+\*  "call"    AwaitBatchEnd(ctx): takes BF, returns at once if idle or
+\*            stopped, else waits for the end of the batch running now
+\*            (f.bg at the call), with the existing cond wait;
+\*  "gen"     AwaitBatchEnd(ctx, seen): seen is the end count read in the
+\*            caller's own fetch hold; returns when the count moved;
+\*  "nocheck" (mutation) waits for the next broadcast without a check.
+\* After the wait the caller loops (pc "lp") and checks again.
+
+
+\* In English: "The caller's fetch hold: if stopped, or (cap only) no batch
+\* is running, return; otherwise capture the channel (its end count) and
+\* release BF. From idle this is a new call."
+\* Literally: "AcCheck: AwCaller, wt idle with calls left or at "lp", BF
+\* free; if Stopped or (cap and BatchIdle) wt is idle, else wt goes to
+\* "ga" with arg.i the end count."
+AcCheck ==
+    /\ AwCaller /\ own["BF"] = None
+    /\ \/ pc["wt"] = "idle" /\ sig.aw < AwCalls
+       \/ pc["wt"] = "lp"
+    /\ sig' = IF pc["wt"] = "idle" THEN [sig EXCEPT !.aw = @ + 1] ELSE sig
+    /\ IF Stopped \/ (CallerKind = "cap" /\ BatchIdle)
+       THEN /\ pc' = [pc EXCEPT !["wt"] = "idle"]
+            /\ arg' = [arg EXCEPT !["wt"] = NoArg]
+       ELSE /\ pc' = [pc EXCEPT !["wt"] = "ga"]
+            /\ arg' = [arg EXCEPT !["wt"].i = sig.eg]
+    /\ UNCHANGED <<own, g, edges, h, f, t, c, bus, pend, closed, hist>>
+
+\* In English: "Today: with the fetch lock released (the header count or
+\* the horizon read), park in the select on the captured channel."
+AcSelect ==
+    /\ AwCaller /\ WaitKind = "chan" /\ pc["wt"] = "ga"
+    /\ pc' = [pc EXCEPT !["wt"] = "pw"]
+    /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The select returns: the context ended (the caller returns
+\* its error), or the captured channel was closed (the caller loops)."
+AcChan ==
+    /\ pc["wt"] = "pw"
+    /\ \/ /\ sig.ctx
+          /\ pc' = [pc EXCEPT !["wt"] = "idle"]
+          /\ arg' = [arg EXCEPT !["wt"] = NoArg]
+       \/ /\ sig.eg # arg["wt"].i
+          /\ pc' = [pc EXCEPT !["wt"] = "lp"]
+          /\ UNCHANGED arg
+    /\ UNCHANGED <<own, g, edges, h, f, t, c, bus, pend, closed, sig, hist>>
+
+\* In English: "The proposal: the caller calls the batch-end wait, which
+\* takes BF and checks first (except "nocheck"): stopped returns the error;
+\* "call" returns at once when the batch is idle, "gen" when the end count
+\* moved; otherwise it remembers the batch running now ("call") and waits.
+\* A return at once with no batch end since the capture is a spin of the
+\* caller's loop (only hz can do it: cap's capture saw a batch running)."
+AcCall ==
+    /\ AwCaller /\ WaitKind # "chan" /\ pc["wt"] = "ga" /\ own["BF"] = None
+    /\ LET now == CASE WaitKind = "call" -> BatchIdle
+                    [] WaitKind = "gen" -> sig.eg # arg["wt"].i
+                    [] OTHER -> FALSE
+       IN IF Stopped
+          THEN /\ pc' = [pc EXCEPT !["wt"] = "idle"]
+               /\ arg' = [arg EXCEPT !["wt"] = NoArg]
+               /\ UNCHANGED <<own, hist>>
+          ELSE IF now
+          THEN /\ pc' = [pc EXCEPT !["wt"] = "lp"]
+               /\ hist' = [hist EXCEPT !.spin = @ \/ sig.eg = arg["wt"].i]
+               /\ UNCHANGED <<own, arg>>
+          ELSE /\ own' = [own EXCEPT !["BF"] = "wt"]
+               /\ arg' = [arg EXCEPT !["wt"].n = f.bg]
+               /\ pc' = [pc EXCEPT !["wt"] = "ce"]
+               /\ UNCHANGED hist
+    /\ UNCHANGED <<g, edges, h, f, t, c, bus, pend, closed, sig>>
+
 \* In English: "The waiter's context is cancelled (once). If a call is in
 \* progress, the AfterFunc it registered starts its callback goroutine."
 \* Literally: "AwCancel: AwOn and not yet cancelled; ctx is set and, if wt
 \* is not idle, cx starts at "c0"."
 AwCancel ==
-    /\ AwOn /\ ~sig.ctx
+    /\ AwOn /\ ~sig.ctx /\ Await \notin NoCancelVals
     /\ sig' = [sig EXCEPT !.ctx = TRUE]
     /\ pc' = IF pc["wt"] # "idle" THEN [pc EXCEPT !["cx"] = "c0"] ELSE pc
     /\ UNCHANGED <<arg, own, g, edges, h, f, t, c, bus, pend, closed, hist>>
@@ -1894,7 +2037,8 @@ Step(p) ==
     \/ (p = "cl" /\ (CloseCur \/ CloseTgt))
     \/ (p = "iw" /\ IwLoop)
     \/ (p = "fw" /\ (FwLoop \/ FwExit))
-    \/ (p = "wt" /\ (AwCall \/ AwWait \/ AwWake \/ AwRecheck))
+    \/ (p = "wt" /\ (AwCall \/ AwWait \/ AwWake \/ AwRecheck \/ AcCheck
+                     \/ AcSelect \/ AcChan \/ AcCall))
     \/ (p = "cx" /\ CxRun)
     \/ (p = "tk" /\ (TkCall \/ TkWait \/ TkWake \/ TkRecheck))
 
@@ -1904,6 +2048,10 @@ Step(p) ==
 Quiet == \A p \in Procs : \/ pc[p] \in {"idle", "off", "loop", "exit", "stopped",
                                         "done"}
                          \/ (p = "tk" /\ pc[p] = "kw")   \* no candidate yet
+                         \* the horizon wait also waits for a snapshot
+                         \* publication, which this model does not make
+                         \/ (p = "wt" /\ AwCaller /\ CallerKind = "hz"
+                             /\ pc[p] \in {"pw", "cw"})
 
 \* In English: "A step: some goroutine steps, a timer fires, a window
 \* expires, or (only when quiet) nothing changes, so that TLC reports every
@@ -2041,6 +2189,23 @@ NoBeginAfterClosed == ~hist.beginClosed
 NoLostWakeup ==
     AwOn /\ pc["wt"] = "cw" /\ own["BF"] = None /\ ~sig.bc
         => ~(BatchIdle \/ f.closed \/ (sig.ctx /\ pc["cx"] = "off"))
+
+\* In English: "M-FORKCONC: the caller is woken as today's captured
+\* capacity channel wakes it: whenever BF is free and the caller is parked
+\* in the cond wait with nothing pending to release it, no batch has ended
+\* (no broadcast) since the caller's own capture, the queue is not closed,
+\* and its context is not cancelled with the callback already run. The
+\* select on the channel ("pw") needs no such check: it is enabled as
+\* soon as the channel is closed."
+CallerWakes ==
+    AwCaller /\ pc["wt"] = "cw" /\ own["BF"] = None /\ ~sig.bc
+        => ~(sig.eg # arg["wt"].i \/ f.closed \/ (sig.ctx /\ pc["cx"] = "off"))
+
+\* In English: "M-FORKCONC: the caller's batch-end wait never returns at
+\* once with no batch end since the caller's capture; such a return sends
+\* the caller's loop round again with nothing changed (a busy loop until
+\* the other wake source fires)."
+NoSpin == ~hist.spin
 
 \* In English: "The closing step wakes a parked TakeCandidate [Q4]: whenever
 \* BF is free and the Switcher is parked with nothing pending to release
