@@ -178,12 +178,15 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `NoBeginAfterClosed` | no batch begins after the queue's closing step set closed |
 | `NoLostWakeup` | an AwaitBatchEnd waiter is never parked, with BF free and no broadcast pending, while the batch is idle, the queue is closed or its cancelled context's callback has run |
 | `CandidateNotLost` | Intake (action property): a fetched candidate leaves fetch only by being taken, a reset or its connection closing |
-| `OneSwitchAtATime` | Intake: at most one candidate is between `TakeCandidate` and the end of `Switcher.Next` |
+| `OneSwitchAtATime` | Intake and ForkConc: at most one candidate is between `TakeCandidate` and the end of its switch (the serial fork loop: the M5 pull and the one-Switcher options only; the code fails it, `IntakeTargetSlotsSerialBug`, `ForkCandidatesTakeSlotsConcurrentBug`) |
+| `SwitchesSerial`, `NoInterleavedRollback` | Intake and ForkConc: what the code guarantees for concurrent switches: at most one switch is between its tip check and the end of its install (CS), and no switch rolls back while another is between its rollback and its install |
+| `NoRollbackAfterClosed`, `RollbackInstalls`, `NoInstallAfterClosedCheck`, `NoInstallAfterPumpClose` | ForkConc: 35.21 with concurrent switches (as in Blocks), and 35.21 #4's premise that no switch installs after `Pump.Close` |
 | `NoStaleSwitch` | Intake: no switch to a candidate whose tip or generation the ledger moved past since it was requested |
 | `CloseWakesTake` | Net: a parked `TakeCandidate` is never left parked, with BF free and no broadcast pending, once the queue is closed |
 | `FetchedEventuallyTaken` | Intake liveness: a fetched candidate is taken or discarded |
 | `CallerWakes`, `NoSpin` | Net: a capacity-wait caller is woken as today's captured channel wakes it; its batch-end wait never returns at once with no end since its capture (M-FORKCONC) |
-| `BaseRefined`, `NotLostToRequest`, `NotLostToReset`, `ParkIntoEmpty` | ForkConc: the take window refines base; a fetched candidate is lost to no request, reset or close; one fetched slot is never overwritten (M-FORKCONC) |
+| `BaseRefined`, `NotLostToRequest`, `NotLostToReset`, `ParkIntoEmpty` | ForkConc: the take window refines base; a fetched candidate is lost to no request, reset or close; a park queues the candidate behind every waiting one (the FIFO; in a one-slot window, the slot was empty) (M-FORKCONC) |
+| `FetchedKept` | Intake (action property, `"slots"`): a fetched candidate leaves the FIFO only by being taken, oldest first |
 | `AllFetched`, `RequestsClear`, `CloseReturns`, `AwaitReturns` | liveness |
 
 `ObsRefines` is the refinement argument: the observable variables of either
@@ -1604,7 +1607,7 @@ neither config sets.
 | `BaseRefined` (ForkCandidates) | model-only | `TestForkCandidatesValidateConcurrently` (two candidates fetched and taken before either switches; the first to switch wins, the other is dropped as stale) |
 | `NotLostToRequest` (ForkCandidates) | `requestForkCandidateLocked`: `check.Post(len(fetched) == before)` (a request touches `Requested` only) | `TestFetchCandidateWhileOneWaitsStartsNew` (mirrors `TakeInflightLostBug` and `TakeRefuseManyBug`: a fetched candidate waits, a new request is accepted, both are validated) |
 | `NotLostToReset` (ForkCandidates) | the reset and close paths: `check.Post(len(fetched) == before)` | `TestResetKeepsFetchedCandidate` (mirrors `TakeSlotsDiscardBug`) |
-| `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkCandidates) | none: witnesses that base has these behaviours | |
+| `NoOvertake`, `OneSwitchAtATime`, `NoReplace`, `NoTail`, `NoRefusal` (ForkCandidates) | none: witnesses that base has these behaviours; the code keeps overtaking, concurrent validation and tails | `TestForkCandidatesOvertake` (`TakeSlotsOvertakeBug`), `TestConcurrentSwitchesBothValidate` (`TakeSlotsConcurrentBug`) |
 | `CallerWakes` (Net) | `AwaitBatchEnd(ctx, seen)`: `check.Held(&q.mu)` where `ends` is incremented, before `Broadcast` | `TestAwaitBatchEndSeenAfterInterveningBatch` (mirrors `TargetAwaitCapCallDelayBug`: read `seen`, end a batch and begin another, the call returns at once) |
 | `NoSpin` (Net) | none | `TestAwaitBatchEndSeenWaitsWhileIdle` (mirrors `TargetAwaitHzCallBug`: idle batch, current `seen`: blocks until a batch end or ctx) |
 
@@ -2344,3 +2347,206 @@ depth) and from dropping the Seal wait. A switch now installs after
 Seal. Close's intake stop (`k3`) still waits for intake to be idle, so
 the install finishes before `Pump.Close`. 35.20 #4's shared deadline,
 which could stop that wait, is not modelled.
+
+## Concurrent fork switches as the code runs them
+
+The fork-candidate and intake models assumed a serial fork loop
+(`OneSwitchAtATime` in the pull configs and in `TakeRefuse` and
+`TakeSlotsOne`). The code (dingo ledgerstate-refactor `c86ed268f`) is
+option (ii) with a goroutine per taken candidate: `runForkLoop`
+(`fork_switch.go:103-129`) takes the oldest fetched candidate and runs
+`fork.Switcher.Switch` on an errgroup goroutine; `Park` appends to a FIFO
+(`batches/take.go:99-107`); `DiscardCandidate` drops the requested slot
+only (`batches/forget.go:143-163`). Validations overlap
+(`TestConcurrentSwitchesBothValidate`) and may overtake one another
+(`TestForkCandidatesOvertake`). What serialises them is the switch body,
+`switchForkCandidate` (`fork_candidate.go:250-334`), which holds CS from
+the tip check (259) to the end of the install (282) and the drain, and
+within it `rollbackChainAndStateDeferredIf` (`state.go:5354-5365`), which
+runs the preflight (tip and generation) and the truncation in one
+`rollbackMutex` hold.
+
+### ForkCandidates
+
+- The switch is three steps: `Enter` (validation done, CS taken, the tip
+  check), `Rollback` (the preflight and the rollback, one `rollbackMutex`
+  hold; the tip moves to the ancestor) and `Install` (the install and
+  the drain; the tip moves to the fork's; CS released). `at` records
+  where each candidate's switch is and `cs` which switch holds CS. A
+  request, a reset, the hold's discard and a close handler run under CS
+  in the code, so they wait while a switch holds it; a tip move (any
+  chain change, block-fetch adds included) and a generation move do not.
+- `OneSwitchAtATime` is kept as the property of the one-Switcher options
+  (`Pull`, `TakeRefuse`, `TakeSlotsOne`) and run against the code as a
+  Bug config, `TakeSlotsConcurrentBug`. What the code guarantees replaces
+  it in every passing config: `SwitchesSerial` (at most one switch is
+  between its tip check and the end of its install) and
+  `NoInterleavedRollback` (no switch rolls back while another is between
+  its rollback and its install). Teeth: `SwitchLock = "none"` (no CS in
+  the switch) fails both (`TakeSlotsNoLockBug`,
+  `TakeSlotsNoLockRollbackBug`: candidate 1 rolls back; a request on the
+  new tip, taken and validated, rolls back before 1 installs). Without CS
+  the preflight alone still keeps every switch fresh
+  (`TakeSlotsNoLockStale` passes `NoStaleSwitch`): CS buys the ordering
+  of rollback and install, not freshness.
+- `ParkIntoEmpty` now reads as the FIFO: a park queues the candidate
+  behind every one still waiting (in a one-slot window, the slot was
+  empty). The old single-slot assumption is `OneFetched`, which the code
+  fails (`TakeSlotsOneFetchedBug`); `Window = "oneslot"` (option (ii) with
+  one fetched slot, mutation) fails the new reading (`TakeOneSlotParkBug`).
+- `NoOvertake`: the code configs (`TakeSlots`, `TakeSlotsFixed`,
+  `TakeSlotsShutdown`) model base's overtake and do not check it;
+  `TakeSlotsOvertakeBug` is the witness `TestForkCandidatesOvertake`
+  pins. It stays in `Pull` and `TakeSlotsOne`, which describe the
+  one-Switcher options.
+- `NoTail`: DESIGN-fetch-queue.md 35.18 commit 7 keeps base's request
+  rules in `candidates.Queue` and plans `TestRequestExtensionBecomesTail`
+  among them; the code keeps the tail today (`fork_candidate.go:121-127`).
+  So the target keeps tails. `NoTail` was only ever a witness, checked
+  as a passing invariant in `Pull` alone, so it does not change;
+  `TakeSlotsTailBug` is the new witness that the code has tails.
+
+### 35.21 with concurrent switches
+
+`Env` gains `"shut"`: `LedgerState.Close` stores `closed`, discards the
+requested slot and drops the untaken candidates (`state.go:3419-3428`);
+after it nothing is parked or taken. `Shutdown` places a switch's refusal
+once closed: `"none"` (the code), `"check"` (35.21 #1: the preflight;
+Install never refuses, 35.21 #2), `"install"` (mutation).
+`PumpCloseWaits` says whether `Pump.Close` waits for CS: `"none"` (the
+code: right after the store) or `"cs"`. Close's store is a step of its
+own and `Rollback` is one step, so the store never falls inside a
+preflight-and-rollback hold, which is what storing it under
+`rollbackMutex` gives.
+
+`TakeSlotsShutdown` (35.21, `PumpCloseWaits = "cs"`) passes
+`NoRollbackAfterClosed`, `RollbackInstalls`, `NoInstallAfterClosedCheck`
+and `NoInstallAfterPumpClose` with two switches in flight: 35.21 #1 and
+#2 hold with concurrent switches. Each has teeth: the code today fails
+`NoRollbackAfterClosed` and `NoInstallAfterClosedCheck`
+(`TakeSlotsShutdownRollbackBug`, `TakeSlotsShutdownUncheckedBug`), and a
+refusal at Install fails `RollbackInstalls`
+(`TakeSlotsShutdownInstallBug`).
+
+#### Finding: 35.21 #4's premise needs "intake idle" to mean the CS lock
+
+35.21 #4 says a switch may install after Seal, safe only because Close
+waits for intake to go idle before `Pump.Close`. In LedgerStateBlocks the
+switch runs on the intake goroutine (`in`), so `k3`'s wait for `in` to be
+idle covers it. In the code the switch runs on a fork-loop goroutine, and
+`Pump.Close` (`state.go:3428`) runs right after the store, long before the
+fork loop is joined (3574). `TakeSlotsShutdownPumpBug` (35.21's preflight
+check, `Pump.Close` not waiting) fails `NoInstallAfterPumpClose` in 9
+states: candidate 1 is requested, fetched, taken, enters, passes its
+preflight and rolls back; Close stores `closed` (no rollback hold is
+open) and closes the pump; candidate 1 installs. The premise holds
+(`TakeSlotsShutdown`) only if Close waits for every switch past its tip
+check, that is for the CS lock (or the fork loop's join) rather than for
+the chain-sync subscriber to be at rest. That is a constraint on how the
+commit that adds the shared Close deadline (35.20 #4) reads "intake
+idle", not a contradiction of 35.21 #1-#2.
+
+### Intake
+
+`Fork = "slots"` is the code: a request is always accepted into the
+requested slot, the terminal event appends to the fetched FIFO
+(`cand.fe`), a reset or close discards the requested slot only, and two
+switch goroutines (`fk`, `fk2`; two candidates in all) take and switch.
+The pull configs stay as the M5 design they were written for and are
+labelled superseded. New configs: `TargetSlots`, `TargetSlotsFixed`
+(`SwitchesSerial`, `NoStaleSwitch`, and `FetchedKept`, the FIFO's
+`CandidateNotLost`), `LiveTargetSlots` (`FetchedEventuallyTaken`, now
+also "the FIFO empties"), and the Bug configs `TargetSlotsSerialBug`
+(the serial loop against the code: fails `OneSwitchAtATime`),
+`TargetSlotsHoldBug` and `TargetSlotsClosedActionBug` (F-C7 and F-C8
+kept by the code). In Intake the switch is one CS step, so
+`SwitchesSerial` follows from `TakeCS`; its teeth are in
+ForkCandidates. Intake still does not track candidate ids, so it does
+not show overtaking.
+
+### Results
+
+TLC 2.19 through `heavy-run`, on a scratch copy of the spec directory:
+passing configs with 8 workers, Bug configs with 1 (shortest trace).
+Every ForkCandidates and Intake config was re-run before (HEAD
+`b398c11`) and after; LedgerStateBlocks and LedgerStateNet do not
+instance either module, so the change cannot reach them. Each cell is
+the verdict, distinct states and depth (for a failure, the trace
+length). Every Intake config that existed before keeps its verdict and
+exact count: `cand.fe` is constant outside `"slots"`. ForkCandidates
+counts grow from the three-step switch; every verdict is unchanged.
+`TakeSlotsNoLockStale` with all five environment steps passes at
+32,823,284 states, past the run's 20M cap, so the config keeps only the
+tip and generation moves.
+
+| Config | Before (`b398c11`) | After |
+| --- | --- | --- |
+| `ForkCandidatesBase` | passes, 1,900,808 / 19 | passes, 4,870,380 / 25 |
+| `ForkCandidatesBaseClosedActionBug` | fails `NoActionAfterClose`, 768 / 5 | fails `NoActionAfterClose`, 12,651 / 7 |
+| `ForkCandidatesBaseConcurrentBug` | fails `OneSwitchAtATime`, 680 / 5 | fails `OneSwitchAtATime`, 684 / 5 |
+| `ForkCandidatesBaseFixed` | passes, 1,350,132 / 19 | passes, 2,738,676 / 25 |
+| `ForkCandidatesBaseGuardNoGenBug` | fails `NoStaleSwitch`, 752 / 5 | fails `NoStaleSwitch`, 3,140 / 6 |
+| `ForkCandidatesBaseHoldBug` | fails `HoldDrains`, 3,290 / 6 | fails `HoldDrains`, 44,189 / 8 |
+| `ForkCandidatesBaseOvertakeBug` | fails `NoOvertake`, 2,886 / 6 | fails `NoOvertake`, 39,683 / 8 |
+| `ForkCandidatesBaseReplaceBug` | fails `NoReplace`, 14 / 3 | fails `NoReplace`, 14 / 3 |
+| `ForkCandidatesBaseTailBug` | fails `NoTail`, 16 / 3 | fails `NoTail`, 16 / 3 |
+| `ForkCandidatesPull` | passes, 965,184 / 21 | passes, 1,843,656 / 27 |
+| `ForkCandidatesPullBug` | fails `BaseRefined`, 14 / 3 | fails `BaseRefined`, 14 / 3 |
+| `ForkCandidatesPullRefusalBug` | fails `NoRefusal`, 14 / 3 | fails `NoRefusal`, 14 / 3 |
+| `ForkCandidatesTakeInflight` | passes, 3,191,516 / 22 | passes, 7,423,908 / 28 |
+| `ForkCandidatesTakeInflightBug` | fails `BaseRefined`, 134 / 4 | fails `BaseRefined`, 134 / 4 |
+| `ForkCandidatesTakeInflightLostBug` | fails `NotLostToRequest`, 134 / 4 | fails `NotLostToRequest`, 134 / 4 |
+| `ForkCandidatesTakeOneSlotParkBug` | new | fails `ParkIntoEmpty`, 684 / 5 |
+| `ForkCandidatesTakeRefuse` | passes, 2,935,284 / 24 | passes, 5,654,636 / 30 |
+| `ForkCandidatesTakeRefuseBug` | fails `BaseRefined`, 134 / 4 | fails `BaseRefined`, 134 / 4 |
+| `ForkCandidatesTakeRefuseManyBug` | fails `BaseRefined`, 134 / 4 | fails `BaseRefined`, 134 / 4 |
+| `ForkCandidatesTakeSlots` | passes, 4,177,592 / 22 | passes, 8,486,536 / 28 |
+| `ForkCandidatesTakeSlotsClosedActionBug` | fails `NoActionAfterClose`, 3,169 / 6 | fails `NoActionAfterClose`, 42,484 / 8 |
+| `ForkCandidatesTakeSlotsConcurrentBug` | new | fails `OneSwitchAtATime`, 11,249 / 7 |
+| `ForkCandidatesTakeSlotsDiscardBug` | fails `BaseRefined`, 143 / 4 | fails `BaseRefined`, 143 / 4 |
+| `ForkCandidatesTakeSlotsFixed` | passes, 3,267,836 / 22 | passes, 5,329,372 / 28 |
+| `ForkCandidatesTakeSlotsGuardNoGenBug` | fails `NoStaleSwitch`, 3,153 / 6 | fails `NoStaleSwitch`, 12,107 / 7 |
+| `ForkCandidatesTakeSlotsHoldBug` | fails `HoldDrains`, 12,260 / 7 | fails `HoldDrains`, 126,478 / 9 |
+| `ForkCandidatesTakeSlotsNoLockBug` | new | fails `SwitchesSerial`, 120,006 / 9 |
+| `ForkCandidatesTakeSlotsNoLockRollbackBug` | new | fails `NoInterleavedRollback`, 694,437 / 11 |
+| `ForkCandidatesTakeSlotsNoLockStale` | new | passes, 1,652,946 / 24 |
+| `ForkCandidatesTakeSlotsOne` | passes, 2,276,744 / 22 | passes, 3,435,640 / 28 |
+| `ForkCandidatesTakeSlotsOneFetchedBug` | new | fails `OneFetched`, 684 / 5 |
+| `ForkCandidatesTakeSlotsOvertakeBug` | fails `NoOvertake`, 39,012 / 8 | fails `NoOvertake`, 297,580 / 10 |
+| `ForkCandidatesTakeSlotsShutdown` | new | passes, 16,520,852 / 30 |
+| `ForkCandidatesTakeSlotsShutdownInstallBug` | new | fails `RollbackInstalls`, 48,312 / 8 |
+| `ForkCandidatesTakeSlotsShutdownPumpBug` | new | fails `NoInstallAfterPumpClose`, 142,256 / 9 |
+| `ForkCandidatesTakeSlotsShutdownRollbackBug` | new | fails `NoRollbackAfterClosed`, 14,342 / 7 |
+| `ForkCandidatesTakeSlotsShutdownUncheckedBug` | new | fails `NoInstallAfterClosedCheck`, 48,321 / 8 |
+| `ForkCandidatesTakeSlotsTailBug` | new | fails `NoTail`, 16 / 3 |
+| `IntakeCurrent` | passes, 9,728,365 / 33 | passes, 9,728,365 / 33 |
+| `IntakeCurrentClosedActionBug` | fails `NoActionAfterClose`, 2,739 / 8 | fails `NoActionAfterClose`, 2,739 / 8 |
+| `IntakeCurrentDeferBug` | fails `SessionExclusive`, 14,661 / 9 | fails `SessionExclusive`, 14,661 / 9 |
+| `IntakeCurrentForgetBug` | fails `ClosedClean`, 14,508 / 9 | fails `ClosedClean`, 14,508 / 9 |
+| `IntakeCurrentHoldBug` | fails `HoldDrains`, 2,708,896 / 14 | fails `HoldDrains`, 2,708,896 / 14 |
+| `IntakeCurrentHoldPreBug` | fails `NoAdmitWhileFlagged`, 2,444,224 / 13 | fails `NoAdmitWhileFlagged`, 2,444,224 / 13 |
+| `IntakeCurrentOrder` | passes, 12 / 9 | passes, 12 / 9 |
+| `IntakeCurrentReset` | passes, 6,968,512 / 33 | passes, 6,968,512 / 33 |
+| `IntakeCurrentResidueBug` | fails `NoResidue`, 11,144 / 8 | fails `NoResidue`, 11,144 / 8 |
+| `IntakeCurrentSites` | passes, 10,179,388 / 30 | passes, 10,179,388 / 30 |
+| `IntakeLiveTargetPull` | passes, 3,030,269 / 28 | passes, 3,030,269 / 28 |
+| `IntakeLiveTargetSlots` | new | passes, 6,502,535 / 28 |
+| `IntakeTarget` | passes, 9,728,365 / 33 | passes, 9,728,365 / 33 |
+| `IntakeTargetCandidateOverwriteBug` | fails `CandidateNotLost`, 8 / 4 | fails `CandidateNotLost`, 8 / 4 |
+| `IntakeTargetFixed` | passes, 18,150,449 / 38 | passes, 18,150,449 / 38 |
+| `IntakeTargetGuardNoGenBug` | fails `NoStaleSwitch`, 33 / 7 | fails `NoStaleSwitch`, 33 / 7 |
+| `IntakeTargetHoldBug` | fails `HoldDrains`, 2,708,896 / 14 | fails `HoldDrains`, 2,708,896 / 14 |
+| `IntakeTargetOrder` | passes, 12 / 9 | passes, 12 / 9 |
+| `IntakeTargetOwed` | passes, 303,697 / 28 | passes, 303,697 / 28 |
+| `IntakeTargetPull` | passes, 3,562,461 / 29 | passes, 3,562,461 / 29 |
+| `IntakeTargetPullClosedActionBug` | fails `NoActionAfterClose`, 19,515 / 10 | fails `NoActionAfterClose`, 19,515 / 10 |
+| `IntakeTargetPullFixed` | passes, 212,244 / 27 | passes, 212,244 / 27 |
+| `IntakeTargetPullHoldBug` | fails `HoldDrains`, 240 / 9 | fails `HoldDrains`, 240 / 9 |
+| `IntakeTargetReset` | passes, 6,968,512 / 33 | passes, 6,968,512 / 33 |
+| `IntakeTargetSites` | passes, 10,179,388 / 30 | passes, 10,179,388 / 30 |
+| `IntakeTargetSlots` | new | passes, 7,666,701 / 29 |
+| `IntakeTargetSlotsClosedActionBug` | new | fails `NoActionAfterClose`, 33,730 / 10 |
+| `IntakeTargetSlotsFixed` | new | passes, 455,476 / 27 |
+| `IntakeTargetSlotsHoldBug` | new | fails `HoldDrains`, 417 / 9 |
+| `IntakeTargetSlotsSerialBug` | new | fails `OneSwitchAtATime`, 90 / 7 |
+| `IntakeTargetTwoTakersBug` | fails `OneSwitchAtATime`, 75 / 7 | fails `OneSwitchAtATime`, 75 / 7 |

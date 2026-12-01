@@ -76,6 +76,20 @@
 (* ([Q4]). Today (Fork = "none") the queue spawns a goroutine per         *)
 (* finished candidate (fork_candidate.go:245, 283) and the model does not *)
 (* track the generation.                                                  *)
+(*                                                                         *)
+(* The code (dingo ledgerstate-refactor c86ed268f) is Fork = "slots":     *)
+(* option (ii) of LedgerStateForkCandidates. A request is always accepted *)
+(* into the requested slot (replacing, and so discarding, one in flight;  *)
+(* fork_candidate.go:112-129; the same-tip no-op and the tail change no   *)
+(* state here); the terminal event appends a complete candidate to a FIFO *)
+(* of fetched ones (batches/take.go:99-107); a reset or a close discards  *)
+(* the requested slot only (batches/forget.go:143-163); the fork loop     *)
+(* takes the oldest and switches it on an errgroup goroutine of its own   *)
+(* (fork_switch.go:103-129), so two switches validate at once and         *)
+(* serialise only at CS, which the switch holds from its tip check to the *)
+(* end of its install (switchForkCandidate, fork_candidate.go:250-334).   *)
+(* Two candidates are requested in all, so two switch goroutines (fk,     *)
+(* fk2) cover every overlap.                                              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -92,8 +106,10 @@ CONSTANTS
     DeferStreaming,   \* mutation: defer an opening rollback while streaming
     TrackEdges,       \* record the lock order graph (LockOrder needs it)
     TrackLastAct,     \* record lastActiveConnId (only NoResidue reads it)
-    Fork              \* "none": a goroutine per candidate (today); "pull":
+    Fork              \* "none": a goroutine per candidate (base); "pull":
                       \* fetch.TakeCandidate and one fork.Switcher (M5);
+                      \* "slots": the code, a FIFO of fetched candidates and
+                      \* a switch goroutine per taken one (header);
                       \* mutations of "pull": "overwrite" (FetchCandidate
                       \* accepted while a fetched candidate waits),
                       \* "twotakers" (two Switcher loops), "guardnogen" (the
@@ -103,6 +119,7 @@ CONSTANTS
 None == "none"
 IsTarget == Mode = "target"
 Pull == Fork # "none"
+Slots == Fork = "slots"
 GuardGen == Fork # "guardnogen"
 
 \* In English: "The goroutines: the chain-sync, chain-switch,
@@ -113,7 +130,7 @@ GuardGen == Fork # "guardnogen"
 \* Fork = "twotakers" a second Switcher loop, fk2."
 \* Literally: "Procs is the set of those twelve names and Takers, the
 \* Switcher loops."
-Takers == IF Fork = "twotakers" THEN {"fk", "fk2"} ELSE {"fk"}
+Takers == IF Fork \in {"twotakers", "slots"} THEN {"fk", "fk2"} ELSE {"fk"}
 Procs == {"cs", "sw", "cc", "aw", "rp", "rs", "fk", "nh", "fl", "hz", "ap", "fg"}
          \cup Takers
 
@@ -131,8 +148,9 @@ VARIABLES
     css, n,            \* chainsyncState (written under ls); counters
     edges, fl,         \* lock pairs seen; history flags
     cand                 \* the pulled candidate (Fork # "none"): its phase in
-                       \* fetch, how stale it is, candidates requested, and
-                       \* how stale each Switcher's taken candidate is
+                       \* fetch, how stale it is, candidates requested, how
+                       \* stale each Switcher's taken candidate is, and
+                       \* ("slots") the fetched FIFO: connection, staleness
 
 vars == <<pc, arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm,
           rbc, coal, fresh, lastAct, q, owner, sel, batch, fc, held, hph, css,
@@ -233,7 +251,8 @@ Init ==
     /\ n = [ev |-> 0, sw |-> 0, ran |-> {}]
     /\ edges = {}
     /\ fl = NoFl
-    /\ cand = [ph |-> "none", st |-> "ok", k |-> 0, ts |-> [p \in Takers |-> "ok"]]
+    /\ cand = [ph |-> "none", st |-> "ok", k |-> 0, ts |-> [p \in Takers |-> "ok"],
+               fe |-> <<>>]
 
 AddE(s) == IF TrackEdges THEN edges \cup SiteE(s) ELSE edges
 
@@ -275,11 +294,14 @@ Moved(cv, s) ==
     IF ~Pull THEN cv
     ELSE [cv EXCEPT !.st = IF cv.ph = "none" THEN "ok" ELSE Worse(@, s),
                     !.ts = [p \in Takers |->
-                              IF pc[p] \in {"w", "b"} THEN Worse(@[p], s) ELSE @[p]]]
+                              IF pc[p] \in {"w", "b"} THEN Worse(@[p], s) ELSE @[p]],
+                    !.fe = [i \in DOMAIN cv.fe |->
+                              [cv.fe[i] EXCEPT !.st = Worse(@, s)]]]
 
 \* In English: "A reset or the candidate's connection closing discards the
 \* candidate in fetch (ls.fetch.Fork = nil today): the phase is none. A
-\* taken candidate is not in fetch and is not touched."
+\* taken candidate is not in fetch and is not touched; with "slots" no
+\* fetched one is either (DiscardCandidate drops the requested slot)."
 Discard(cv) == IF ~Pull THEN cv ELSE [cv EXCEPT !.ph = "none", !.st = "ok"]
 
 \* In English: "p, at "w", takes CS when it is free."
@@ -717,6 +739,7 @@ FkFetch(x) ==
     /\ Pull /\ cand.k < 2 /\ live[x]
     /\ \/ cand.ph = "none"
        \/ Fork = "overwrite" /\ cand.ph = "fetched"
+       \/ Slots
     /\ fc' = x
     /\ cand' = [cand EXCEPT !.ph = "req", !.st = "ok", !.k = @ + 1]
     /\ UNCHANGED <<Others, fl>>
@@ -728,8 +751,13 @@ FkFetch(x) ==
 \* terminal event, 223-225, so a fetched candidate has no timeout)."
 FkDone ==
     /\ Pull /\ cand.ph = "req"
-    /\ \/ /\ cand' = [cand EXCEPT !.ph = "fetched"]
+    /\ \/ /\ ~Slots
+          /\ cand' = [cand EXCEPT !.ph = "fetched"]
           /\ UNCHANGED fc
+       \/ /\ Slots
+          /\ cand' = [cand EXCEPT !.ph = "none", !.st = "ok",
+                                  !.fe = Append(@, [x |-> fc, st |-> cand.st])]
+          /\ fc' = None
        \/ /\ cand' = Discard(cand)
           /\ fc' = None
     /\ UNCHANGED <<Others, fl>>
@@ -740,10 +768,15 @@ FkDone ==
 \* and goes for CS, Pipeline.SwitchFork [S9]. No generation is read before
 \* CS (decision R3)."
 TkTake(p) ==
-    /\ Pull /\ pc[p] = "idle" /\ cand.ph = "fetched"
-    /\ arg' = [arg EXCEPT ![p] = fc]
-    /\ fc' = None
-    /\ cand' = [cand EXCEPT !.ph = "none", !.st = "ok", !.ts[p] = cand.st]
+    /\ Pull /\ pc[p] = "idle"
+    /\ \/ /\ ~Slots /\ cand.ph = "fetched"
+          /\ arg' = [arg EXCEPT ![p] = fc]
+          /\ fc' = None
+          /\ cand' = [cand EXCEPT !.ph = "none", !.st = "ok", !.ts[p] = cand.st]
+       \/ /\ Slots /\ cand.fe # <<>>
+          /\ arg' = [arg EXCEPT ![p] = Head(cand.fe).x]
+          /\ cand' = [cand EXCEPT !.fe = Tail(@), !.ts[p] = Head(cand.fe).st]
+          /\ UNCHANGED fc
     /\ pc' = [pc EXCEPT ![p] = "w"]
     /\ UNCHANGED <<csh, live, done, evq, ccq, rsq, sess, orb, buf, hist, mm, rbc,
                    coal, fresh, lastAct, q, owner, sel, batch, held, hph, css,
@@ -755,7 +788,7 @@ TkTake(p) ==
 \* in fetch or taken."
 GenMove ==
     /\ Pull /\ "gen" \notin n.ran
-    /\ cand.ph # "none" \/ \E p \in Takers : pc[p] \in {"w", "b"}
+    /\ cand.ph # "none" \/ cand.fe # <<>> \/ \E p \in Takers : pc[p] \in {"w", "b"}
     /\ n' = [n EXCEPT !.ran = @ \cup {"gen"}]
     /\ cand' = Moved(cand, "gen")
     /\ UNCHANGED <<pc, arg, csh, live, done, evq, ccq, rsq, sess, orb, buf, hist,
@@ -909,16 +942,37 @@ CandidateNotLost ==
                             \/ cand'.ph = "none"]_<<cand, fc>>
 
 \* In English: "M5: at most one candidate is between TakeCandidate and the
-\* end of Switcher.Next (taken, waiting for or holding CS)."
+\* end of Switcher.Next (taken, waiting for or holding CS). The serial
+\* fork loop; the code ("slots") does not have it."
 OneSwitchAtATime == Cardinality({p \in Takers : pc[p] \in {"w", "b"}}) <= 1
+
+\* In English: "What the code guarantees: at most one switch holds CS, from
+\* its tip check to the end of its install. Validations overlap. (Here the
+\* switch is one CS step, so this follows from TakeCS; the teeth are in
+\* LedgerStateForkCandidates, TakeSlotsNoLockBug.)"
+SwitchesSerial == Cardinality({p \in Takers : pc[p] = "b"}) <= 1
+
+\* In English: "With "slots": a fetched candidate leaves the FIFO only by
+\* being taken, oldest first; no request, reset or close drops or
+\* reorders one (NotLostToRequest, NotLostToReset)."
+\* Literally: "always, the FIFO's connections are unchanged, lose their
+\* head, or gain one at the end."
+FeX(f) == [i \in DOMAIN f |-> f[i].x]
+FetchedKept ==
+    [][\/ FeX(cand'.fe) = FeX(cand.fe)
+       \/ cand.fe # <<>> /\ FeX(cand'.fe) = Tail(FeX(cand.fe))
+       \/ \E y \in Peers : FeX(cand'.fe) = Append(FeX(cand.fe), y)]_cand
 
 \* In English: "M5: no switch to a candidate the ledger moved past since it
 \* was requested (tip or generation): the stale-switch property the
 \* dropped early generation checks lean on the guard for."
 NoStaleSwitch == ~fl.staleSw
 
-\* In English: "M5 liveness: a fetched candidate is taken or discarded."
-FetchedEventuallyTaken == [](cand.ph = "fetched" => <>(cand.ph # "fetched"))
+\* In English: "M5 liveness: a fetched candidate is taken or discarded;
+\* with "slots", the FIFO empties."
+FetchedEventuallyTaken ==
+    [](cand.ph = "fetched" \/ cand.fe # <<>> =>
+         <>(cand.ph # "fetched" /\ cand.fe = <<>>))
 
 \* In English: "The order graph: today CS, RB, NH and AP are on no cycle of
 \* this module's pairs joined with the known ones (the known cycle among
