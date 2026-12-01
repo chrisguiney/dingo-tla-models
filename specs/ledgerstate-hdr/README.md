@@ -134,7 +134,9 @@ emitted for, no reset, tip gate re-read with the nonce) pass.
 `PairedConsistent`, `NonceRepairedBeforeRestore` (`HdrNonce`): a paired reader
 sees the cache cover the tip's epoch; the restore event is emitted only after
 the published nonce is the tip's. `PublishedNonceMatchesTip`, `UnpairedConsistent`
-and `EagerFresh` fail in the code.
+and `EagerFresh` fail in the code. `HdrNonceTarget` checks `UnpairedConsistent`
+with `UnpairedOn = FALSE`: the target has no unpaired reader (every load in
+`nonce.Epochs` is paired), so it holds by construction there.
 
 ### Constants
 
