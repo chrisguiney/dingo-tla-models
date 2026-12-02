@@ -2563,10 +2563,23 @@ failing step. Each file is JSON: `spec`, `config`, `specHash` (sha256 of
 the module and the modules it extends from the same directory), `kind`,
 `violated`, `divergeAt`, `seed` (simulations) and `steps`, each `{"i",
 "action", "state"}` with `action` the step's `act` and `state` every
-variable. Stutter steps are dropped. `corpus/blockfetch/` holds 20
-simulations of `LedgerStateBlockFetchTarget.cfg` (seed 1, depth 80) and one
-counterexample per `LedgerStateBlockFetch*Bug.cfg` (39). Simulations run with 8
-workers, so a seed does not pin the traces.
+variable. Stutter steps are dropped.
+
+`corpus/blockfetch/` (85 files, about 8 MB) holds, all at seed 1 and depth
+80:
+
+- 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
+- 16 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
+  fork goroutine); `--num 16` is the smallest that reaches the waiter's
+  `Await` and `Cancel`;
+- 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (39).
+
+A seed reproduced the same simulations with 8 and 12 workers;
+counterexamples keep their violated property but can take another
+interleaving or length. No trace has the input `Drained`, the effect
+`Resync` or the waiter's `Woken`. No simulation sets `VerifyErr`: its
+passing configs model the dedupe-note fix, not the base behaviour.
 
 ### Not modelled
 
