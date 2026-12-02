@@ -2565,7 +2565,7 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped. `corpus/blockfetch/` holds 20
 simulations of `LedgerStateBlockFetchTarget.cfg` (seed 1, depth 80) and one
-counterexample per `LedgerStateBlockFetch*Bug.cfg` (35). Simulations run with 8
+counterexample per `LedgerStateBlockFetch*Bug.cfg` (39). Simulations run with 8
 workers, so a seed does not pin the traces.
 
 ### Not modelled
