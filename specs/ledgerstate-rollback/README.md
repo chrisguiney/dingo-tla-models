@@ -127,19 +127,23 @@ fence step that moves `txValidationTransitions`, the pin); Go's RWMutex rule
 (a blocked `Lock` stops new `RLock`s) is explicit. Goroutines: header
 admission (intake → pin → fetch), the ledger pipeline (one goroutine: chunk,
 replay recovery, at-tip recovery or iterator rollback per round), the peer
-rollback, the evaluation goroutine (`ls` W → publish).
+rollback, the evaluation goroutine (`ls` W → publish), and with `InsOn` the
+chain insert of fetched blocks (exclusion lock → chain → audit).
 
 | Constant | Meaning |
 | --- | --- |
-| `Mode` | `"current"`: `currentTip`/`mithrilLedgerSlot` read under `ls` R; `"target"`: through `tip.Reader` / `nonce.Book` |
+| `Mode` | `"current"`: `currentTip`/`mithrilLedgerSlot` read under `ls` R; `"target"`: through `tip.Reader` / `nonce.Book`; `"adopted"`: the target with the block-fetch shell's lock a leaf (`Client.mu`, the header takes only it under the pin) and `blockInsertMutex` where recovery and the peer rollback held the fetch mutex (DESIGN-state-pattern.md 11.9 open point 2) |
+| `InsOn` | the chain insert runs: under the fetch mutex (current, target) or `blockInsertMutex` (adopted) |
 | `IntentPending` | a rollback intent is pending when a recovery rewinds |
 | `Eval` | an evaluation goroutine publishes (protocol-version bump or hard-fork stability) |
 | `PeerOn`, `PipeKinds`, `PipeRounds` | which paths run |
-| `Mut` | `ReadsLs`, `WriterBeforeFetch`, `NoBoundary` |
+| `Mut` | `ReadsLs`, `WriterBeforeFetch`, `NoBoundary`; adopted: `InsertUnderPin` (the insert takes `blockInsertMutex` under the pin), `HdrInsertUnderPin` (the header path does), `InsertNoLock`, `PeerNoInsertLock` (the peer rollback keeps no exclusion) |
 
 Properties: deadlock check; `TypeOK`, `Exclusive`; `PinSafe` (nobody waits
-for `ls` or for the fence's write side while holding fetch); `AllDone`
-(liveness).
+for `ls` or for the fence's write side while holding fetch); `PinRankSafe`
+(the same for every lock a pin holder takes, computed from the programs);
+`InsertExcluded` (no insert is inside its chain write while a recovery
+rewind or the peer rollback holds the writer); `AllDone` (liveness).
 
 ### `RollbackRunner.tla`
 
@@ -179,6 +183,15 @@ symmetry reduction is declared).
 | `RollbackLocksTargetWriterFirst` | passes (496): swapping fetch and W in recovery is harmless, RB serializes every rollback path |
 | `RollbackLocksTargetWriterFirstBug` | **deadlocks** (614): the swap without RB |
 | `RollbackLocksTargetLive` | `AllDone` passes (1,832) |
+| `RollbackLocksCurrentInsert` | passes with `InsertExcluded` (25,484): today's fetch mutex keeps inserts out |
+| `RollbackLocksAdopted` | passes with `PinSafe`, `PinRankSafe`, `InsertExcluded`, evaluation and peer (49,880) |
+| `RollbackLocksAdoptedIntent` | passes with a pending intent (13,116): F-R1 is gone |
+| `RollbackLocksAdoptedLive` | `AllDone` passes (3,576) |
+| `RollbackLocksAdoptedPeerIntentBug` | **deadlocks** (7): F-R3 is kept |
+| `RollbackLocksAdoptedInsertUnderPinBug` | **deadlocks** (13): the insert holds the pin and waits for `blockInsertMutex`; recovery holds it and W and, finishing a pending intent, waits for the fence (F-R1 moved) |
+| `RollbackLocksAdoptedHdrInsertUnderPinBug` | **deadlocks** (15): the same with the header path taking `blockInsertMutex` under the pin |
+| `RollbackLocksAdoptedInsertNoLockBug` | **fails** `InsertExcluded` (8) |
+| `RollbackLocksAdoptedPeerNoInsertLockBug` | **fails** `InsertExcluded` (7): the peer rollback must take `blockInsertMutex` too |
 | `RollbackRunnerCurrent`, `RollbackRunnerTarget` | pass core (2,868 each) |
 | `RollbackRunnerCurrentTwo`, `TargetTwo` | pass core (1,661 each) |
 | `RollbackRunnerCurrentCrash`, `TargetCrash` | pass `ConvergedView`, `Recovered`, `NonceHealed` with a crash at any step (958 each) |
@@ -218,6 +231,27 @@ closes:
   (`state.go` 11492→11504, 11803→11807) holding `ls` W and waiting for the
   fence. F-N1's planned fix (the fetch handler's snapshot reads) does not
   cover this read.
+
+### `blockInsertMutex` (DESIGN-state-pattern.md 11.9 open point 2)
+
+With the block-fetch shell's lock a leaf, the header admission holds the
+pin only across that leaf, so no pin holder waits for a lock a rollback
+holds across the fence's write side, and F-R1 disappears
+(`AdoptedIntent`, `AdoptedLive`). `blockInsertMutex` keeps inserts out of
+both recovery rewinds and the peer rollback (`Adopted`), and no new cycle
+appears. Two conditions:
+
+- No path may take `blockInsertMutex` while it holds the pin. Recovery
+  holds `blockInsertMutex` across the fence's write side (the pending
+  intent's begin and publish), so a pin holder waiting for it closes F-R1
+  again (`AdoptedInsertUnderPinBug`, `AdoptedHdrInsertUnderPinBug`). The
+  rank "after the generation pin, before the writer" permits exactly that
+  edge; the order the programs need is `blockInsertMutex` before the
+  pin's write side, with the pin's read side never held across it.
+- The peer rollback (`state.go` 5493 at `8a7cac626`) holds the fetch lock
+  across its generation advance, the chain truncation and the restore on
+  refusal, so it must take `blockInsertMutex` too
+  (`AdoptedPeerNoInsertLockBug`).
 
 ## Three-way table
 

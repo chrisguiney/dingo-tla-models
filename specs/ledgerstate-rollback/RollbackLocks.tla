@@ -67,6 +67,17 @@
 (* ls.RLock remains on these paths; tip.Store.Publish keeps the store     *)
 (* lock -> fence order.                                                    *)
 (*                                                                         *)
+(* Adopted (DESIGN-state-pattern.md 9 and 11.9 open point 2, Mode =     *)
+(* "adopted"): the target with the block-fetch shell's lock a leaf        *)
+(* (Client.mu, "cmu"), held only around a side-effect-free step, and the  *)
+(* exclusion of chain inserts moved to LedgerState.blockInsertMutex       *)
+(* ("bim"): the two recovery rewinds and the peer rollback hold it where  *)
+(* they held the fetch mutex, the chain-insert effect takes it around the *)
+(* chain write, and the header admission takes only the leaf under the    *)
+(* pin. InsOn adds the insert's goroutine (the block-fetch subscriber     *)
+(* performing InsertBlocks; today the same write under the fetch mutex,   *)
+(* chainsync.go flushPendingBlockfetchBlocksDeferred at 8a7cac626).       *)
+(*                                                                         *)
 (* Abstracted: the database worker wait (no lock), the destructive        *)
 (* transition (a database-level gate no other modelled goroutine holds),  *)
 (* chain-internal locks, rewardPrecomputeMu and other leaves taken and    *)
@@ -82,18 +93,21 @@ CONSTANTS
     Eval,           \* a protocol-version / hard-fork evaluation publishes
     PeerOn,         \* a peer-driven rollback runs
     PipeKinds,      \* programs the ledger pipeline may run, one per round
-    PipeRounds      \* rounds of the pipeline goroutine
+    PipeRounds,     \* rounds of the pipeline goroutine
+    InsOn           \* a chain insert of fetched blocks runs
 
-ASSUME Mode \in {"current", "target"}
-ASSUME Mut \subseteq {"ReadsLs", "WriterBeforeFetch", "NoBoundary"}
+ASSUME Mode \in {"current", "target", "adopted"}
+ASSUME Mut \subseteq {"ReadsLs", "WriterBeforeFetch", "NoBoundary",
+                      "InsertUnderPin", "HdrInsertUnderPin", "InsertNoLock",
+                      "PeerNoInsertLock"}
 ASSUME PipeKinds \subseteq {"chunk", "recover", "atTip", "iter"}
 
 NONE == "none"
 
 \* In English: "The goroutines: header admission, the ledger pipeline,
-\* the peer rollback and the evaluation goroutine."
-\* Literally: "Procs is the set of these four strings."
-Procs == {"hdr", "pipe", "peer", "eval"}
+\* the peer rollback, the evaluation goroutine and the chain insert."
+\* Literally: "Procs is the set of these five strings."
+Procs == {"hdr", "pipe", "peer", "eval", "ins"}
 
 \* In English: "Locks that have a shared (read) side."
 \* Literally: "RW is the set of these three strings."
@@ -102,10 +116,16 @@ RW == {"gather", "ls", "fence"}
 \* In English: "Every lock the programs use: chainsyncMutex, rollbackMutex,
 \* the gather lock, continuationAuditMutex, the fetch mutex, the writer
 \* mutex, the chain's batchCommitMutex, rewardPrecomputeWriteMu, the
-\* embedded ls RWMutex and the fence (txValidationCommitMutex)."
-\* Literally: "Locks is the set of these ten strings."
+\* embedded ls RWMutex, the fence (txValidationCommitMutex), and in the
+\* adopted mode blockInsertMutex and the shell's leaf Client.mu."
+\* Literally: "Locks is the set of these twelve strings."
 Locks == {"intake", "rb", "gather", "audit", "fetch", "tem", "chain",
-          "rwm", "ls", "fence"}
+          "rwm", "ls", "fence", "bim", "cmu"}
+
+\* In English: "The lock that keeps chain inserts out of a rollback's
+\* window: the fetch mutex, or blockInsertMutex in the adopted mode."
+\* Literally: "bim when Mode is adopted, else fetch."
+ExLock == IF Mode = "adopted" THEN "bim" ELSE "fetch"
 
 \* ---- program steps ----
 \* In English: "Take lock l exclusively / shared; release it; take and
@@ -162,7 +182,7 @@ Preflight == (IF IntentPending THEN IntentRecovery ELSE <<>>) \o ReadLs
 \* Literally: "two acquisitions in code order, or swapped."
 RewindLocks ==
     IF "WriterBeforeFetch" \in Mut
-    THEN <<X("tem"), X("fetch")>> ELSE <<X("fetch"), X("tem")>>
+    THEN <<X("tem"), X(ExLock)>> ELSE <<X(ExLock), X("tem")>>
 
 \* In English: "rollbackMutex around a recovery; the NoBoundary mutation
 \* drops it."
@@ -177,7 +197,7 @@ RbOut == IF "NoBoundary" \in Mut THEN <<>> ELSE <<U("rb")>>
 Recover ==
     RbIn \o <<X("audit"), U("audit")>> \o RewindLocks \o Preflight
         \o <<X("chain"), U("chain")>>
-        \o <<U("tem"), U("fetch"), X("audit"), U("audit")>>
+        \o <<U("tem"), U(ExLock), X("audit"), U("audit")>>
         \o LedgerRollback \o RbOut
 
 \* In English: "The at-tip rewind finishes a pending intent first (1282),
@@ -189,7 +209,7 @@ AtTip ==
     RbIn \o <<X("audit"), U("audit")>> \o RewindLocks
         \o (IF IntentPending THEN IntentRecovery ELSE <<>>)
         \o <<X("chain")>> \o ReadLs \o <<U("chain")>>
-        \o <<U("tem"), U("fetch"), X("audit"), U("audit")>>
+        \o <<U("tem"), U(ExLock), X("audit"), U("audit")>>
         \o LedgerRollback \o RbOut
 
 \* In English: "A block-apply chunk [L5]."
@@ -202,18 +222,47 @@ Chunk == Begin \o <<X("tem")>> \o ReadLs \o <<U("tem")>> \o Publish \o Finish
 \* Literally: "the concatenation of these step sequences."
 Iter == <<X("rb"), X("tem")>> \o ReadLs \o LedgerRollback \o <<U("tem"), U("rb")>>
 
+\* In English: "The peer rollback's exclusion of inserts across its
+\* generation advance, the chain truncation and the generation restore on
+\* refusal (state.go 5493 at 8a7cac626); none under the PeerNoInsertLock
+\* mutation (the adopted shell without it)."
+\* Literally: "the exclusion lock's acquisition (release), or nothing."
+PeerExIn == IF "PeerNoInsertLock" \in Mut THEN <<>> ELSE <<X(ExLock)>>
+PeerExOut == IF "PeerNoInsertLock" \in Mut THEN <<>> ELSE <<U(ExLock)>>
+
 \* In English: "The peer rollback [L4]: its preflight runs inside the
 \* chain's RollbackDeferredWithPreflight barrier (state.go 5634)."
 \* Literally: "the concatenation of these step sequences."
 Peer ==
     <<X("intake"), X("rb")>> \o ReadLs
-        \o <<X("gather"), X("fetch"), X("tem"), X("chain")>> \o Preflight
-        \o <<U("chain"), U("tem"), U("fetch")>> \o LedgerRollback
+        \o <<X("gather")>> \o PeerExIn \o <<X("tem"), X("chain")>> \o Preflight
+        \o <<U("chain"), U("tem")>> \o PeerExOut \o LedgerRollback
         \o <<U("gather"), U("rb"), U("intake")>>
 
-\* In English: "Header admission [L1]: intake, the pin, the fetch mutex."
-\* Literally: "six steps."
-Hdr == <<X("intake"), Pin, X("fetch"), U("fetch"), U("fence"), U("intake")>>
+\* In English: "Header admission [L1]: intake, the pin, the fetch mutex;
+\* adopted, the shell's leaf lock instead, and under the
+\* HdrInsertUnderPin mutation blockInsertMutex too (a header path that
+\* performs an insert with the pin held, which the plan's rank, after the
+\* pin, would allow)."
+\* Literally: "six steps, or six or eight in the adopted mode."
+Hdr ==
+    IF Mode = "adopted"
+    THEN <<X("intake"), Pin, X("cmu"), U("cmu")>>
+           \o (IF "HdrInsertUnderPin" \in Mut THEN <<X("bim"), U("bim")>> ELSE <<>>)
+           \o <<U("fence"), U("intake")>>
+    ELSE <<X("intake"), Pin, X("fetch"), U("fetch"), U("fence"), U("intake")>>
+
+\* In English: "The chain insert of fetched blocks: under the exclusion
+\* lock, the chain write (its stamp checked under the chain's mutex) and
+\* the continuation audit. InsertNoLock: without the exclusion lock.
+\* InsertUnderPin: the generation pin held around it (the plan's rank,
+\* after the pin, would allow it); a failed pin skips the insert."
+\* Literally: "the step sequence for each case."
+InsWrite == <<X("chain"), U("chain"), X("audit"), U("audit")>>
+InsProg ==
+    LET body == IF "InsertNoLock" \in Mut THEN InsWrite
+                ELSE <<X(ExLock)>> \o InsWrite \o <<U(ExLock)>>
+    IN IF "InsertUnderPin" \in Mut THEN <<Pin>> \o body \o <<U("fence")>> ELSE body
 
 \* In English: "The evaluation goroutine [L6]: ls.Lock and a publish."
 \* Literally: "ls exclusive, the fence briefly, release."
@@ -267,6 +316,7 @@ Init ==
                  CASE p = "hdr"  -> Hdr
                    [] p = "peer" -> IF PeerOn THEN Peer ELSE <<>>
                    [] p = "eval" -> IF Eval THEN EvalProg ELSE <<>>
+                   [] p = "ins"  -> IF InsOn THEN InsProg ELSE <<>>
                    [] p = "pipe" -> <<>>]
     /\ pc = [p \in Procs |-> 1]
     /\ rounds = PipeRounds
@@ -375,6 +425,41 @@ PinSafe ==
             ~(Cur(p).l = "ls" /\ Cur(p).op = "acq")
             /\ ~(Cur(p).l = "fence" /\ Cur(p).m = "w"
                  /\ Cur(p).op \in {"acq", "brief"})
+
+\* In English: "The locks some program takes while it holds the pin."
+\* Literally: "every lock acquired at a step after a pin step of the same
+\* program with no release of the fence between."
+PinLocks ==
+    UNION {{q[j].l : j \in {j \in 1..Len(q) :
+                  /\ q[j].op = "acq"
+                  /\ \E i \in 1..(j - 1) :
+                       /\ q[i].op = "pin"
+                       /\ ~\E k \in (i + 1)..(j - 1) : q[k].op = "rel" /\ q[k].l = "fence"}}
+           : q \in {Hdr, InsProg}}
+
+\* In English: "PinRankSafe (PinSafe for whatever lock a pin holder takes):
+\* nobody waits for ls or for the fence's exclusive side while holding a
+\* lock that a pin holder takes."
+\* Literally: "for every goroutine holding a lock of PinLocks, its current
+\* step does not acquire ls, nor the fence exclusively."
+PinRankSafe ==
+    \A p \in Procs :
+        (Holds(p) \cap PinLocks # {} /\ Running(p)) =>
+            ~(Cur(p).l = "ls" /\ Cur(p).op = "acq")
+            /\ ~(Cur(p).l = "fence" /\ Cur(p).m = "w"
+                 /\ Cur(p).op \in {"acq", "brief"})
+
+\* In English: "InsertExcluded: no chain insert is inside its write while a
+\* recovery rewind or the peer rollback holds the writer around its
+\* truncation, undo preflight and (peer) generation advance."
+\* Literally: "never ins holds chain or audit while pipe runs Recover or
+\* AtTip, or peer runs, holding tem."
+InsWriting == Running("ins") /\ Holds("ins") \cap {"chain", "audit"} # {}
+RollbackWindow(p) ==
+    /\ Running(p) /\ "tem" \in Holds(p)
+    /\ \/ p = "peer"
+       \/ p = "pipe" /\ prog["pipe"] \in {Recover, AtTip}
+InsertExcluded == ~(InsWriting /\ \E p \in {"pipe", "peer"} : RollbackWindow(p))
 
 \* In English: "Every goroutine finishes (liveness, under FairSpec)."
 \* Literally: "eventually always none is running and no rounds are left."
