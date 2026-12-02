@@ -2756,3 +2756,211 @@ or an alternative on the batch).
    connection becomes the next batch's alternative and its late range end
    is taken as the alternative's (`TargetAltEndByConnBug`, 23 steps).
 
+
+## Block fetch as one state machine (DESIGN-state-pattern.md 9)
+
+`LedgerStateBlockFetch.tla` re-cuts `LedgerStateBlocks.tla` to the adopted
+pattern; `LedgerStateBlockFetchRefinement.tla` checks it against base.
+`LedgerStateBlocks` and its configs are unchanged and stay the comparison.
+No machine exists in code yet (Dingo `ledgerstate-refactor` at
+`8a7cac626` still has `requests.Table`, `batches.Pump`, `candidates.Queue`
+behind `blockfetch.Client`), so the actions name the design.
+
+### What the model holds
+
+- One coordinator step per input, under the one lock: `rq`
+  (`requests.Machine`), `bt` (`batches.Machine`) and `cd`
+  (`candidates.Machine`) change together. Children's effects on each other
+  are sibling calls inside the step: a candidate's `Claim` lapses the batch
+  in the claim's own step, a batch's end/fail/drop ends its tickets, the
+  routing (`Owner`) is read inside the step.
+- Each coordinator effect is a pending item of the caller that stepped it
+  (`fx[p]`), performed as its own later step; an acknowledged effect's
+  result is that caller's next input (`todo[p]`). `Perform` picks how the
+  shell runs a step's effects: `"rounds"` (8.4 `run`), `"depth"` (each
+  result stepped as soon as it returns), `"locked"` (comparison: no other
+  caller steps while one performs).
+- Callers: intake (`in`: Headers, Fetch, Request, Forget, the replay slot),
+  the subscriber (`sub`), the batch loop (`fw`), the timer and deadline
+  driver (`tm`: `Expire` with the time as input), the fork loop (`fk`:
+  Take, preflight, chain rollback, Reset, Install; holds chainsyncMutex
+  from Take until Install's effects are performed), the capacity waiter
+  (`wt`, reads the published reading) and Close (`cl`).
+- Deadlines are machine state: the primary's (`bt.pdl`), each orphan's
+  (`bt.orph`, #7026), the candidate's (`cd.rq.dl`, armed at begin and at
+  bind, #7027).
+- `act` records each step (`{"input": ...}`, `{"perform": ...}`,
+  `{"shell": ...}`, `{"env": ...}`) for trace export; it is write-only and
+  every exhaustive config sets `VIEW vw` (all variables but `act`), so state
+  counts are those of the model without it.
+
+| Effect | Class | Receiver in the model | Config that removes the class |
+| --- | --- | --- | --- |
+| `SendRange` | acknowledged: `Bound` / `RequestFailed`; the alternative only at the primary's `Bound` | peer queue `srv`; a closed connection fails it, a blocking stall holds it until recycled | `AltBeforeBindBug`, `RefinementBeforeBindBug` |
+| `InsertBlocks` | acknowledged: `Inserted`, one in flight; stamp checked with the write | `ch` (generation, applied hashes, last sequence) | `InsertNoAckBug`, `InsertNoAckOrderBug`; pin: `InsertNoPinBug` |
+| `RecycleConn` | idempotent (a set) | `env.rcq` | duplicates are no-ops by construction |
+| `Resync` | idempotent, commutative (a count) | `env.rsy` | - |
+| `WakeLoop` | idempotent (a flag), notify | `env.wake`; the loop reads the view | `ContNotLost` |
+| `PublishCapacity` | versioned by the view's version, `2 * ends + busy` | `cap` | `CapEndsBug` (end count only), `CapNoneBug` |
+| `OfferReplay` | versioned by generation, checked again at use | `rp`, taken by intake | `ReplayStaleBug` |
+| `ForkReady` | notify-only | `env.frk`; the fork loop reads `cd.fe` | `ForkNotLost` |
+
+Not an effect: the candidate's wait for an idle connection (intake waits on
+the view; it is never needed, finding 3) and the chain rollback (chain I/O by
+the fork loop, outside the machines; it is why the insert pin and the
+replay's use-time check exist).
+
+New or restated properties: `NoRunOnLapsedClaim` (replaces
+`NoStepOnLapsedClaim`, now a state invariant), `InsertOrdered`,
+`OneInsertInFlight`, `ReadingNewest`, `ReadingSettles`,
+`StaleReplayIgnored`, `HeldNotRefetched`, `OneLiveUnboundPerConn`,
+`ContNotLost`, `ForkNotLost`, `NoLiveTicketOnDeadConn`,
+`NoInstallAfterPumpClose`, `CandNeverWaits` (probe, holds), `SendReturns`
+(liveness). Carried: the claim, rank, alternative, close and switch
+properties of `LedgerStateBlocks`.
+
+### Results
+
+TLC 2.19 through `heavy-run`; pass configs 12 workers, Bug configs 8.
+Two connections (symmetry on safety configs), `MaxCand = 1`,
+`MaxExpire = 1`; `MaxRange` 2 unless the row says 1.
+
+| Config | Verdict | Distinct | Depth / trace |
+| --- | --- | --- | --- |
+| `Target` (alternatives) | passes | 668,647 | 49 |
+| `TargetFork` (forks, waiter; range 1) | passes | 976,617 | 46 |
+| `TargetClose` (Close, forks; range 1) | passes | 1,125,891 | 53 |
+| `TargetStall` (blocking stall, no alternative) | passes | 192,802 | 45 |
+| `TargetMute` | passes | 59,369 | 38 |
+| `TargetDepth` (`"depth"`, forks; range 1) | passes | 246,655 | 44 |
+| `TargetLocked` (`"locked"`, forks; range 1) | passes | 15,948 | 44 |
+| `AltDedupeBuffer` (ported `TargetAltDedupeBufferBug`) | passes | 668,554 | 49 |
+| `IdleRank` (ported `IdleRankBug`) | passes | 93,930 | 38 |
+| `Refinement` (`BaseRefined`, `ObsInv`, `ReadMatchesBase`; forks, range 1) | passes | 238,999 | 44 |
+| `LiveTarget` (`CandBegins`, `LapseSeen`, `SendReturns`; range 1) | passes | 136,770 | 34 |
+| `LiveTargetClose` (`CloseReturns`, `SendReturns`) | passes | 48,788 | 38 |
+| `LiveTargetStall` (`SendReturns`, `CloseReturns`) | passes | 506,972 | 43 |
+| `LockedCapEnds`, `LockedCapNone` | pass | 33,247 | 49 |
+| `LockedInsertNoAck` | passes | 15,948 | 44 |
+| `LockedHeldRefetch` | fails `HeldNotRefetched` | - | 16 |
+| `LockedReplayStale` | fails `StaleReplayIgnored` | - | 26 |
+| `InsertNoAckBug` | fails `OneInsertInFlight` | - | 19 |
+| `InsertNoAckOrderBug` | fails `InsertOrdered` | - | 21 |
+| `InsertNoPinBug` | fails `QueueContiguous` | - | 18 |
+| `AltBeforeBindBug` | fails `ReservedShape` | - | 7 |
+| `RefinementBeforeBindBug` | fails `BaseRefined` | - | 3 |
+| `CapEndsBug` | fails `ReadingNewest` | - | 15 |
+| `CapNoneBug` | fails `ReadingNewest` | - | 10 |
+| `ReplayStaleBug` | fails `StaleReplayIgnored` | - | 22 |
+| `HeldRefetchBug` | fails `HeldNotRefetched` | - | 10 |
+| `IdleRank`'s twin `SymmetricClaimBug` | fails `NotLostToBatch` | - | 6 |
+| `AltBusyBug` | fails `AltOnlyIdle` | - | 15 |
+| `AltDrainingBug` | fails `AltNotDraining` | - | 10 |
+| `AltEndedEarlyBug` | fails `AltNotDraining` | - | 29 |
+| `AltDedupeBug` | fails `NoDoubleApply` | - | 11 |
+| `AltLapseBatchBug` | fails `AltLapseKeepsBatch` | - | 9 |
+| `AltLapseDropBug` | fails `AltLapseKeepsBatch` | - | 12 |
+| `AltEndByConnBug` | fails `LateDropped` | - | 21 |
+| `SwitchSplitBug` | fails `NoRollbackAfterClosed` | - | 10 |
+| `SwitchNoCheckBug` | fails `NoRollbackAfterClosed` | - | 9 |
+| `CloseNoWaitBug` | fails `NoInstallAfterPumpClose` | - | 17 |
+| `BeginAfterCloseBug` | fails `NoBeginAfterClosed` | - | 5 |
+| `CandRecycleBug` | fails `CandidateTimeoutSparesBound` | - | 5 |
+| `CandOwnBug` (probe, kept class) | fails `CandOwnEvents` | - | 14 |
+| `LiveReleasedBlockBug` (#7026 reverted) | deadlock | - | 28 |
+| `LiveCandBlockBug` (#7027 reverted) | deadlock | - | 3 |
+| `LiveCloseTimerFirstBug` | deadlock | - | 15 |
+
+Trace lengths count states, initial included. The existing Blocks configs
+are untouched; re-run as a check: `Base` 3,392,139 / 62, `Target` 64,789 /
+48, `TargetAlt` 810,335 / 65, `TargetRefinementAlt` 2,315,650 / 70,
+`IdleRankBug` and `TargetAltLapseDropBug` still fail on their properties.
+
+### Findings
+
+1. **Sound.** Every invariant above holds under `"rounds"` and `"depth"`,
+   with alternatives, forks, Close, stalls and Forget, and the cut refines
+   base. No effect needs to be performed before another caller's step.
+2. **The takeover window is gone.** A candidate's claim lapses the batch
+   inside its own step, so `NoRunOnLapsedClaim` holds as a state invariant
+   (DESIGN-state-pattern.md 8.5 expected `NoStepOnLapsedClaim` to fail),
+   the claim context and both lapse wakes (35.16 #1, 35.17 #1) have nothing
+   to do, and `ReadMatchesBase` holds (35.10 differences #1 and #8 do not
+   arise).
+3. **A claiming candidate never waits.** Its claim releases the batch's
+   requests on the connection and discards the previous candidate in the
+   same step, so the connection is always idle and the candidate begins at
+   once (`CandNeverWaits` holds in every pass config). The `IdleLimit` wait
+   is unreachable, and the claim rank stops being load-bearing for
+   `NotLostToBatch`: `IdleRank` (K1 as worded) passes. `SymmetricClaimBug`
+   still fails (a batch claim taking a begun candidate's connection).
+4. **Two ported classes are gone by construction.** Held blocks are batch
+   state dropped in the step that tears the batch down, so dedupe against
+   every held block (`AltDedupeBuffer`) equals per-batch dedupe, and the
+   `FlushBy` question does not arise.
+5. **`PublishCapacity` versioned by end count is not enough**
+   (`CapEndsBug`, 15 states). A batch's end (end count 1, idle) and the next
+   begin (end count 1, busy) carry the same count; performed by two
+   callers in the other order the stale "idle" wins. The version must rise
+   on every change of the reading (`2 * ends + busy`, or a step counter).
+6. **`OfferReplay` must be checked against the chain's generation at use,
+   not only on receipt** (`LockedReplayStale` fails even with effects under
+   the lock, 26 states): the rollback is chain I/O outside the coordinator,
+   so an offer can go stale in the slot.
+7. **The insert pin is load-bearing; the insert acknowledgement is, in this
+   cut, only an ordering guarantee.** Without the stamp check under the
+   pin a batch's insert performed after the fork loop's rollback lands on
+   the ancestor (`InsertNoPinBug`, 18). Without the acknowledgement two
+   inserts are in flight (19) and the fork's overtakes the older batch's
+   (21), but the pin drops the stale one; no chain property fails.
+   Same-generation inserts from two callers are ruled out because the fork
+   switch holds chainsyncMutex until Install's effects are performed.
+   With the acknowledgement, the fork's insert can wait behind an
+   in-flight batch insert and be performed by the subscriber after Install
+   returned.
+8. **`SendRange` acknowledgement for the alternative.** Sent with the
+   primary, a promoted alternative leaves the primary reserved before its
+   bind (`ReservedShape`, 7) and two connections begin in one step, which
+   base never does (`RefinementBeforeBindBug`, 3). No liveness harm: the
+   same caller performs both RequestRanges in order (a liveness probe with
+   a blocking stall passed and was dropped).
+9. **Close must stop the timer driver after the loops are joined**
+   (`LiveCloseTimerFirstBug`, 15): a batch loop blocked in RequestRange on
+   a stalled connection returns only when an expiry recycles it.
+10. **Per-connection send order is emission order, not wire order.** Two
+    callers' SendRanges on one connection are performed in either order
+    (`CandOwnBug`'s trace: the loop's retry is sent before a released
+    alternative's). Harmless for live requests, since a connection never
+    has two live unbound requests (`OneLiveUnboundPerConn`), but it feeds
+    the kept `CandOwnEvents` class.
+11. **`HeldNotRefetched`** holds. In this cut a batch's blocks never wait
+    behind another caller's insert (the only insert that can be queued is
+    the fork's), so the property's teeth are the pending and applied parts:
+    `HeldRefetchBug` re-requests a range already taken for the chain in 10
+    states. The candidate path is not covered: candidate ranges are fork
+    ranges, disjoint from the batch's in the model.
+12. **Rounds against depth-first:** no difference in any verdict. Under
+    `"locked"` the ordering mutations `CapEnds`, `CapNone`, `InsertNoAck`
+    pass, so those classes matter only across callers; `HeldRefetch` and
+    `ReplayStale` fail under `"locked"` too (they are not ordering bugs).
+
+### Trace export
+
+`scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
+writes N random behaviours of a passing config; `counterexample CFG --out
+DIR` writes the error trace of a Bug config with `divergeAt` set to the
+failing step. Each file is JSON: `spec`, `config`, `specHash` (sha256 of
+the module and the modules it extends from the same directory), `kind`,
+`violated`, `divergeAt`, `seed` (simulations) and `steps`, each `{"i",
+"action", "state"}` with `action` the step's `act` and `state` every
+variable. Stutter steps are dropped. `corpus/blockfetch/` holds 20
+simulations of `LedgerStateBlockFetchTarget.cfg` (seed 1, depth 80) and one
+counterexample per `LedgerStateBlockFetch*Bug.cfg`. Simulations run with 8
+workers, so a seed does not pin the traces.
+
+### Not modelled
+
+Three or more connections; intake-core's decoupled switch (35.23); a
+candidate range overlapping a batch range; duplicated idempotent effects
+beyond what their receivers make no-ops; `GaugeRefined` (the gauge has no
+takeover window to differ on).
