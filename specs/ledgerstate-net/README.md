@@ -2222,6 +2222,24 @@ behind `blockfetch.Client`), so the actions name the design.
 - Deadlines are machine state: the primary's (`bt.pdl`), each orphan's
   (`bt.orph`, #7026), the candidate's (`cd.rq.dl`, armed at begin and at
   bind, #7027).
+- A range has a start and an end header. When intake queues one, each open
+  peer has observed its start, or its start and end (`env.seen`, header
+  positions `2r - 1` and `2r`); the peer the headers came from has both. A
+  peer without the end header answers a RequestRange with the range end
+  alone (NoBlocks). A primary is begun only on a peer with the whole range
+  (the header source or the selected connection); the alternative is chosen
+  among peers that have observed the end header (`AltPeers = "end"`, #7071).
+- A batch block's arrival is two inputs around an acknowledged effect
+  (contradiction 2 of DESIGN-state-pattern.md 11.11): `Received` (the
+  machine's `Arrived`: the duplicate check against copies held or in
+  verification for the batch, then the block noted in `bt.vf` and `Verify`
+  emitted), the shell's `Verify`, and `Verified` (the block held if its
+  ticket is still current, else dropped). The subscriber performs `Verify`
+  before it takes its next event.
+- With `Gauges = "version"`, every step that changes the in-flight count or
+  the selected connection emits `SetGauges` with a version that rises on
+  every change (`bt.gv`); the receiver (`gg`) keeps the newest (open point
+  10 of DESIGN-state-pattern.md 11.9).
 - `act` records each step (`{"input": ...}`, `{"perform": ...}`,
   `{"shell": ...}`, `{"env": ...}`) for trace export; it is write-only and
   every exhaustive config sets `VIEW vw` (all variables but `act`), so state
@@ -2237,6 +2255,8 @@ behind `blockfetch.Client`), so the actions name the design.
 | `PublishCapacity` | versioned by the view's version, `2 * ends + busy` | `cap` | `CapEndsBug` (end count only), `CapNoneBug` |
 | `OfferReplay` | versioned by generation, checked again at use | `rp`, taken by intake | `ReplayStaleBug` |
 | `ForkReady` | notify-only | `env.frk`; the fork loop reads `cd.fe` | `ForkNotLost` |
+| `Verify` | acknowledged: `Verified`; emitted after the duplicate check | none: verification touches nothing modelled; the result carries the ticket, hash and arrival stamp | `VerifyLateBug` (held by whatever batch runs), `VerifyDupBug` (dedupe after verification) |
+| `SetGauges` | versioned by a counter that rises on every gauge change | `gg` | `GaugeNoneBug` (last write wins) |
 
 Not an effect: the candidate's wait for an idle connection (intake waits on
 the view; it is never needed, finding 3) and the chain rollback (chain I/O by
@@ -2256,6 +2276,20 @@ expires a deadline; only exits, the connection manager and the capacity
 waiter move). Carried: the claim, rank, alternative, close and switch
 properties of the former `LedgerStateBlocks` target.
 
+Added with the alternative's peer rule, the verification effect and the
+gauges: `AltHasRange` (an alternative is begun only on a peer that has
+observed the range's end header), `VerifyOnce` (no block is sent to
+verification while a copy is held or in verification for the batch: the
+dedupe precedes the verification), `BlockKeepsStamp` (every block reaches
+the chain under the stamp of the batch it arrived for), `GaugeNewest` (the
+gauge receiver never takes an older write) and `GaugeSettles` (with no
+`SetGauges` pending the gauges show the machines' state). The four
+mutations are `AltPeers = "start"` (#7071 reverted: the alternative chosen
+by the range's start header), `VerifyGate = "late"` (a block whose
+verification returns after a teardown is held by the batch running then,
+under its primary's ticket: the per-batch pending list without the
+recheck), `DedupeAt = "verified"` and `Gauges = "none"`.
+
 Two mutations go with them: `ContSplit` (the batch loop clears a due
 continuation in one step and begins it in a later one without checking
 for a running batch, the shape of Dingo's continuation worker) and
@@ -2271,43 +2305,47 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 
 | Config | Verdict | Distinct | Depth / trace |
 | --- | --- | --- | --- |
-| `Target` (alternatives) | passes | 668,647 | 49 |
-| `TargetFork` (forks, waiter; range 1) | passes | 976,617 | 46 |
-| `TargetClose` (Close, forks; range 1) | passes | 1,125,891 | 53 |
-| `TargetStall` (blocking stall, no alternative) | passes | 192,802 | 45 |
-| `TargetMute` | passes | 59,369 | 38 |
-| `TargetDepth` (`"depth"`, forks; range 1) | passes | 246,655 | 44 |
-| `TargetLocked` (`"locked"`, forks; range 1) | passes | 15,948 | 44 |
-| `AltDedupeBuffer` (ported `TargetAltDedupeBufferBug`) | passes | 668,554 | 49 |
-| `IdleRank` (ported `IdleRankBug`) | passes | 93,930 | 38 |
-| `Refinement` (`BaseRefined`, `ObsInv`, `ReadMatchesBase`; forks, range 1) | passes | 238,999 | 44 |
-| `LiveTarget` (`CandBegins`, `LapseSeen`, `SendReturns`; range 1) | passes | 136,770 | 34 |
-| `LiveTargetClose` (`CloseReturns`, `SendReturns`) | passes | 48,788 | 38 |
-| `LiveTargetStall` (`SendReturns`, `CloseReturns`) | passes | 506,972 | 43 |
+| `Target` (alternatives, gauges) | passes | 5,300,919 | 67 |
+| `TargetFork` (forks, waiter, gauges; range 1) | passes | 4,371,722 | 57 |
+| `TargetClose` (Close, forks; range 1) | passes | 1,376,351 | 55 |
+| `TargetStall` (blocking stall, no alternative) | passes | 290,981 | 49 |
+| `TargetMute` | passes | 120,949 | 42 |
+| `TargetDepth` (`"depth"`, forks, gauges; range 1) | passes | 1,709,333 | 55 |
+| `TargetLocked` (`"locked"`, forks; range 1) | passes | 19,142 | 46 |
+| `AltDedupeBuffer` (ported `TargetAltDedupeBufferBug`) | passes | 1,245,758 | 55 |
+| `IdleRank` (ported `IdleRankBug`) | passes | 196,213 | 42 |
+| `Refinement` (`BaseRefined`, `ObsInv`, `ReadMatchesBase`; forks, range 1) | passes | 297,282 | 46 |
+| `LiveTarget` (`CandBegins`, `LapseSeen`, `SendReturns`; range 1) | passes | 183,798 | 37 |
+| `LiveTargetClose` (`CloseReturns`, `SendReturns`) | passes | 117,624 | 40 |
+| `LiveTargetStall` (`SendReturns`, `CloseReturns`) | passes | 722,082 | 45 |
 | `StartOverBug` (`ContSplit`, forks, range 2) | fails `NoStartOverLive` | - | 25 |
-| `CloseTimerBug` (`CloseWait = "timer"`) | fails `NoEffectAfterClose` | - | 15 |
+| `CloseTimerBug` (`CloseWait = "timer"`) | fails `NoEffectAfterClose` | - | 16 |
 | `CloseUndrainedBug` (`CloseWait = "effects"`) | fails `NoEffectAfterClose` | - | 16 |
-| `LockedCapEnds`, `LockedCapNone` | pass | 33,247 | 49 |
-| `LockedInsertNoAck` | passes | 15,948 | 44 |
-| `LockedHeldRefetchBug` | fails `HeldNotRefetched` | - | 16 |
-| `LockedReplayStaleBug` | fails `StaleReplayIgnored` | - | 26 |
-| `InsertNoAckBug` | fails `OneInsertInFlight` | - | 19 |
-| `InsertNoAckOrderBug` | fails `InsertOrdered` | - | 21 |
-| `InsertNoPinBug` | fails `QueueContiguous` | - | 18 |
-| `AltBeforeBindBug` | fails `ReservedShape` | - | 7 |
+| `LockedCapEnds`, `LockedCapNone` | pass | 55,407 | 53 |
+| `LockedInsertNoAck` | passes | 19,142 | 46 |
+| `LockedHeldRefetchBug` | fails `HeldNotRefetched` | - | 15 |
+| `LockedReplayStaleBug` | fails `StaleReplayIgnored` | - | 28 |
+| `InsertNoAckBug` | fails `OneInsertInFlight` | - | 21 |
+| `InsertNoAckOrderBug` | fails `InsertOrdered` | - | 23 |
+| `InsertNoPinBug` | fails `QueueContiguous` | - | 20 |
+| `AltBeforeBindBug` | fails `ReservedShape` | - | 9 |
 | `RefinementBeforeBindBug` | fails `BaseRefined` | - | 3 |
-| `CapEndsBug` | fails `ReadingNewest` | - | 15 |
-| `CapNoneBug` | fails `ReadingNewest` | - | 10 |
-| `ReplayStaleBug` | fails `StaleReplayIgnored` | - | 22 |
-| `HeldRefetchBug` | fails `HeldNotRefetched` | - | 10 |
+| `CapEndsBug` | fails `ReadingNewest` | - | 17 |
+| `CapNoneBug` | fails `ReadingNewest` | - | 12 |
+| `ReplayStaleBug` | fails `StaleReplayIgnored` | - | 24 |
+| `HeldRefetchBug` | fails `HeldNotRefetched` | - | 12 |
 | `IdleRank`'s twin `SymmetricClaimBug` | fails `NotLostToBatch` | - | 6 |
-| `AltBusyBug` | fails `AltOnlyIdle` | - | 15 |
-| `AltDrainingBug` | fails `AltNotDraining` | - | 10 |
-| `AltEndedEarlyBug` | fails `AltNotDraining` | - | 29 |
-| `AltDedupeBug` | fails `NoDoubleApply` | - | 11 |
+| `AltBusyBug` | fails `AltOnlyIdle` | - | 17 |
+| `AltDrainingBug` | fails `AltNotDraining` | - | 11 |
+| `AltEndedEarlyBug` | fails `AltNotDraining` | - | 31 |
+| `AltDedupeBug` | fails `NoDoubleApply` | - | 15 |
 | `AltLapseBatchBug` | fails `AltLapseKeepsBatch` | - | 9 |
-| `AltLapseDropBug` | fails `AltLapseKeepsBatch` | - | 12 |
-| `AltEndByConnBug` | fails `LateDropped` | - | 21 |
+| `AltLapseDropBug` | fails `AltLapseKeepsBatch` | - | 14 |
+| `AltEndByConnBug` | fails `LateDropped` | - | 23 |
+| `AltByStartBug` (#7071 reverted) | fails `AltHasRange` | - | 6 |
+| `VerifyLateBug` (`VerifyGate = "late"`, forks, range 2) | fails `BlockKeepsStamp` | - | 31 |
+| `VerifyDupBug` (`DedupeAt = "verified"`) | fails `VerifyOnce` | - | 11 |
+| `GaugeNoneBug` (`Gauges = "none"`) | fails `GaugeNewest` | - | 7 |
 | `SwitchSplitBug` | fails `NoRollbackAfterClosed` | - | 10 |
 | `SwitchNoCheckBug` | fails `NoRollbackAfterClosed` | - | 9 |
 | `CloseNoWaitBug` | fails `NoInstallAfterPumpClose` | - | 17 |
@@ -2318,9 +2356,29 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 | `LiveCandBlockBug` (#7027 reverted) | deadlock | - | 3 |
 | `LiveCloseTimerFirstBug` | deadlock | - | 15 |
 
+Counts before the alternative's peer rule, the verification effect and
+the gauges (`dfc16c5`): `Target` 668,647 / 49, `TargetFork` 976,617 / 46,
+`TargetClose` 1,125,891 / 53, `TargetStall` 192,802 / 45, `TargetMute`
+59,369 / 38, `TargetDepth` 246,655 / 44, `TargetLocked` and
+`LockedInsertNoAck` 15,948 / 44, `AltDedupeBuffer` 668,554 / 49,
+`IdleRank` 93,930 / 38, `Refinement` 238,999 / 44, `LiveTarget` 136,770 /
+34, `LiveTargetClose` 48,788 / 38, `LiveTargetStall` 506,972 / 43,
+`LockedCapEnds` and `LockedCapNone` 33,247 / 49. Every verdict is
+unchanged; Bug traces grew by the `Verify` and `Verified` steps (two
+states per batch block before the violation). The growth comes from the
+peers' observed headers (each queued range doubles the open peers'
+choices) and, in `Target`, `TargetFork` and `TargetDepth`, the gauge
+version: `Target` with `Gauges = "off"` has 1,246,079 states (depth 55),
+so the gauge version multiplies `Target` by about 4.3. Without forks
+`VerifyGate = "late"` passes (`BlockKeepsStamp` and `NoDoubleApply` hold,
+1,291,270 states, depth 55): a late block is harmful only after a
+rollback, which `VerifyLateBug` needs.
+
 `NoStartOverLive` is checked in every pass config and `NoEffectAfterClose`
 in `TargetClose`, `LiveTargetClose` and `LiveTargetStall`; neither changes
-a pass config's state count.
+a pass config's state count. `AltHasRange`, `VerifyOnce`,
+`BlockKeepsStamp`, `GaugeNewest` and `GaugeSettles` are checked in every
+pass config; the gauge properties are vacuous where `Gauges = "off"`.
 
 Trace lengths count states, initial included. `LockedHeldRefetchBug` and
 `LockedReplayStaleBug` were named `LockedHeldRefetch` and
@@ -2419,6 +2477,34 @@ removed; `LedgerStateBlocks`' `Base` is unchanged at 3,392,139 / 62.
     (`CloseTimerBug`, 15); with a loop allowed to exit with effects
     pending, one is performed after Close returned (`CloseUndrainedBug`,
     16).
+15. **The alternative must be chosen by the range's end header (#7071).**
+    Chosen among peers that have observed the start header, it is begun
+    on a peer whose chain stops inside the range (`AltByStartBug`, 6
+    states). That peer answers NoBlocks, and its range end, arriving
+    before the primary's block, is promoted with nothing held: with
+    `PromotionApplies` in place of `AltHasRange` the same config fails at
+    8 states, the batch ending empty while the primary is reserved.
+16. **Verification as an acknowledged effect keeps every invariant.**
+    With the arrival split into `Received`, `Verify` and `Verified`,
+    every pass config passes, including `NoDoubleApply`,
+    `HeldNotRefetched`, `PromotionApplies`, `AltLapseKeepsBatch` and
+    `LateDropped`. The recheck at `Verified` is load-bearing only across
+    a rollback: a block verified after a fork switch's `Reset`, held by
+    the batch running then, reaches the chain under the new stamp
+    (`VerifyLateBug`, 31); without forks the same mutation passes, since
+    a retried batch at the same stamp fetches the same block. The
+    subscriber performs `Verify` before it takes its next event, so no
+    other event of the batch arrives while a block is in verification:
+    the duplicate check against blocks in verification (`bt.vf`) never
+    fires in the model, and holding a block before its verification
+    would be harmless while verification cannot fail. Dedupe before the
+    verification is what keeps a duplicate from being verified at all
+    (`VerifyDupBug`, 11).
+17. **Gauges need the version.** Performed by two callers in the other
+    order, last write wins leaves a stale gauge (`GaugeNoneBug` fails
+    `GaugeNewest` at 7 states; `GaugeSettles` fails at the same depth).
+    With a version that rises on every change both hold under
+    `"rounds"`, `"depth"` and forks.
 
 ### Trace export
 
@@ -2431,7 +2517,7 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped. `corpus/blockfetch/` holds 20
 simulations of `LedgerStateBlockFetchTarget.cfg` (seed 1, depth 80) and one
-counterexample per `LedgerStateBlockFetch*Bug.cfg`. Simulations run with 8
+counterexample per `LedgerStateBlockFetch*Bug.cfg` (35). Simulations run with 8
 workers, so a seed does not pin the traces.
 
 ### Not modelled
@@ -2439,4 +2525,8 @@ workers, so a seed does not pin the traces.
 Three or more connections; intake-core's decoupled switch (35.23); a
 candidate range overlapping a batch range; duplicated idempotent effects
 beyond what their receivers make no-ops; `GaugeRefined` (the gauge has no
-takeover window to differ on).
+takeover window to differ on); a verification failure (a rejection fault,
+and whether it releases the block's dedupe note) and a deferred
+verification; the first-block deadline change at arrival (the model's
+primary deadline is armed at the begin only); flushes in the middle of a
+batch; a peer observing a range's end header after the range is queued.

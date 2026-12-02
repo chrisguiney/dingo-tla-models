@@ -27,6 +27,8 @@
 (* Effect classes (DESIGN-state-pattern.md 9 item 4), as modelled:         *)
 (*   SendRange      acknowledged: Bound or RequestFailed; the alternative  *)
 (*                  is emitted only at the primary's Bound (AltAfterBind)  *)
+(*   Verify         acknowledged: Verified; a block's header verification, *)
+(*                  emitted at its arrival after the dedupe (VerifyGate)   *)
 (*   InsertBlocks   acknowledged: Inserted; one in flight (InsertAck); the *)
 (*                  chain checks the stamp with the write (InsertPin)      *)
 (*   RecycleConn    idempotent (a set of requests)                         *)
@@ -35,6 +37,8 @@
 (*   PublishCapacity versioned (CapVersion)                                *)
 (*   OfferReplay    versioned by generation (ReplayVersion)                *)
 (*   ForkReady      notify-only; the fork loop reads the view              *)
+(*   SetGauges      versioned by a counter that rises on every change of  *)
+(*                  the gauges (Gauges)                                    *)
 (*                                                                         *)
 (* Code: Dingo ledgerstate-refactor at 8a7cac626 holds the components the  *)
 (* machines replace (requests/table.go, batches/pump.go, alternative.go,   *)
@@ -48,7 +52,10 @@
 (*                                                                         *)
 (* Abstractions as in LedgerStateBlocks: one range of headers at a time;   *)
 (* a request is answered by one block and its range end, queued by the     *)
-(* peer at the RequestRange; a stalled connection blocks ("block") or      *)
+(* peer at the RequestRange, or by the range end alone (NoBlocks) when the *)
+(* peer has not observed the range's end header: a range has a start and  *)
+(* an end header, and each peer observes the start, or both, when intake  *)
+(* queues it (env.seen); a stalled connection blocks ("block") or          *)
 (* silences ("mute") every RequestRange on it. Time is not modelled: the   *)
 (* timer driver's Expire input passes one armed deadline at any time       *)
 (* (within MaxExpire, or always for a blocked RequestRange). A block's    *)
@@ -99,6 +106,16 @@ CONSTANTS
     ContSplit,      \* the batch loop reads a due continuation and begins it
                     \* in two steps, the begin not checking for a live batch
                     \* (FALSE: one step; TRUE: mutation)
+    AltPeers,       \* #7071: the alternative is chosen among peers that have
+                    \* observed the range's "end" header ("start": mutation)
+    VerifyGate,     \* Verified holds a block only while its ticket is current
+                    \* ("ticket"); "late": holds it in whatever batch runs,
+                    \* the per-batch pending list without the recheck (mutation)
+    DedupeAt,       \* the duplicate check runs at the arrival, before the
+                    \* verification ("arrived"); "verified": after (mutation)
+    Gauges,         \* the in-flight and selected gauges: "off" (not
+                    \* modelled), "version" (the receiver keeps the newest
+                    \* version), "none" (last write wins: mutation)
     CapOn,          \* model one capacity waiter
     CloseOn,        \* Close runs
     ForkOn,         \* fetched forks are switched to by the fork loop
@@ -129,6 +146,7 @@ VARIABLES
     cd,    \* candidates.Machine
     ch,    \* the chain: generation, blocks applied, last insert performed
     cap,   \* the capacity receiver: the reading, a broadcast pending
+    gg,    \* the gauge receiver: the version and gauges it shows
     rp,    \* intake's replay slot (OfferReplay's receiver)
     srv,   \* per connection: the peer's answers not yet taken
     up,    \* per connection: open
@@ -136,11 +154,11 @@ VARIABLES
     hist,  \* history flags the invariants read
     act    \* the step taken, for trace export (write-only: see vw)
 
-vars == <<pc, arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist, act>>
+vars == <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist, act>>
 \* In English: "Everything but act. act is written by every action and read
 \* by none, nor by any property, so a VIEW without it merges only states
 \* that behave identically."
-vw == <<pc, arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+vw == <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            beginSealed |-> FALSE, candRcy |-> FALSE, candRet |-> FALSE,
@@ -150,7 +168,8 @@ NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            instClosed |-> FALSE, altBusy |-> FALSE, altDrain |-> FALSE,
            altMis |-> FALSE, promEmpty |-> FALSE, lateCur |-> FALSE,
            freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE,
-           over |-> FALSE]
+           over |-> FALSE, altShort |-> FALSE, reVer |-> FALSE,
+           foreign |-> FALSE, gOld |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -162,17 +181,19 @@ Init ==
     /\ bt = [on |-> FALSE, c |-> None, tk |-> 0, sh |-> None, shk |-> 0,
              cont |-> FALSE, hq |-> 0, rg |-> 0, sealed |-> FALSE,
              closed |-> FALSE, ends |-> 0, al |-> FALSE, g |-> 0, held |-> {},
-             pdl |-> "off", orph |-> {}, ins |-> 0, rdy |-> <<>>, sq |-> 0]
+             pdl |-> "off", orph |-> {}, ins |-> 0, rdy |-> <<>>, sq |-> 0,
+             vf |-> {}, gv |-> 0]
     /\ cd = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
     /\ ch = [gen |-> 0, n |-> 0, ap |-> {}, last |-> 0]
     /\ cap = [now |-> NoRd, bc |-> FALSE]
+    /\ gg = [v |-> 0, n |-> 0, s |-> None]
     /\ rp = [c |-> None, g |-> 0]
     /\ srv = [x \in Conns |-> <<>>]
     /\ up = [x \in Conns |-> TRUE]
     /\ env \in {[rng |-> 0, cand |-> 0, due |-> 0, rcq |-> {}, fg |-> {},
                  stuck |-> s, nrc |-> 0, rsy |-> 0, wake |-> FALSE,
                  frk |-> FALSE, lclosed |-> FALSE, fwc |-> FALSE,
-                 tmc |-> FALSE, fkc |-> FALSE] :
+                 tmc |-> FALSE, fkc |-> FALSE, seen |-> [x \in Conns |-> 0]] :
                 s \in IF Stall # "none" THEN Conns ELSE {None}}
     /\ hist = NoHist
     /\ act = [init |-> TRUE]
@@ -180,8 +201,9 @@ Init ==
 -----------------------------------------------------------------------------
 \* Effects and results
 
+NoGd == [n |-> 0, s |-> None]
 E0 == [k |-> "", tk |-> 0, c |-> None, h |-> 0, s |-> "", g |-> 0, sq |-> 0,
-       bl |-> {}, rd |-> NoRd]
+       bl |-> {}, rd |-> NoRd, gv |-> 0, gd |-> NoGd]
 ESend(tk, c, h, s) == [E0 EXCEPT !.k = "SendRange", !.tk = tk, !.c = c, !.h = h, !.s = s]
 EIns(sq, g, bl) == [E0 EXCEPT !.k = "InsertBlocks", !.sq = sq, !.g = g, !.bl = bl]
 ERcy(c) == [E0 EXCEPT !.k = "RecycleConn", !.c = c]
@@ -190,8 +212,10 @@ EWake == [E0 EXCEPT !.k = "WakeLoop"]
 EPub(rd) == [E0 EXCEPT !.k = "PublishCapacity", !.rd = rd]
 ERep(c, g) == [E0 EXCEPT !.k = "OfferReplay", !.c = c, !.g = g]
 EFork == [E0 EXCEPT !.k = "ForkReady"]
+EVer(tk, c, h, g) == [E0 EXCEPT !.k = "Verify", !.tk = tk, !.c = c, !.h = h, !.g = g]
+ESetG(v, gd) == [E0 EXCEPT !.k = "SetGauges", !.gv = v, !.gd = gd]
 
-R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0]
+R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0, h |-> 0, g |-> 0]
 
 \* In English: "Every pending effect anywhere."
 PendFx == UNION {{fx[p][i] : i \in 1..Len(fx[p])} : p \in Procs}
@@ -329,7 +353,7 @@ TearT(t, m) ==
                             THEN "N" ELSE t1.cl[x]]]
 TearM(t, m, retry) ==
     [m EXCEPT !.on = FALSE, !.c = None, !.tk = 0, !.sh = None, !.shk = 0,
-              !.al = FALSE, !.held = {}, !.pdl = "off",
+              !.al = FALSE, !.held = {}, !.vf = {}, !.pdl = "off",
               !.orph = @ \cup Orph(TearR(t, m)),
               !.cont = @ \/ (retry /\ m.hq > 0 /\ ~m.sealed)]
 Tear(t, m, retry) == [t |-> TearT(t, m), m |-> TearM(t, m, retry)]
@@ -360,13 +384,21 @@ TakeIns(m, bl) ==
           e |-> <<>>]
     ELSE [m |-> [m EXCEPT !.sq = sq, !.ins = sq], e |-> <<EIns(sq, m.g, bl)>>]
 
-\* In English: "Hold a block unless a copy with its hash is held for the
-\* same batch (35.30 #2)."
-Hold(held, id, h, T) ==
-    IF /\ AltDedupe # "none" /\ h # 0
-       /\ \E b \in held : b.h = h /\ (AltDedupe = "buffer" \/ b.tk \in T)
+\* In English: "A copy of the block with hash h is held, or in verification,
+\* for the same batch (35.30 #2): the duplicate check."
+Dup(S, h, T) ==
+    /\ AltDedupe # "none" /\ h # 0
+    /\ \E b \in S : b.h = h /\ (AltDedupe = "buffer" \/ b.tk \in T)
+\* In English: "The same block is already held, or in verification, for the
+\* same batch, whatever the dedupe rule."
+Noted(m, h, T) == h # 0 /\ \E b \in m.held \cup m.vf : b.h = h /\ b.tk \in T
+
+\* In English: "Hold a block, arrived at stamp g, unless (DedupeAt
+\* "verified") a copy is held for the same batch."
+Hold(held, id, h, g, T) ==
+    IF DedupeAt = "verified" /\ Dup(held, h, T)
     THEN held
-    ELSE held \cup {[tk |-> id, h |-> h]}
+    ELSE held \cup {[tk |-> id, h |-> h, ag |-> g]}
 
 Cur(t, m, id) == m.on /\ id \in {m.tk, m.shk} /\ id # 0 /\ \E r \in t.out : r.id = id
 CurE(t, m, id, c) ==
@@ -391,7 +423,7 @@ Done(t, m, id, c) ==
         hq == IF applied /\ HeldFetched THEN 0 ELSE m.hq
         m0 == IF prom THEN TearM([t0 EXCEPT !.out = {}], m, FALSE) ELSE TearM(t0, m, FALSE)
         m1 == [m0 EXCEPT !.hq = hq, !.cont = hq > 0 /\ ~m.sealed]
-        I == IF applied THEN TakeIns(m1, {[h |-> b.h, tk |-> b.tk] : b \in ins})
+        I == IF applied THEN TakeIns(m1, {[h |-> b.h, tk |-> b.tk, ag |-> b.ag] : b \in ins})
              ELSE [m |-> m1, e |-> <<>>]
     IN [t |-> t1, m |-> I.m,
         e |-> I.e \o (IF applied THEN <<>> ELSE <<EResync(c)>>) \o <<ERep(c, m.g)>>
@@ -403,14 +435,21 @@ Draining(m, y) ==
     \/ srv[y] # <<>>
     \/ \E z \in m.orph : z.c = y
     \/ \E p \in Procs : \E i \in 1..Len(fx[p]) : fx[p][i].k = "SendRange" /\ fx[p][i].c = y
-AltYs(t, x) == {y \in Conns \ {x} : up[y] /\ y # env.stuck /\ AltOk(t, y)}
+\* In English: "Peer y has observed range r's end header (r = 0: a fork
+\* range, always served)."
+HasRange(y, r) == r = 0 \/ env.seen[y] >= 2 * r
+\* In English: "The alternative's peer rule (#7071): y has observed the
+\* range's end header, or with the mutation only its start."
+AltSees(y, r) == IF AltPeers = "end" THEN HasRange(y, r) ELSE env.seen[y] >= 2 * r - 1
+AltYs(t, x, r) == {y \in Conns \ {x} : up[y] /\ y # env.stuck /\ AltOk(t, y) /\ AltSees(y, r)}
 
 \* In English: "Begin the alternative on y under its own Batches claim."
 BeginAlt(t, m, y) ==
     LET id == t.nx + 1 IN
     [t |-> Begun(ClaimB(t, y), y, "B"), m |-> [m EXCEPT !.sh = y, !.shk = id],
      e |-> <<ESend(id, y, m.rg, "A")>>,
-     busy |-> t.cl[y] # "N" \/ ~Idle(t, y), drain |-> Draining(m, y)]
+     busy |-> t.cl[y] # "N" \/ ~Idle(t, y), drain |-> Draining(m, y),
+     short |-> ~HasRange(y, m.rg)]
 
 \* In English: "Begin the batch on x: claim and begin in one step under the
 \* rank rule, arm the primary's deadline, send the range."
@@ -478,13 +517,18 @@ CsFree == ~FkBody
 
 \* In English: "One coordinator step by p: the machines take their new
 \* values; the step's effects, then the capacity publish if the reading
-\* changed, become p's pending items, ahead of any it already had (only a
+\* changed, then (Gauges) the gauges at a new version if they changed,
+\* become p's pending items, ahead of any it already had (only a
 \* result step can leave some, under "depth")."
+GView(t, m) == [n |-> Cardinality(t.out), s |-> IF m.on THEN m.c ELSE None]
 Out(p, t, m, q, E, h, a) ==
     LET m1 == Bump(m)
         pub == IF Snap(m1) # Snap(bt) THEN <<EPub(Snap(m1))>> ELSE <<>>
-    IN /\ rq' = t /\ bt' = m1 /\ cd' = q
-       /\ fx' = [fx EXCEPT ![p] = (E \o pub) \o @]
+        gch == Gauges # "off" /\ GView(t, m1) # GView(rq, bt)
+        m2 == IF gch THEN [m1 EXCEPT !.gv = @ + 1] ELSE m1
+        gset == IF gch THEN <<ESetG(m2.gv, GView(t, m1))>> ELSE <<>>
+    IN /\ rq' = t /\ bt' = m2 /\ cd' = q
+       /\ fx' = [fx EXCEPT ![p] = (E \o pub \o gset) \o @]
        /\ hist' = h /\ act' = a
 
 Go(p, l) == pc' = [pc EXCEPT ![p] = l]
@@ -500,7 +544,8 @@ Push(p, r) == todo' = [todo EXCEPT ![p] = IF Perform = "depth" THEN <<r>> \o @ E
 \* In English: "RequestRange: on a closed connection it fails; on a
 \* blocking stalled one it waits until the connection closes; on a mute one
 \* it returns with nothing to come; otherwise the peer queues the block
-\* and the range end. Its result is p's next input."
+\* and the range end, or the range end alone (NoBlocks) if it has not
+\* observed the range's end header. Its result is p's next input."
 Answer(id, h, s) == <<[id |-> id, k |-> "b", h |-> h, s |-> s],
                       [id |-> id, k |-> "e", h |-> h, s |-> s]>>
 PerfSend(p, e) ==
@@ -509,13 +554,16 @@ PerfSend(p, e) ==
     IN CASE ~up[x] -> Push(p, res("RequestFailed")) /\ UNCHANGED <<srv, ch, hist>>
          [] env.stuck = x /\ Stall = "block" -> FALSE
          [] env.stuck = x -> Push(p, res("Bound")) /\ UNCHANGED <<srv, ch, hist>>
-         [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o Answer(e.tk, e.h, e.s)]
+         [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o
+                                      IF HasRange(x, e.h) THEN Answer(e.tk, e.h, e.s)
+                                      ELSE <<Answer(e.tk, e.h, e.s)[2]>>]
                      /\ Push(p, res("Bound")) /\ UNCHANGED <<ch, hist>>
 
 \* In English: "The chain insert: with InsertPin the stamp is checked under
 \* the generation pin, atomically with the write, and a stale one dropped.
 \* Recorded: a stale stamp inserted, a block inserted twice at one
-\* generation, an insert performed after a later-emitted one."
+\* generation, an insert performed after a later-emitted one, a block
+\* inserted under a stamp other than the one it arrived at."
 PerfIns(p, e) ==
     LET ok == ~InsertPin \/ e.g = ch.gen
         twice == \E b \in e.bl : b.h # 0 /\ ([h |-> b.h, g |-> ch.gen] \in ch.ap
@@ -525,6 +573,7 @@ PerfIns(p, e) ==
                                 !.ap = @ \cup {[h |-> b.h, g |-> ch.gen] : b \in {c \in e.bl : c.h # 0}}]
                 ELSE [ch EXCEPT !.last = e.sq]
        /\ hist' = [hist EXCEPT !.staleIns = @ \/ (ok /\ e.g # ch.gen),
+                               !.foreign = @ \/ (ok /\ \E b \in e.bl : b.ag # e.g),
                                !.dup = @ \/ (ok /\ twice),
                                !.insOrder = @ \/ e.sq < ch.last]
        /\ Push(p, [R0 EXCEPT !.k = "Inserted", !.sq = e.sq])
@@ -554,33 +603,48 @@ PerfRep(e) ==
     /\ rp' = IF ok THEN [c |-> e.c, g |-> e.g] ELSE rp
     /\ UNCHANGED hist
 
+\* In English: "The gauge receiver keeps a write unless (Gauges "version")
+\* it is older than the version it shows. Recorded: an older write taken."
+PerfGauge(e) ==
+    LET ok == Gauges = "none" \/ e.gv >= gg.v IN
+    /\ gg' = IF ok THEN [v |-> e.gv, n |-> e.gd.n, s |-> e.gd.s] ELSE gg
+    /\ hist' = [hist EXCEPT !.gOld = @ \/ (ok /\ e.gv < gg.v)]
+
 Perform1(p) ==
     /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
     /\ Perform = "depth" => todo[p] = <<>>
     /\ LET e == Head(fx[p]) IN
        /\ fx' = [fx EXCEPT ![p] = Tail(@)]
-       /\ act' = [perform |-> e.k, by |-> p, id |-> e.tk, conn |-> e.c, h |-> e.h,
-                  stamp |-> e.g, seq |-> e.sq, ends |-> e.rd.e, idle |-> e.rd.i]
+       /\ act' = IF e.k = "SetGauges"
+                 THEN [perform |-> e.k, by |-> p, version |-> e.gv, inFlight |-> e.gd.n,
+                       selected |-> e.gd.s]
+                 ELSE [perform |-> e.k, by |-> p, id |-> e.tk, conn |-> e.c, h |-> e.h,
+                       stamp |-> e.g, seq |-> e.sq, ends |-> e.rd.e, idle |-> e.rd.i]
        /\ CASE e.k = "SendRange" ->
-                 PerfSend(p, e) /\ UNCHANGED <<cap, rp, env>>
+                 PerfSend(p, e) /\ UNCHANGED <<cap, gg, rp, env>>
             [] e.k = "InsertBlocks" ->
-                 PerfIns(p, e) /\ UNCHANGED <<cap, rp, env>>
+                 PerfIns(p, e) /\ UNCHANGED <<cap, gg, rp, env>>
             [] e.k = "RecycleConn" ->
                  /\ env' = [env EXCEPT !.rcq = @ \cup {e.c}, !.nrc = @ + 1]
-                 /\ UNCHANGED <<todo, srv, ch, cap, rp, hist>>
+                 /\ UNCHANGED <<todo, srv, ch, cap, gg, rp, hist>>
             [] e.k = "Resync" ->
                  /\ env' = [env EXCEPT !.rsy = @ + 1]
-                 /\ UNCHANGED <<todo, srv, ch, cap, rp, hist>>
+                 /\ UNCHANGED <<todo, srv, ch, cap, gg, rp, hist>>
             [] e.k = "WakeLoop" ->
                  /\ env' = [env EXCEPT !.wake = TRUE]
-                 /\ UNCHANGED <<todo, srv, ch, cap, rp, hist>>
+                 /\ UNCHANGED <<todo, srv, ch, cap, gg, rp, hist>>
             [] e.k = "ForkReady" ->
                  /\ env' = [env EXCEPT !.frk = TRUE]
-                 /\ UNCHANGED <<todo, srv, ch, cap, rp, hist>>
+                 /\ UNCHANGED <<todo, srv, ch, cap, gg, rp, hist>>
             [] e.k = "PublishCapacity" ->
-                 PerfPub(e) /\ UNCHANGED <<todo, srv, ch, rp, env>>
+                 PerfPub(e) /\ UNCHANGED <<todo, srv, ch, gg, rp, env>>
             [] e.k = "OfferReplay" ->
-                 PerfRep(e) /\ UNCHANGED <<todo, srv, ch, cap, env>>
+                 PerfRep(e) /\ UNCHANGED <<todo, srv, ch, cap, gg, env>>
+            [] e.k = "Verify" ->
+                 /\ Push(p, [R0 EXCEPT !.k = "Verified", !.tk = e.tk, !.h = e.h, !.g = e.g])
+                 /\ UNCHANGED <<srv, ch, cap, gg, rp, env, hist>>
+            [] e.k = "SetGauges" ->
+                 PerfGauge(e) /\ UNCHANGED <<todo, srv, ch, cap, rp, env>>
     /\ UNCHANGED <<pc, arg, rq, bt, cd, up>>
 
 -----------------------------------------------------------------------------
@@ -596,13 +660,14 @@ StepBound(p, r) ==
         q1 == IF cd.rq # NoQ /\ cd.rq.tk = tk
               THEN [cd EXCEPT !.rq.bd = TRUE, !.rq.dl = "on"] ELSE cd
         live == bt.on /\ bt.tk = tk /\ bt.sh = None
-        Ys == AltYs(t1, bt.c)
+        Ys == AltYs(t1, bt.c, bt.rg)
         a == [input |-> "Bound", by |-> p, id |-> tk, alt |-> None]
     IN IF Shadow /\ AltAfterBind /\ live /\ Ys # {}
        THEN \E y \in Ys :
               LET b == BeginAlt(t1, m0, y) IN
               Out(p, b.t, b.m, q1, b.e,
                   [hist EXCEPT !.altBusy = @ \/ b.busy, !.altDrain = @ \/ b.drain,
+                               !.altShort = @ \/ b.short,
                                !.refetch = @ \/ bt.rg \in Fetched],
                   [a EXCEPT !.alt = y])
        ELSE Out(p, t1, m0, q1, <<>>, hist, a)
@@ -636,6 +701,21 @@ StepInserted(p, r) ==
                 <<EIns(h1.sq, h1.g, h1.bl)>>, hist, a)
        ELSE Out(p, rq, m0, cd, <<>>, hist, a)
 
+\* In English: "Verified: the block's header verification returned. Its
+\* ticket still current, the block is held for it (DedupeAt "verified":
+\* unless a copy is held); otherwise it is dropped (a teardown, a lapse or
+\* a promotion came between). With VerifyGate "late" a running batch holds
+\* it whatever happened, under the batch's primary ticket."
+StepVerified(p, r) ==
+    LET m0 == [bt EXCEPT !.vf = @ \ {[tk |-> r.tk, h |-> r.h, ag |-> r.g]}]
+        T == {bt.tk, bt.shk}
+        a == [input |-> "Verified", by |-> p, id |-> r.tk, h |-> r.h]
+    IN CASE Cur(rq, bt, r.tk) ->
+              Out(p, rq, [m0 EXCEPT !.held = Hold(@, r.tk, r.h, r.g, T)], cd, <<>>, hist, a)
+         [] VerifyGate = "late" /\ bt.on ->
+              Out(p, rq, [m0 EXCEPT !.held = Hold(@, bt.tk, r.h, r.g, T)], cd, <<>>, hist, a)
+         [] OTHER -> Out(p, rq, m0, cd, <<>>, hist, a)
+
 Resume(p) ==
     /\ p \in Procs /\ todo[p] # <<>> /\ Can(p)
     /\ Perform # "depth" => fx[p] = <<>>
@@ -644,25 +724,36 @@ Resume(p) ==
        /\ CASE r.k = "Bound" -> StepBound(p, r)
             [] r.k = "RequestFailed" -> StepFailed(p, r)
             [] r.k = "Inserted" -> StepInserted(p, r)
-    /\ UNCHANGED <<pc, arg, ch, cap, rp, srv, up, env>>
+            [] r.k = "Verified" -> StepVerified(p, r)
+    /\ UNCHANGED <<pc, arg, ch, cap, gg, rp, srv, up, env>>
 
 -----------------------------------------------------------------------------
 \* Intake (every call holds chainsyncMutex)
 
-\* In English: "A header range is queued; if no batch runs or is due,
-\* intake goes on to start one on some open connection."
+\* In English: "The headers each open peer has observed once range r is
+\* queued: its start header, or its start and end; the peer the headers
+\* came from has both. A closed peer's are no longer read."
+Seens(r) ==
+    {f \in [Conns -> 0..2 * r] :
+        /\ \A x \in Conns : IF up[x] THEN f[x] \in {2 * r - 1, 2 * r} ELSE f[x] = env.seen[x]
+        /\ (\E x \in Conns : up[x]) => \E x \in Conns : up[x] /\ f[x] = 2 * r}
+
+\* In English: "A header range is queued, each peer observing its start or
+\* the whole range; if no batch runs or is due, intake goes on to start
+\* one on some open connection that has the range."
 InHdr ==
     /\ pc["in"] = "idle" /\ Rest("in") /\ Can("in") /\ CsFree
     /\ env.rng < MaxRange /\ bt.hq = 0
-    /\ env' = [env EXCEPT !.rng = @ + 1]
-    /\ Out("in", rq, [bt EXCEPT !.hq = 1, !.rg = env.rng + 1], cd, <<>>, hist,
-           [input |-> "Headers", by |-> "in", range |-> env.rng + 1])
-    /\ IF ~bt.on /\ ~bt.cont /\ \E x \in Conns : up[x]
-       THEN \E x \in {y \in Conns : up[y]} :
-              /\ arg' = [arg EXCEPT !["in"].c = x]
-              /\ Go("in", "fa")
-       ELSE UNCHANGED <<pc, arg>>
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up>>
+    /\ \E f \in Seens(env.rng + 1) :
+         /\ env' = [env EXCEPT !.rng = @ + 1, !.seen = f]
+         /\ Out("in", rq, [bt EXCEPT !.hq = 1, !.rg = env.rng + 1], cd, <<>>, hist,
+                [input |-> "Headers", by |-> "in", range |-> env.rng + 1, seen |-> f])
+         /\ IF ~bt.on /\ ~bt.cont /\ \E x \in Conns : up[x]
+            THEN \E x \in {y \in Conns : up[y] /\ f[y] >= 2 * (env.rng + 1)} :
+                   /\ arg' = [arg EXCEPT !["in"].c = x]
+                   /\ Go("in", "fa")
+            ELSE UNCHANGED <<pc, arg>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up>>
 
 \* In English: "Fetch(x), the direct start: refused when a batch runs or
 \* once sealed (#7028); begun if the rank rule grants x, else given up
@@ -680,12 +771,13 @@ Fetch(p, x, live, a) ==
                                  !.over = @ \/ bt.on,
                                  !.lost = @ \/ (cd.rq # NoQ /\ cd.rq.c = x /\ rq.cl[x] = "C"),
                                  !.refetch = @ \/ bt.rg \in Fetched]
-               Ys == AltYs(b.t, x)
+               Ys == AltYs(b.t, x, bt.rg)
            IN IF Shadow /\ ~AltAfterBind /\ Ys # {}
               THEN \E y \in Ys :
                      LET c == BeginAlt(b.t, b.m, y) IN
                      Out(p, c.t, c.m, cd, b.e \o c.e,
-                         [h EXCEPT !.altBusy = @ \/ c.busy, !.altDrain = @ \/ c.drain],
+                         [h EXCEPT !.altBusy = @ \/ c.busy, !.altDrain = @ \/ c.drain,
+                                   !.altShort = @ \/ c.short],
                          [a EXCEPT !.alt = y])
               ELSE Out(p, b.t, b.m, cd, b.e, h, a)
 
@@ -693,7 +785,7 @@ InFetch ==
     /\ pc["in"] = "fa" /\ Rest("in") /\ Can("in")
     /\ Fetch("in", arg["in"].c, TRUE, [input |-> "Fetch", by |-> "in", conn |-> arg["in"].c, alt |-> None])
     /\ GoHome("in")
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up, env>>
 
 \* In English: "Request(x), a fork candidate: the one requested is
 \* discarded; Claim(x) for Candidates releases the batch's requests on x
@@ -718,7 +810,7 @@ InReq(x) ==
           THEN Out("in", b.t, l.m, b.q, b.e, h, a) /\ GoHome("in")
           ELSE /\ Out("in", l.t, l.m, q0, <<>>, h, a)
                /\ arg' = [arg EXCEPT !["in"].c = x] /\ Go("in", "qb")
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up>>
 
 \* In English: "The wait on the view ends: x idle and the candidate still
 \* requested with its claim, it begins; otherwise it is discarded (the
@@ -737,7 +829,7 @@ InDrain ==
                                 !.freed = @ \/ (QMine(x) /\ rq.cl[x] = "N" /\ up[x])],
                    [a EXCEPT !.input = "GiveUp"])
     /\ GoHome("in")
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up, env>>
 
 \* In English: "Forget(x), a closed connection's handler, one step: the
 \* candidate on x discarded, every request and claim on x gone, a batch
@@ -758,7 +850,7 @@ InForget(x) ==
             [] bt.on /\ bt.sh = x ->
                  Out("in", t1, [m0 EXCEPT !.sh = None, !.shk = 0], q, <<>>, hist, a)
             [] OTHER -> Out("in", t1, m0, q, <<>>, hist, a)
-    /\ UNCHANGED <<pc, arg, todo, ch, cap, rp, srv, up>>
+    /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up>>
 
 \* In English: "Intake takes the replay slot's offer and replays from its
 \* connection, unless (ReplayVersion) the chain has moved past the offer's
@@ -769,15 +861,19 @@ InReplay ==
     /\ hist' = [hist EXCEPT !.staleRp = @ \/ (~ReplayVersion /\ rp.g < ch.gen)]
     /\ act' = [shell |-> "TakeReplay", by |-> "in", conn |-> rp.c, stamp |-> rp.g,
                stale |-> rp.g < ch.gen]
-    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, srv, up, env>>
+    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, srv, up, env>>
 
 -----------------------------------------------------------------------------
 \* The subscriber
 
-\* In English: "The next event on x, one step: routed inside the step
-\* (verification ran before it, touching nothing modelled). The candidate's
-\* side, or the batch's: a block of the current batch is held, a range end
-\* of it is Done, a reserved primary's range end ends it."
+\* In English: "The next event on x, one step: routed inside the step. The
+\* candidate's side, or the batch's: a block of the current batch arrives
+\* (Received, the machine's Arrived): dropped as a duplicate of a copy held
+\* or in verification for the batch, else noted and its verification
+\* emitted (Verify; held at Verified); a range end of it is Done, a
+\* reserved primary's range end ends it. A candidate's blocks are fork
+\* blocks, verified by the fork switch, not here. Recorded: a block sent
+\* to verification while a copy is held or in verification for the batch."
 SubEvent(x) ==
     /\ pc["sub"] = "idle" /\ Rest("sub") /\ Can("sub") /\ srv[x] # <<>>
     /\ srv' = [srv EXCEPT ![x] = Tail(@)]
@@ -801,32 +897,42 @@ SubEvent(x) ==
                  Out("sub", Drained(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
                                     ELSE rq, e.id, e.k), bt, cd, <<>>, h1, a)
             [] e.k = "b" ->
-                 Out("sub", rq, [bt EXCEPT !.held = Hold(@, e.id, e.h, {bt.tk, bt.shk})],
-                     cd, <<>>, h1, a)
+                 LET T == {bt.tk, bt.shk} IN
+                 IF DedupeAt = "arrived" /\ Dup(bt.held \cup bt.vf, e.h, T)
+                 THEN Out("sub", rq, bt, cd, <<>>, h1, a)
+                 ELSE Out("sub", rq,
+                          [bt EXCEPT !.vf = @ \cup {[tk |-> e.id, h |-> e.h, ag |-> bt.g]}],
+                          cd, <<EVer(e.id, x, e.h, bt.g)>>,
+                          [h1 EXCEPT !.reVer = @ \/ Noted(bt, e.h, T)], a)
             [] OTHER ->
                  LET d == Done(rq, bt, e.id, x) IN
                  Out("sub", d.t, d.m, cd, d.e,
                      [h1 EXCEPT !.promEmpty = @ \/ d.pe, !.altEmpty = @ \/ d.ae], a)
-    /\ UNCHANGED <<pc, arg, todo, ch, cap, rp, up, env>>
+    /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, up, env>>
 
 -----------------------------------------------------------------------------
 \* The batch loop
 
+\* In English: "The open connections that have the batch's range: a
+\* primary is begun only on one (the header source or the selected
+\* connection)."
+Prims == {y \in Conns : up[y] /\ HasRange(y, bt.rg)}
+
 \* In English: "Woken (WakeLoop), the loop reads the view: a continuation
-\* due starts on some open connection, or is given up (none is open, or
-\* the one picked cannot be claimed); cancelled at rest, it exits. With
+\* due starts on some open connection that has the range, or is given up
+\* (none is, or the one picked cannot be claimed); cancelled at rest, it exits. With
 \* ContSplit the loop clears the continuation in this step and begins it
 \* in a later one (FwBegin)."
 FwWake ==
     /\ pc["fw"] = "loop" /\ Rest("fw") /\ Can("fw") /\ env.wake
     /\ env' = [env EXCEPT !.wake = FALSE]
-    /\ CASE bt.cont /\ ContSplit /\ \E x \in Conns : up[x] ->
-              \E x \in {y \in Conns : up[y]} :
+    /\ CASE bt.cont /\ ContSplit /\ Prims # {} ->
+              \E x \in Prims :
                 /\ Out("fw", rq, [bt EXCEPT !.cont = FALSE], cd, <<>>, hist,
                        [input |-> "Continue", by |-> "fw", conn |-> x, alt |-> None])
                 /\ arg' = [arg EXCEPT !["fw"].c = x] /\ Go("fw", "fb")
-         [] bt.cont /\ \E x \in Conns : up[x] ->
-              /\ \E x \in {y \in Conns : up[y]} :
+         [] bt.cont /\ Prims # {} ->
+              /\ \E x \in Prims :
                    Fetch("fw", x, TRUE, [input |-> "Continue", by |-> "fw", conn |-> x, alt |-> None])
               /\ UNCHANGED <<pc, arg>>
          [] bt.cont ->
@@ -836,7 +942,7 @@ FwWake ==
          [] OTHER ->
               /\ act' = [shell |-> "Woken", by |-> "fw"]
               /\ UNCHANGED <<pc, arg, rq, bt, cd, fx, hist>>
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up>>
 \* In English: "ContSplit's second step: the begin, not checking whether a
 \* batch began since the continuation was read."
 FwBegin ==
@@ -844,14 +950,14 @@ FwBegin ==
     /\ Fetch("fw", arg["fw"].c, FALSE,
              [input |-> "Begin", by |-> "fw", conn |-> arg["fw"].c, alt |-> None])
     /\ GoHome("fw")
-    /\ UNCHANGED <<todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up, env>>
 \* In English: "A loop exits at rest, or with CloseWait "effects" with its
 \* effects or results still pending."
 Exits(p) == Rest(p) \/ CloseWait = "effects"
 FwExit ==
     /\ pc["fw"] = "loop" /\ Exits("fw") /\ env.fwc
     /\ Go("fw", "exit") /\ act' = [shell |-> "Exit", by |-> "fw"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 -----------------------------------------------------------------------------
 \* The timer and deadline driver
@@ -904,11 +1010,11 @@ TmExpire ==
          /\ env.due < MaxExpire \/ Blocked(k.id)
          /\ env' = [env EXCEPT !.due = @ + IF Blocked(k.id) THEN 0 ELSE 1]
          /\ ExpireK(k)
-    /\ UNCHANGED <<pc, arg, todo, ch, cap, rp, srv, up>>
+    /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up>>
 TmExit ==
     /\ pc["tm"] = "loop" /\ Exits("tm") /\ env.tmc
     /\ Go("tm", "exit") /\ act' = [shell |-> "Exit", by |-> "tm"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 -----------------------------------------------------------------------------
 \* The fork loop (a switch holds chainsyncMutex from Take to its install)
@@ -925,16 +1031,16 @@ FkLoop ==
             /\ Go("fk", IF SwitchRefuse = "none" THEN "ir" ELSE "ia")
        ELSE /\ Go("fk", "sl") /\ act' = [shell |-> "Sleep", by |-> "fk"]
             /\ UNCHANGED <<rq, bt, cd, fx, hist>>
-    /\ UNCHANGED <<arg, todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<arg, todo, ch, cap, gg, rp, srv, up, env>>
 FkSleep ==
     /\ "fk" \in Procs /\ pc["fk"] = "sl" /\ env.frk
     /\ env' = [env EXCEPT !.frk = FALSE]
     /\ Go("fk", "loop") /\ act' = [shell |-> "ForkWoken", by |-> "fk"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, hist>>
 FkExit ==
     /\ "fk" \in Procs /\ pc["fk"] \in {"loop", "sl"} /\ Exits("fk") /\ env.fkc
     /\ Go("fk", "exit") /\ act' = [shell |-> "Exit", by |-> "fk"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 \* In English: "The preflight (35.21 #1): closed counts as stale; from here
 \* through the rollback the switch holds rollbackMutex."
@@ -942,7 +1048,7 @@ FkCheck ==
     /\ "fk" \in Procs /\ pc["fk"] = "ia"
     /\ IF env.lclosed THEN Go("fk", "loop") ELSE Go("fk", "ir")
     /\ act' = [shell |-> "Preflight", by |-> "fk", closed |-> env.lclosed]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 RollbackHeld == "fk" \in Procs /\ pc["fk"] = "ir"
 
 \* In English: "The chain rolls back to the fork's ancestor: a new
@@ -953,18 +1059,18 @@ FkRollback ==
     /\ hist' = [hist EXCEPT !.rbClose = @ \/ env.lclosed]
     /\ arg' = [arg EXCEPT !["fk"].ck = env.lclosed]
     /\ Go("fk", "rs") /\ act' = [shell |-> "Rollback", by |-> "fk", gen |-> ch.gen + 1]
-    /\ UNCHANGED <<fx, todo, rq, bt, cd, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<fx, todo, rq, bt, cd, cap, gg, rp, srv, up, env>>
 
 \* In English: "Reset{stamp}: the batch and its queued inserts are dropped,
 \* the headers cleared, the stamp taken from the chain."
 FkReset ==
     /\ "fk" \in Procs /\ pc["fk"] = "rs" /\ Rest("fk") /\ Can("fk")
     /\ LET d == IF bt.on THEN Tear(rq, bt, FALSE) ELSE [t |-> rq, m |-> bt] IN
-       Out("fk", d.t, [d.m EXCEPT !.hq = 0, !.cont = FALSE, !.held = {}, !.rdy = <<>>,
+       Out("fk", d.t, [d.m EXCEPT !.hq = 0, !.cont = FALSE, !.held = {}, !.vf = {}, !.rdy = <<>>,
                                   !.g = ch.gen], cd, <<>>, hist,
            [input |-> "Reset", by |-> "fk", stamp |-> ch.gen])
     /\ Go("fk", "it")
-    /\ UNCHANGED <<arg, todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<arg, todo, ch, cap, gg, rp, srv, up, env>>
 
 \* In English: "Install{fork}: the fork's blocks are taken for the chain at
 \* the stamp (35.21 #2: no refusal after Seal); after the coordinator's
@@ -975,10 +1081,10 @@ FkInstall ==
        IF bt.closed
        THEN Out("fk", rq, bt, cd, <<>>,
                 [hist EXCEPT !.rbDrop = TRUE, !.instClosed = TRUE], a)
-       ELSE LET I == TakeIns(bt, {[h |-> 0, tk |-> 0]}) IN
+       ELSE LET I == TakeIns(bt, {[h |-> 0, tk |-> 0, ag |-> bt.g]}) IN
             Out("fk", rq, I.m, cd, I.e, [hist EXCEPT !.instLate = @ \/ arg["fk"].ck], a)
     /\ Go("fk", "loop")
-    /\ UNCHANGED <<arg, todo, ch, cap, rp, srv, up, env>>
+    /\ UNCHANGED <<arg, todo, ch, cap, gg, rp, srv, up, env>>
 
 -----------------------------------------------------------------------------
 \* The capacity waiter (reads the published reading only)
@@ -989,21 +1095,21 @@ WtObs ==
     /\ IF Rd.i THEN Go("wt", "done") /\ UNCHANGED arg
        ELSE /\ arg' = [arg EXCEPT !["wt"].e = Rd.e] /\ Go("wt", "cw")
     /\ act' = [shell |-> "Observe", by |-> "wt"]
-    /\ UNCHANGED <<fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 WtAwait ==
     /\ "wt" \in Procs /\ pc["wt"] = "cw"
     /\ Go("wt", IF Rd.e # arg["wt"].e THEN "idle" ELSE "pk")
     /\ act' = [shell |-> "Await", by |-> "wt"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 WtWake ==
     /\ "wt" \in Procs /\ pc["wt"] = "pk" /\ cap.bc
     /\ cap' = [cap EXCEPT !.bc = FALSE]
     /\ Go("wt", "cw") /\ act' = [shell |-> "Woken", by |-> "wt"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, gg, rp, srv, up, env, hist>>
 WtCancel ==
     /\ "wt" \in Procs /\ pc["wt"] \in {"cw", "pk"} /\ \E x \in Conns : ~up[x]
     /\ Go("wt", "done") /\ act' = [shell |-> "Cancel", by |-> "wt"]
-    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
+    /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 -----------------------------------------------------------------------------
 \* Close (35.21, 35.24)
@@ -1055,7 +1161,7 @@ CloseStep ==
           /\ CloseWait # "timer" => pc["tm"] = "exit"
           /\ Go("cl", "done") /\ act' = [shell |-> "JoinTimer", by |-> "cl"]
           /\ UNCHANGED <<fx, rq, bt, cd, hist, env>>
-    /\ UNCHANGED <<arg, todo, ch, cap, rp, srv, up>>
+    /\ UNCHANGED <<arg, todo, ch, cap, gg, rp, srv, up>>
 
 -----------------------------------------------------------------------------
 \* Environment
@@ -1072,7 +1178,7 @@ Recycle(x) ==
        ELSE /\ env' = [env EXCEPT !.rcq = @ \ {x}]
             /\ UNCHANGED <<up, srv>>
     /\ act' = [env |-> "Recycle", conn |-> x]
-    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, rp, hist>>
+    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, hist>>
 
 -----------------------------------------------------------------------------
 Quiet == \A p \in Procs :
@@ -1111,7 +1217,7 @@ LiveSpec == Spec /\ Fairness
 TypeOK ==
     /\ \A x \in Conns : rq.cl[x] \in {"N", "B", "C"}
     /\ bt.hq \in 0..1 /\ cd.fe \in 0..MaxCand
-    /\ \A p \in Procs : Len(fx[p]) <= 6 /\ Len(todo[p]) <= 3
+    /\ \A p \in Procs : Len(fx[p]) <= 7 /\ Len(todo[p]) <= 3
 
 OneClaimPerConn ==
     \A x \in Conns :
@@ -1175,7 +1281,7 @@ NoStartOverLive == ~hist.over
 \* is no effect; a caller not joined is CloseJoins's). Only the
 \* connection manager acting on a recycle already performed, and the
 \* capacity waiter reading the published reading, still move."
-ShellVars == <<fx, todo, rq, bt, cd, ch, rp, cap.now, hist,
+ShellVars == <<fx, todo, rq, bt, cd, ch, rp, cap.now, gg, hist,
                [k \in DOMAIN env \ {"rcq", "fg"} |-> env[k]]>>
 NoEffectAfterClose ==
     [][CloseOn /\ pc["cl"] = "done" =>
@@ -1200,6 +1306,28 @@ ReservedShape ==
         /\ r.o = "B" /\ r.bd /\ rq.cl[r.c] = "B"
         /\ ~(bt.on /\ r.id \in {bt.tk, bt.shk})
 AltLapseKeepsBatch == ~hist.altTear /\ ~hist.altEmpty
+
+\* In English: "AltHasRange (#7071): an alternative is begun only on a peer
+\* whose chain holds the whole range (it has observed the range's end
+\* header), so it never answers NoBlocks."
+AltHasRange == ~hist.altShort
+
+\* In English: "VerifyOnce: a block is sent to verification only if no copy
+\* is held or in verification for the same batch: the duplicate check
+\* comes before the verification, so a duplicate is never verified."
+VerifyOnce == ~hist.reVer
+
+\* In English: "BlockKeepsStamp: every block reaches the chain under the
+\* stamp of the batch it arrived for: a block whose verification returns
+\* after its batch was torn down is never held by a later batch."
+BlockKeepsStamp == ~hist.foreign
+
+\* In English: "GaugeNewest: the gauge receiver never takes a write older
+\* than the one it shows. GaugeSettles: with no SetGauges pending the
+\* gauges show the machines' state."
+GaugeNewest == ~hist.gOld
+GaugeSettles ==
+    Gauges # "off" /\ ~PendFxOf("SetGauges") => [n |-> gg.n, s |-> gg.s] = GView(rq, bt)
 
 -----------------------------------------------------------------------------
 \* Effect ordering
