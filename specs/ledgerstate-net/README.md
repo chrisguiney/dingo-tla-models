@@ -2550,3 +2550,113 @@ tip and generation moves.
 | `IntakeTargetSlotsHoldBug` | new | fails `HoldDrains`, 417 / 9 |
 | `IntakeTargetSlotsSerialBug` | new | fails `OneSwitchAtATime`, 90 / 7 |
 | `IntakeTargetTwoTakersBug` | fails `OneSwitchAtATime`, 75 / 7 | fails `OneSwitchAtATime`, 75 / 7 |
+
+## Alternative requests (DESIGN-fetch-queue.md 35.29)
+
+The near-tip "shadow", renamed "alternative": at the primary's bind, one
+request for the batch's range on another peer. Modelled in
+`LedgerStateBlocks.tla` ([T6]) against Dingo `4fc04b5c3`: dispatch
+`chainsync.go` 7187-7315, promotion 10432-10443 (`PromoteShadow`),
+`fetch_deps.go` `beginShadowRequest`, `requests/table.go`
+`BeginUnderCurrent`, `candidates/request.go` `matches`.
+
+### What the model adds
+
+| Code or design | Model |
+| --- | --- |
+| which peer takes the alternative | `AltRule`: `"idle"` (35.29: no claim, no outstanding request, own Batches claim), `"base"` (the code: `Claim(Batches)`, else `BeginUnderCurrent` under the candidate's claim, `pm.shu`), `"claim"` (mutation: `Claim(Batches)` only, no idle check) |
+| blocks deduplicated by hash (`Blocks.NoteHash`) | each answer carries `h`, its range (only with `Shadow`); `Hold` drops a copy already held. `AltDedupe`: `"batch"` compares with the same batch's tickets, `"buffer"` with every held block (mutation), `"none"` (mutation) |
+| alternative's range end first: `PromoteShadow`, batch completes | target `Done`: flush both tickets' blocks, end the alternative, mark the primary `rs` (reserved, deadline off), keep its Batches claim |
+| losing primary reserved until its terminal event or close | `SubPump`: a reserved request's terminal event ends it and frees the claim once idle; `PumpFg` drops it |
+| the pump abandons both tickets at teardown | `TearT` drops the alternative whatever claim it began under; claims end only once idle (`Free`) |
+| candidate `release` only when nothing is outstanding | `DiscT` and the candidate's settle free a C claim only when idle |
+| `request.matches`: a candidate with no ID matches any event on its connection | `CandEff` matches a claimed, not begun candidate (`ph = "cl"`); a non-own terminal event of a live C request is settled (ended, claim freed if idle) |
+
+Base mode keeps the earlier shadow (its end only ends it): promoting there
+needs base's candidate drain wait, which base mode does not model.
+Not modelled: trying a second peer after a failed dispatch (one attempt per
+batch); the alternative on the stalled connection; three or more peers.
+
+New invariants: `AltOnlyIdle`, `AltNotDraining`, `AltRoutesToPump`,
+`CandNotDelayed`, `CandClaimKept`, `NoOrphanClaim`, `NoDoubleApply`,
+`PromotionApplies`, `LateDropped`, `ReservedShape`; liveness
+`CandBegins`. `OneLiveRequest` admits a reserved primary and an
+alternative under a candidate's claim.
+
+### Results
+
+TLC 2.19 through `heavy-run`; pass configs 12 workers, Bug configs 1.
+
+| Config | Verdict | Distinct | Depth / trace |
+| --- | --- | --- | --- |
+| `TargetAlt` | passes | 1,295,573 | 65 |
+| `TargetAltClose` | passes | 848,079 | 56 |
+| `LiveTargetAlt` (`CandBegins`, `LapseSeen`) | passes | 283,941 | 48 |
+| `TargetAltBusyBug` (`"claim"`) | **fails** `AltOnlyIdle` | 10,977 | 19 |
+| `TargetAltBaseRouteBug` (`"base"`) | **fails** `AltRoutesToPump` | 8,831 | 17 |
+| `TargetAltBaseDelayBug` (`"base"`) | **fails** `CandNotDelayed` | 2,378 | 14 |
+| `TargetAltBaseOrphanBug` (`"base"`) | **fails** `NoOrphanClaim` | 9,654 | 18 |
+| `LiveTargetAltBaseBug` (`"base"`) | **fails** `CandBegins` | 384,200 | 40 |
+| `TargetAltDedupeBug` (`"none"`) | **fails** `NoDoubleApply` | 5,778 | 17 |
+| `TargetAltDedupeBufferBug` (`"buffer"`) | **fails** `PromotionApplies` | 53,963 | 25 |
+| `TargetAltDrainingBug` (`"idle"`, probe) | **fails** `AltNotDraining` | 1,699 | 14 |
+
+`"base"` with every other invariant of `TargetAlt` (less `AltOnlyIdle`,
+`AltRoutesToPump`, `CandNotDelayed`, `RouteMatchesBase`, `NoOrphanClaim`)
+passes at 2,104,939 states.
+
+Every existing Blocks config keeps its verdict (Bug configs re-run at
+`c97a8f0` and after, each on its named property). Pass counts:
+
+| Config | Before (`c97a8f0`) | After |
+| --- | --- | --- |
+| `Base` | 3,211,529 / 62 | 3,392,139 / 62 |
+| `TargetTakeover` | 1,406,892 / 61 | 1,333,630 / 58 |
+| `TargetCapacity` | 8,611,333 / 73 | 8,559,948 / 67 |
+| `TargetRefinement` | 620,101 / 65 | 649,980 / 65 |
+| `TargetArrivals` | 5,821,353 / 66 | 5,824,113 / 66 |
+| the other eleven | unchanged | unchanged |
+
+The first four have `Shadow = TRUE` (hashes, dedupe, promotion).
+`TargetArrivals` (no shadow) gains 2,760 states from `matches` on a
+claimed, not begun candidate: the subscriber holds an event of a released
+unbound batch request routed C, and the next candidate on that connection
+takes it as its own (the kept-on-purpose `CandOwnEvents` class, now
+reachable before the candidate begins, as in the code).
+
+### Findings
+
+1. **`"idle"` is sound** for every invariant above and the existing ones,
+   with promotion, the reserved primary meeting the next batch (two
+   ranges), Close and a recycle in flight. A candidate that claims always
+   begins (`CandBegins`); the alternative never delays it
+   (`CandNotDelayed`) and none of its events reach the candidate queue or
+   the reverse (`AltRoutesToPump`).
+2. **What `"base"` (BeginUnderCurrent) costs**, each with a shortest
+   trace: the alternative's events are routed to the candidate queue, so
+   it never completes for the batch (17 steps); a later candidate on that
+   peer waits in AwaitIdle on it (14); a claimed candidate takes the
+   alternative's block and range end as its own and never begins
+   (`CandBegins`, 40); the candidate's claim outlives the candidate when
+   the batch abandons the alternative, so no batch can claim the peer
+   until a candidate or close ends it (18).
+3. **Dedupe must be per batch.** Compared with every held block, a late
+   block of a torn-down batch (held with no pump lock, never flushable)
+   makes the retried batch drop its own copy: the promoted alternative
+   completes with nothing applied (25 steps). Comparing within the
+   primary's and the alternative's tickets passes.
+4. **35.29's 35.10 row is wider than its rule.** "A peer draining a
+   released request is not given the alternative" is not implied by "no
+   claim and no outstanding request": released requests leave the
+   outstanding set, so a peer whose released request is still in flight
+   or still answering is idle and takes the alternative (14 steps). The
+   model's pump checks currency by request ID, so it shows no harm; the
+   table routes an event that arrives before its bind by the oldest
+   unbound request, so a released request's early event can be taken as
+   the alternative's. Either widen idle to "no claim, no outstanding,
+   unbound or released-undrained request", or drop that clause from the
+   row.
+5. **Not in 35.29.** A candidate claiming the alternative's peer lapses
+   the alternative's Batches claim, and `Lapsed` then tears the whole
+   batch down, primary included (as before this change). 35.29 does not
+   say whether losing the alternative should only drop it.
