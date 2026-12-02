@@ -3,7 +3,7 @@
  "divergeAt": 16,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetch",
- "specHash": "3ee04319b221cadf480adb8b68013b20423e8b7c5a9b7347461d6cd1277b1a89",
+ "specHash": "c01e5d1915f86f48188665794b734c3485c73ddae89a190bc24d9758284e06d0",
  "steps": [
   {
    "action": {
@@ -135,6 +135,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -333,6 +334,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -536,6 +538,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -615,20 +618,18 @@
   },
   {
    "action": {
-    "by": "sub",
-    "conn": "c1",
-    "h": 0,
+    "alt": "none",
+    "by": "in",
     "id": 1,
-    "input": "Received"
+    "input": "Bound"
    },
    "i": 3,
    "state": {
     "act": {
-     "by": "sub",
-     "conn": "c1",
-     "h": 0,
+     "alt": "none",
+     "by": "in",
      "id": 1,
-     "input": "Received"
+     "input": "Bound"
     },
     "arg": {
      "cl": {
@@ -694,10 +695,10 @@
      "closed": false,
      "fe": 0,
      "rq": {
-      "bd": false,
+      "bd": true,
       "c": "c1",
       "dl": "on",
-      "got": true,
+      "got": false,
       "ph": "bg",
       "tk": 1
      }
@@ -751,6 +752,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -781,7 +783,7 @@
      "nx": 1,
      "out": [
       {
-       "bd": false,
+       "bd": true,
        "c": "c1",
        "id": 1,
        "o": "C",
@@ -795,6 +797,12 @@
       {
        "h": 0,
        "id": 1,
+       "k": "b",
+       "s": "C"
+      },
+      {
+       "h": 0,
+       "id": 1,
        "k": "e",
        "s": "C"
       }
@@ -805,14 +813,7 @@
      "cl": [],
      "fk": [],
      "fw": [],
-     "in": [
-      {
-       "k": "Bound",
-       "s": "C",
-       "sq": 0,
-       "tk": 1
-      }
-     ],
+     "in": [],
      "sub": [],
      "tm": []
     },
@@ -824,18 +825,20 @@
   },
   {
    "action": {
-    "alt": "none",
-    "by": "in",
+    "by": "sub",
+    "conn": "c1",
+    "h": 0,
     "id": 1,
-    "input": "Bound"
+    "input": "Received"
    },
    "i": 4,
    "state": {
     "act": {
-     "alt": "none",
-     "by": "in",
+     "by": "sub",
+     "conn": "c1",
+     "h": 0,
      "id": 1,
-     "input": "Bound"
+     "input": "Received"
     },
     "arg": {
      "cl": {
@@ -958,6 +961,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -1175,6 +1179,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -1370,6 +1375,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -1551,6 +1557,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -1734,6 +1741,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -1917,6 +1925,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -2098,6 +2107,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -2279,6 +2289,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -2460,6 +2471,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -2641,6 +2653,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -2822,6 +2835,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -3005,6 +3019,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
@@ -3188,6 +3203,7 @@
      "lost": false,
      "misroute": false,
      "older": false,
+     "over": false,
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": true,

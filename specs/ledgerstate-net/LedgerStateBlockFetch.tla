@@ -91,6 +91,14 @@ CONSTANTS
                     \* before the coordinator's Close
     TimerLast,      \* Close cancels the timer driver only after the loops
                     \* are joined (FALSE: all three at once, mutation)
+    CloseWait,      \* what Close joins before it returns: "all" (the loops
+                    \* and the timer driver, each at rest); "timer" (the
+                    \* timer driver is not joined: mutation); "effects" (a
+                    \* loop exits with effects or results still pending:
+                    \* mutation)
+    ContSplit,      \* the batch loop reads a due continuation and begins it
+                    \* in two steps, the begin not checking for a live batch
+                    \* (FALSE: one step; TRUE: mutation)
     CapOn,          \* model one capacity waiter
     CloseOn,        \* Close runs
     ForkOn,         \* fetched forks are switched to by the fork loop
@@ -141,7 +149,8 @@ NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            instLate |-> FALSE, rbClose |-> FALSE, rbDrop |-> FALSE,
            instClosed |-> FALSE, altBusy |-> FALSE, altDrain |-> FALSE,
            altMis |-> FALSE, promEmpty |-> FALSE, lateCur |-> FALSE,
-           freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE]
+           freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE,
+           over |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -657,15 +666,18 @@ InHdr ==
 
 \* In English: "Fetch(x), the direct start: refused when a batch runs or
 \* once sealed (#7028); begun if the rank rule grants x, else given up
-\* (the AwaitIdle limit)."
-Fetch(p, x, a) ==
-    CASE bt.on \/ Gated(p, bt) ->
+\* (the AwaitIdle limit). live: whether the begin checks for a running
+\* batch (only ContSplit's second step does not). A begin over a running
+\* batch is recorded."
+Fetch(p, x, live, a) ==
+    CASE (live /\ bt.on) \/ Gated(p, bt) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
       [] ~Grant(rq, x) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
       [] OTHER ->
            LET b == BeginB(rq, bt, x)
                h == [hist EXCEPT !.beginSealed = @ \/ bt.sealed,
+                                 !.over = @ \/ bt.on,
                                  !.lost = @ \/ (cd.rq # NoQ /\ cd.rq.c = x /\ rq.cl[x] = "C"),
                                  !.refetch = @ \/ bt.rg \in Fetched]
                Ys == AltYs(b.t, x)
@@ -679,7 +691,7 @@ Fetch(p, x, a) ==
 
 InFetch ==
     /\ pc["in"] = "fa" /\ Rest("in") /\ Can("in")
-    /\ Fetch("in", arg["in"].c, [input |-> "Fetch", by |-> "in", conn |-> arg["in"].c, alt |-> None])
+    /\ Fetch("in", arg["in"].c, TRUE, [input |-> "Fetch", by |-> "in", conn |-> arg["in"].c, alt |-> None])
     /\ GoHome("in")
     /\ UNCHANGED <<todo, ch, cap, rp, srv, up, env>>
 
@@ -802,22 +814,42 @@ SubEvent(x) ==
 
 \* In English: "Woken (WakeLoop), the loop reads the view: a continuation
 \* due starts on some open connection, or is given up (none is open, or
-\* the one picked cannot be claimed); cancelled at rest, it exits."
+\* the one picked cannot be claimed); cancelled at rest, it exits. With
+\* ContSplit the loop clears the continuation in this step and begins it
+\* in a later one (FwBegin)."
 FwWake ==
     /\ pc["fw"] = "loop" /\ Rest("fw") /\ Can("fw") /\ env.wake
     /\ env' = [env EXCEPT !.wake = FALSE]
-    /\ CASE bt.cont /\ \E x \in Conns : up[x] ->
+    /\ CASE bt.cont /\ ContSplit /\ \E x \in Conns : up[x] ->
               \E x \in {y \in Conns : up[y]} :
-                Fetch("fw", x, [input |-> "Continue", by |-> "fw", conn |-> x, alt |-> None])
+                /\ Out("fw", rq, [bt EXCEPT !.cont = FALSE], cd, <<>>, hist,
+                       [input |-> "Continue", by |-> "fw", conn |-> x, alt |-> None])
+                /\ arg' = [arg EXCEPT !["fw"].c = x] /\ Go("fw", "fb")
+         [] bt.cont /\ \E x \in Conns : up[x] ->
+              /\ \E x \in {y \in Conns : up[y]} :
+                   Fetch("fw", x, TRUE, [input |-> "Continue", by |-> "fw", conn |-> x, alt |-> None])
+              /\ UNCHANGED <<pc, arg>>
          [] bt.cont ->
-              Out("fw", rq, [bt EXCEPT !.cont = FALSE], cd, <<>>, hist,
-                  [input |-> "Continue", by |-> "fw", conn |-> None, alt |-> None])
+              /\ Out("fw", rq, [bt EXCEPT !.cont = FALSE], cd, <<>>, hist,
+                     [input |-> "Continue", by |-> "fw", conn |-> None, alt |-> None])
+              /\ UNCHANGED <<pc, arg>>
          [] OTHER ->
               /\ act' = [shell |-> "Woken", by |-> "fw"]
-              /\ UNCHANGED <<rq, bt, cd, fx, hist>>
-    /\ UNCHANGED <<pc, arg, todo, ch, cap, rp, srv, up>>
+              /\ UNCHANGED <<pc, arg, rq, bt, cd, fx, hist>>
+    /\ UNCHANGED <<todo, ch, cap, rp, srv, up>>
+\* In English: "ContSplit's second step: the begin, not checking whether a
+\* batch began since the continuation was read."
+FwBegin ==
+    /\ pc["fw"] = "fb" /\ Rest("fw") /\ Can("fw")
+    /\ Fetch("fw", arg["fw"].c, FALSE,
+             [input |-> "Begin", by |-> "fw", conn |-> arg["fw"].c, alt |-> None])
+    /\ GoHome("fw")
+    /\ UNCHANGED <<todo, ch, cap, rp, srv, up, env>>
+\* In English: "A loop exits at rest, or with CloseWait "effects" with its
+\* effects or results still pending."
+Exits(p) == Rest(p) \/ CloseWait = "effects"
 FwExit ==
-    /\ pc["fw"] = "loop" /\ Rest("fw") /\ env.fwc
+    /\ pc["fw"] = "loop" /\ Exits("fw") /\ env.fwc
     /\ Go("fw", "exit") /\ act' = [shell |-> "Exit", by |-> "fw"]
     /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
 
@@ -874,7 +906,7 @@ TmExpire ==
          /\ ExpireK(k)
     /\ UNCHANGED <<pc, arg, todo, ch, cap, rp, srv, up>>
 TmExit ==
-    /\ pc["tm"] = "loop" /\ Rest("tm") /\ env.tmc
+    /\ pc["tm"] = "loop" /\ Exits("tm") /\ env.tmc
     /\ Go("tm", "exit") /\ act' = [shell |-> "Exit", by |-> "tm"]
     /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
 
@@ -900,7 +932,7 @@ FkSleep ==
     /\ Go("fk", "loop") /\ act' = [shell |-> "ForkWoken", by |-> "fk"]
     /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, hist>>
 FkExit ==
-    /\ "fk" \in Procs /\ pc["fk"] \in {"loop", "sl"} /\ Rest("fk") /\ env.fkc
+    /\ "fk" \in Procs /\ pc["fk"] \in {"loop", "sl"} /\ Exits("fk") /\ env.fkc
     /\ Go("fk", "exit") /\ act' = [shell |-> "Exit", by |-> "fk"]
     /\ UNCHANGED <<arg, fx, todo, rq, bt, cd, ch, cap, rp, srv, up, env, hist>>
 
@@ -982,9 +1014,9 @@ WtCancel ==
 \* intake and the subscriber stop at rest. k3: chainsyncMutex taken and
 \* released once (35.24). k4: Close, one step; the batch loop and the fork
 \* loop are cancelled. k5: both joined, then the timer driver is
-\* cancelled. k6: it is joined. The timer driver goes last (TimerLast): a
-\* loop blocked in RequestRange returns only when an expiry recycles its
-\* connection."
+\* cancelled. k6: it is joined (not with CloseWait "timer"). The timer
+\* driver goes last (TimerLast): a loop blocked in RequestRange returns
+\* only when an expiry recycles its connection."
 CloseStep ==
     /\ "cl" \in Procs /\ Rest("cl") /\ Can("cl")
     /\ \/ /\ pc["cl"] = "idle"
@@ -1020,7 +1052,7 @@ CloseStep ==
           /\ Go("cl", "k6") /\ act' = [shell |-> "JoinLoops", by |-> "cl"]
           /\ UNCHANGED <<fx, rq, bt, cd, hist>>
        \/ /\ pc["cl"] = "k6"
-          /\ pc["tm"] = "exit"
+          /\ CloseWait # "timer" => pc["tm"] = "exit"
           /\ Go("cl", "done") /\ act' = [shell |-> "JoinTimer", by |-> "cl"]
           /\ UNCHANGED <<fx, rq, bt, cd, hist, env>>
     /\ UNCHANGED <<arg, todo, ch, cap, rp, srv, up>>
@@ -1055,7 +1087,7 @@ Step(p) ==
     \/ Perform1(p) \/ Resume(p)
     \/ p = "in" /\ InStep
     \/ p = "sub" /\ \E x \in Conns : SubEvent(x)
-    \/ p = "fw" /\ (FwWake \/ FwExit)
+    \/ p = "fw" /\ (FwWake \/ FwBegin \/ FwExit)
     \/ p = "tm" /\ (TmExpire \/ TmExit)
     \/ p = "fk" /\ FkStep
     \/ p = "wt" /\ WtStep
@@ -1130,6 +1162,25 @@ NoInstallAfterPumpClose == ~hist.instClosed
 CloseJoins ==
     CloseOn /\ pc["cl"] = "done" =>
         \A p \in Procs \ {"cl", "wt"} : pc[p] \in {"exit", "stopped"}
+
+\* In English: "NoStartOverLive: a batch begins only when none is running,
+\* so a begin never overwrites a live batch's tickets, deadline and
+\* blocks (Dingo's start over a live batch, LedgerStateNet's
+\* NoStartOverLive)."
+NoStartOverLive == ~hist.over
+
+\* In English: "NoEffectAfterClose: once Close has returned no block-fetch
+\* caller takes a step: no effect is performed, no result or input is
+\* stepped, no deadline expires, no caller moves except to exit (an exit
+\* is no effect; a caller not joined is CloseJoins's). Only the
+\* connection manager acting on a recycle already performed, and the
+\* capacity waiter reading the published reading, still move."
+ShellVars == <<fx, todo, rq, bt, cd, ch, rp, cap.now, hist,
+               [k \in DOMAIN env \ {"rcq", "fg"} |-> env[k]]>>
+NoEffectAfterClose ==
+    [][CloseOn /\ pc["cl"] = "done" =>
+         /\ UNCHANGED ShellVars
+         /\ \A p \in Procs \ {"wt"} : pc'[p] \in {pc[p], "exit"}]_vw
 
 \* In English: "QueueContiguous: no insert reaches the chain with a stamp
 \* of an older generation."

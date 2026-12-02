@@ -2816,8 +2816,19 @@ New or restated properties: `NoRunOnLapsedClaim` (replaces
 `StaleReplayIgnored`, `HeldNotRefetched`, `OneLiveUnboundPerConn`,
 `ContNotLost`, `ForkNotLost`, `NoLiveTicketOnDeadConn`,
 `NoInstallAfterPumpClose`, `CandNeverWaits` (probe, holds), `SendReturns`
-(liveness). Carried: the claim, rank, alternative, close and switch
+(liveness), `NoStartOverLive` (a batch begins only when none runs; the
+Net model's property of the same name), `NoEffectAfterClose` (an action
+property: once Close has returned no caller steps, performs an effect or
+expires a deadline; only exits, the connection manager and the capacity
+waiter move). Carried: the claim, rank, alternative, close and switch
 properties of `LedgerStateBlocks`.
+
+Two mutations go with them: `ContSplit` (the batch loop clears a due
+continuation in one step and begins it in a later one without checking
+for a running batch, the shape of Dingo's continuation worker) and
+`CloseWait` (`"timer"`: Close returns without joining the timer and
+deadline driver; `"effects"`: a loop exits with effects or results still
+pending).
 
 ### Results
 
@@ -2840,6 +2851,9 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 | `LiveTarget` (`CandBegins`, `LapseSeen`, `SendReturns`; range 1) | passes | 136,770 | 34 |
 | `LiveTargetClose` (`CloseReturns`, `SendReturns`) | passes | 48,788 | 38 |
 | `LiveTargetStall` (`SendReturns`, `CloseReturns`) | passes | 506,972 | 43 |
+| `StartOverBug` (`ContSplit`, forks, range 2) | fails `NoStartOverLive` | - | 25 |
+| `CloseTimerBug` (`CloseWait = "timer"`) | fails `NoEffectAfterClose` | - | 15 |
+| `CloseUndrainedBug` (`CloseWait = "effects"`) | fails `NoEffectAfterClose` | - | 16 |
 | `LockedCapEnds`, `LockedCapNone` | pass | 33,247 | 49 |
 | `LockedInsertNoAck` | passes | 15,948 | 44 |
 | `LockedHeldRefetch` | fails `HeldNotRefetched` | - | 16 |
@@ -2870,6 +2884,10 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 | `LiveReleasedBlockBug` (#7026 reverted) | deadlock | - | 28 |
 | `LiveCandBlockBug` (#7027 reverted) | deadlock | - | 3 |
 | `LiveCloseTimerFirstBug` | deadlock | - | 15 |
+
+`NoStartOverLive` is checked in every pass config and `NoEffectAfterClose`
+in `TargetClose`, `LiveTargetClose` and `LiveTargetStall`; neither changes
+a pass config's state count.
 
 Trace lengths count states, initial included. The existing Blocks configs
 are untouched; re-run as a check: `Base` 3,392,139 / 62, `Target` 64,789 /
@@ -2943,6 +2961,29 @@ are untouched; re-run as a check: `Base` 3,392,139 / 62, `Target` 64,789 /
     `"locked"` the ordering mutations `CapEnds`, `CapNone`, `InsertNoAck`
     pass, so those classes matter only across callers; `HeldRefetch` and
     `ReplayStale` fail under `"locked"` too (they are not ordering bugs).
+
+13. **No batch starts over a live batch** (`NoStartOverLive` holds;
+    Dingo's start over a live batch, F-N6). Every begin is one coordinator
+    step that refuses while a batch runs, and the continuation flag is
+    consumed in the step that begins it, so no second starter can see "no
+    batch" between a check and a begin. The guard on a running batch is
+    not the only thing that holds it: in this cut a continuation is due
+    only once its batch has ended, and intake queues a range only when
+    none is queued, so a second starter appears only after a fork's Reset
+    has cleared the headers. `StartOverBug` reaches it that way (25
+    states): an expiry tears the batch down with a retry, the loop clears
+    the continuation, the fork switch resets and installs, intake begins
+    a new range, and the loop then begins over it. Base: `LedgerStateNet`
+    reproduces both of Dingo's paths (`CurrentStartOverBug`,
+    `CurrentStartOverWaitBug`); `LedgerStateBlocks` base does not (its
+    begin re-checks under BF and it has no same-connection fork restart).
+14. **Nothing runs after Close** (`NoEffectAfterClose` holds with Close
+    as designed: the loops joined at rest, then the timer driver
+    cancelled and joined at rest). Without the timer driver's join a
+    `RecycleConn` an expiry emitted is performed after Close returned
+    (`CloseTimerBug`, 15); with a loop allowed to exit with effects
+    pending, one is performed after Close returned (`CloseUndrainedBug`,
+    16).
 
 ### Trace export
 
