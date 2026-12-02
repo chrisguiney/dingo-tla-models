@@ -28,7 +28,9 @@
 (*   SendRange      acknowledged: Bound or RequestFailed; the alternative  *)
 (*                  is emitted only at the primary's Bound (AltAfterBind)  *)
 (*   Verify         acknowledged: Verified; a block's header verification, *)
-(*                  emitted at its arrival after the dedupe (VerifyGate)   *)
+(*                  emitted at its arrival after the dedupe (VerifyGate);  *)
+(*                  it may fail (VerifyErr), and the dedupe's note then    *)
+(*                  goes with the copy or stays for the batch (NoteScope)  *)
 (*   InsertBlocks   acknowledged: Inserted; one in flight (InsertAck); the *)
 (*                  chain checks the stamp with the write (InsertPin)      *)
 (*   RecycleConn    idempotent (a set of requests)                         *)
@@ -113,6 +115,22 @@ CONSTANTS
                     \* the per-batch pending list without the recheck (mutation)
     DedupeAt,       \* the duplicate check runs at the arrival, before the
                     \* verification ("arrived"); "verified": after (mutation)
+    NoteScope,      \* what the duplicate check reads: "held" (the copies held
+                    \* or in verification: a copy that is not held releases
+                    \* its note); "batch" (a hash noted at arrival stays
+                    \* noted until the batch ends, whatever becomes of the
+                    \* copy: Dingo's per-batch hash map at 9c3aae104)
+    VerifyErr,      \* one verification may fail, a local error (the copies
+                    \* of one hash carry the same header bytes, so a fault
+                    \* of the header itself fails every copy): "off" (none);
+                    \* "drop" (the failed copy is dropped, its ticket stays
+                    \* in the batch: Dingo at 9c3aae104); "fault" (the
+                    \* failed copy's ticket leaves the batch: an alternative
+                    \* is dropped, a primary's range end hands the batch to
+                    \* a live alternative)
+    AltCloseKeeps,  \* Forget of the alternative's connection keeps its held
+                    \* copies and those in verification for the primary, as a
+                    \* lapse does (FALSE: they are dropped, as before)
     Gauges,         \* the in-flight and selected gauges: "off" (not
                     \* modelled), "version" (the receiver keeps the newest
                     \* version), "none" (last write wins: mutation)
@@ -169,7 +187,8 @@ NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            altMis |-> FALSE, promEmpty |-> FALSE, lateCur |-> FALSE,
            freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE,
            over |-> FALSE, altShort |-> FALSE, reVer |-> FALSE,
-           foreign |-> FALSE, gOld |-> FALSE]
+           foreign |-> FALSE, gOld |-> FALSE, vlost |-> FALSE, lend |-> FALSE,
+           lendNR |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -182,7 +201,7 @@ Init ==
              cont |-> FALSE, hq |-> 0, rg |-> 0, sealed |-> FALSE,
              closed |-> FALSE, ends |-> 0, al |-> FALSE, g |-> 0, held |-> {},
              pdl |-> "off", orph |-> {}, ins |-> 0, rdy |-> <<>>, sq |-> 0,
-             vf |-> {}, gv |-> 0]
+             vf |-> {}, gv |-> 0, nt |-> {}, cp |-> 0, fl |-> 0, pf |-> FALSE, lk |-> 0]
     /\ cd = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
     /\ ch = [gen |-> 0, n |-> 0, ap |-> {}, last |-> 0]
     /\ cap = [now |-> NoRd, bc |-> FALSE]
@@ -193,7 +212,8 @@ Init ==
     /\ env \in {[rng |-> 0, cand |-> 0, due |-> 0, rcq |-> {}, fg |-> {},
                  stuck |-> s, nrc |-> 0, rsy |-> 0, wake |-> FALSE,
                  frk |-> FALSE, lclosed |-> FALSE, fwc |-> FALSE,
-                 tmc |-> FALSE, fkc |-> FALSE, seen |-> [x \in Conns |-> 0]] :
+                 tmc |-> FALSE, fkc |-> FALSE, seen |-> [x \in Conns |-> 0],
+                 vfl |-> 0] :
                 s \in IF Stall # "none" THEN Conns ELSE {None}}
     /\ hist = NoHist
     /\ act = [init |-> TRUE]
@@ -215,7 +235,7 @@ EFork == [E0 EXCEPT !.k = "ForkReady"]
 EVer(tk, c, h, g) == [E0 EXCEPT !.k = "Verify", !.tk = tk, !.c = c, !.h = h, !.g = g]
 ESetG(v, gd) == [E0 EXCEPT !.k = "SetGauges", !.gv = v, !.gd = gd]
 
-R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0, h |-> 0, g |-> 0]
+R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0, h |-> 0, g |-> 0, er |-> FALSE]
 
 \* In English: "Every pending effect anywhere."
 PendFx == UNION {{fx[p][i] : i \in 1..Len(fx[p])} : p \in Procs}
@@ -354,6 +374,7 @@ TearT(t, m) ==
 TearM(t, m, retry) ==
     [m EXCEPT !.on = FALSE, !.c = None, !.tk = 0, !.sh = None, !.shk = 0,
               !.al = FALSE, !.held = {}, !.vf = {}, !.pdl = "off",
+              !.nt = {}, !.cp = 0, !.fl = 0, !.pf = FALSE, !.lk = 0,
               !.orph = @ \cup Orph(TearR(t, m)),
               !.cont = @ \/ (retry /\ m.hq > 0 /\ ~m.sealed)]
 Tear(t, m, retry) == [t |-> TearT(t, m), m |-> TearM(t, m, retry)]
@@ -368,6 +389,7 @@ OnLapse(t, m) ==
            LET R == {r \in t.out : r.id = m.shk} IN
            [t |-> Drop(t, R),
             m |-> [m EXCEPT !.sh = None, !.shk = 0, !.al = TRUE,
+                            !.lk = IF VerifyErr = "fault" THEN m.shk ELSE @,
                             !.orph = @ \cup Orph(R),
                             !.held = IF AltLapse = "alt"
                                      THEN {IF b.tk = m.shk THEN [b EXCEPT !.tk = m.tk] ELSE b : b \in @}
@@ -407,13 +429,26 @@ CurE(t, m, id, c) ==
     ELSE Cur(t, m, id)
 Reserve(t, k) == [t EXCEPT !.out = {IF r.id = k THEN [r EXCEPT !.rs = TRUE] ELSE r : r \in @}]
 
+\* In English: "The copies of the batch's block that arrived and the ones
+\* whose verification failed are counted (only where a copy can be lost)."
+Track == VerifyErr # "off" \/ NoteScope = "batch"
+
+\* In English: "The range end of a primary whose block failed verification
+\* while an alternative runs (VerifyErr "fault"): the primary's request
+\* ends and the alternative becomes the batch's primary, its copies held
+\* for it."
+Handoff(t, m, id) ==
+    [t |-> Free(Ended(t, id), m.c, "B"),
+     m |-> [m EXCEPT !.c = m.sh, !.tk = m.shk, !.sh = None, !.shk = 0, !.pf = FALSE],
+     e |-> <<>>, pe |-> FALSE, ae |-> FALSE, le |-> FALSE, lnr |-> FALSE]
+
 \* In English: "A range end of the batch: the primary's ends it, or the
 \* alternative's, arriving first, is promoted (35.29) and the losing
 \* primary stays reserved. The batch's blocks are taken for the chain;
 \* none means a resync; the headers drain once the blocks are taken
 \* (HeldFetched); the connection is offered for a replay at the stamp; a
 \* continuation is woken if headers remain."
-Done(t, m, id, c) ==
+Done0(t, m, id, c) ==
     LET ins == {b \in m.held : b.tk \in {m.tk, m.shk}}
         prom == IF AltEndBy = "conn" THEN c = m.sh ELSE id = m.shk
         t0 == Ended(t, id)
@@ -428,7 +463,17 @@ Done(t, m, id, c) ==
     IN [t |-> t1, m |-> I.m,
         e |-> I.e \o (IF applied THEN <<>> ELSE <<EResync(c)>>) \o <<ERep(c, m.g)>>
                   \o (IF I.m.cont THEN <<EWake>> ELSE <<>>),
-        pe |-> prom /\ ~applied, ae |-> ~prom /\ m.al /\ ~applied]
+        pe |-> prom /\ ~applied,
+        ae |-> ~prom /\ m.al /\ ~applied /\ (~Track \/ m.cp > m.fl),
+        le |-> Track /\ m.cp > m.fl /\ ~applied,
+        lnr |-> Track /\ m.cp > m.fl /\ ~applied /\ ~I.m.cont]
+
+\* In English: "A range end: a failed primary's hands over (VerifyErr
+\* "fault"), any other is Done0."
+Done(t, m, id, c) ==
+    IF VerifyErr = "fault" /\ id = m.tk /\ m.pf /\ m.sh # None /\ AltEndBy = "ticket"
+    THEN Handoff(t, m, id)
+    ELSE Done0(t, m, id, c)
 
 \* In English: "Connections that may take the alternative now."
 Draining(m, y) ==
@@ -641,8 +686,11 @@ Perform1(p) ==
             [] e.k = "OfferReplay" ->
                  PerfRep(e) /\ UNCHANGED <<todo, srv, ch, cap, gg, env>>
             [] e.k = "Verify" ->
-                 /\ Push(p, [R0 EXCEPT !.k = "Verified", !.tk = e.tk, !.h = e.h, !.g = e.g])
-                 /\ UNCHANGED <<srv, ch, cap, gg, rp, env, hist>>
+                 \E er \in IF VerifyErr # "off" /\ env.vfl = 0 THEN BOOLEAN ELSE {FALSE} :
+                   /\ Push(p, [R0 EXCEPT !.k = "Verified", !.tk = e.tk, !.h = e.h, !.g = e.g,
+                                         !.er = er])
+                   /\ env' = IF er THEN [env EXCEPT !.vfl = 1] ELSE env
+                   /\ UNCHANGED <<srv, ch, cap, gg, rp, hist>>
             [] e.k = "SetGauges" ->
                  PerfGauge(e) /\ UNCHANGED <<todo, srv, ch, cap, rp, env>>
     /\ UNCHANGED <<pc, arg, rq, bt, cd, up>>
@@ -705,13 +753,35 @@ StepInserted(p, r) ==
 \* ticket still current, the block is held for it (DedupeAt "verified":
 \* unless a copy is held); otherwise it is dropped (a teardown, a lapse or
 \* a promotion came between). With VerifyGate "late" a running batch holds
-\* it whatever happened, under the batch's primary ticket."
+\* it whatever happened, under the batch's primary ticket. A failed
+\* verification holds nothing. Its connection is not recycled: the model's
+\* failure is a local error (Dingo recycles only for a header verification
+\* error, not for the marker or flush errors on the same path). With VerifyErr "fault" the
+\* failing ticket leaves the batch: an alternative is dropped (its request
+\* released, as at a lapse), a primary is marked so that its range end
+\* hands the batch to a live alternative. With "fault" a copy in
+\* verification when its alternative lapses or closes is kept for the
+\* primary, like the alternative's held copies (bt.lk names that ticket)."
+VerifyFault(t, m, tk) ==
+    CASE VerifyErr = "fault" /\ Cur(t, m, tk) /\ tk = m.shk ->
+           LET R == {r \in t.out : r.id = m.shk} IN
+           [t |-> Free(Drop(t, R), m.sh, "B"),
+            m |-> [m EXCEPT !.sh = None, !.shk = 0, !.orph = @ \cup Orph(R)]]
+      [] VerifyErr = "fault" /\ Cur(t, m, tk) /\ tk = m.tk ->
+           [t |-> t, m |-> [m EXCEPT !.pf = TRUE]]
+      [] OTHER -> [t |-> t, m |-> m]
 StepVerified(p, r) ==
-    LET m0 == [bt EXCEPT !.vf = @ \ {[tk |-> r.tk, h |-> r.h, ag |-> r.g]}]
+    LET cp == [tk |-> r.tk, h |-> r.h, ag |-> r.g]
+        m0 == [bt EXCEPT !.vf = @ \ {cp}]
         T == {bt.tk, bt.shk}
         a == [input |-> "Verified", by |-> p, id |-> r.tk, h |-> r.h]
-    IN CASE Cur(rq, bt, r.tk) ->
+    IN CASE r.er ->
+              LET f == VerifyFault(rq, [m0 EXCEPT !.fl = @ + IF cp \in bt.vf THEN 1 ELSE 0], r.tk) IN
+              Out(p, f.t, f.m, cd, <<>>, hist, a @@ [err |-> TRUE])
+         [] Cur(rq, bt, r.tk) ->
               Out(p, rq, [m0 EXCEPT !.held = Hold(@, r.tk, r.h, r.g, T)], cd, <<>>, hist, a)
+         [] bt.on /\ bt.lk # 0 /\ r.tk = bt.lk /\ cp \in bt.vf ->
+              Out(p, rq, [m0 EXCEPT !.held = Hold(@, bt.tk, r.h, r.g, T)], cd, <<>>, hist, a)
          [] VerifyGate = "late" /\ bt.on ->
               Out(p, rq, [m0 EXCEPT !.held = Hold(@, bt.tk, r.h, r.g, T)], cd, <<>>, hist, a)
          [] OTHER -> Out(p, rq, m0, cd, <<>>, hist, a)
@@ -848,7 +918,12 @@ InForget(x) ==
                  LET d == Tear(t1, m0, TRUE) IN
                  Out("in", d.t, d.m, q, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
             [] bt.on /\ bt.sh = x ->
-                 Out("in", t1, [m0 EXCEPT !.sh = None, !.shk = 0], q, <<>>, hist, a)
+                 Out("in", t1, [m0 EXCEPT !.sh = None, !.shk = 0,
+                                          !.lk = IF AltCloseKeeps THEN bt.shk ELSE @,
+                                          !.held = IF AltCloseKeeps
+                                                   THEN {IF b.tk = bt.shk THEN [b EXCEPT !.tk = bt.tk] ELSE b : b \in @}
+                                                   ELSE @],
+                     q, <<>>, hist, a)
             [] OTHER -> Out("in", t1, m0, q, <<>>, hist, a)
     /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up>>
 
@@ -872,8 +947,11 @@ InReplay ==
 \* or in verification for the batch, else noted and its verification
 \* emitted (Verify; held at Verified); a range end of it is Done, a
 \* reserved primary's range end ends it. A candidate's blocks are fork
-\* blocks, verified by the fork switch, not here. Recorded: a block sent
-\* to verification while a copy is held or in verification for the batch."
+\* blocks, verified by the fork switch, not here. With NoteScope "batch"
+\* the hash is also noted for the rest of the batch, and a later copy is
+\* dropped while it is noted. Recorded: a block sent to verification while
+\* a copy is held or in verification for the batch; a copy dropped as a
+\* duplicate while no copy of it is held or in verification (lost)."
 SubEvent(x) ==
     /\ pc["sub"] = "idle" /\ Rest("sub") /\ Can("sub") /\ srv[x] # <<>>
     /\ srv' = [srv EXCEPT ![x] = Tail(@)]
@@ -897,17 +975,25 @@ SubEvent(x) ==
                  Out("sub", Drained(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
                                     ELSE rq, e.id, e.k), bt, cd, <<>>, h1, a)
             [] e.k = "b" ->
-                 LET T == {bt.tk, bt.shk} IN
-                 IF DedupeAt = "arrived" /\ Dup(bt.held \cup bt.vf, e.h, T)
-                 THEN Out("sub", rq, bt, cd, <<>>, h1, a)
-                 ELSE Out("sub", rq,
-                          [bt EXCEPT !.vf = @ \cup {[tk |-> e.id, h |-> e.h, ag |-> bt.g]}],
-                          cd, <<EVer(e.id, x, e.h, bt.g)>>,
-                          [h1 EXCEPT !.reVer = @ \/ Noted(bt, e.h, T)], a)
+                 LET T == {bt.tk, bt.shk}
+                     dup == /\ DedupeAt = "arrived"
+                            /\ \/ Dup(bt.held \cup bt.vf, e.h, T)
+                               \/ NoteScope = "batch" /\ e.h # 0 /\ e.h \in bt.nt
+                     lost == dup /\ ~\E b \in bt.held \cup bt.vf : b.h = e.h
+                     m1 == [bt EXCEPT !.cp = IF Track THEN @ + 1 ELSE @]
+                 IN IF dup
+                    THEN Out("sub", rq, m1, cd, <<>>, [h1 EXCEPT !.vlost = @ \/ lost], a)
+                    ELSE Out("sub", rq,
+                             [m1 EXCEPT !.vf = @ \cup {[tk |-> e.id, h |-> e.h, ag |-> bt.g]},
+                                        !.nt = IF NoteScope = "batch" THEN @ \cup {e.h} ELSE @],
+                             cd, <<EVer(e.id, x, e.h, bt.g)>>,
+                             [h1 EXCEPT !.reVer = @ \/ Noted(bt, e.h, T)], a)
             [] OTHER ->
                  LET d == Done(rq, bt, e.id, x) IN
                  Out("sub", d.t, d.m, cd, d.e,
-                     [h1 EXCEPT !.promEmpty = @ \/ d.pe, !.altEmpty = @ \/ d.ae], a)
+                     [h1 EXCEPT !.promEmpty = @ \/ d.pe, !.altEmpty = @ \/ d.ae,
+                                !.vlost = @ \/ d.le,
+                                !.lend = @ \/ d.le, !.lendNR = @ \/ d.lnr], a)
     /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, up, env>>
 
 -----------------------------------------------------------------------------
@@ -1067,7 +1153,8 @@ FkReset ==
     /\ "fk" \in Procs /\ pc["fk"] = "rs" /\ Rest("fk") /\ Can("fk")
     /\ LET d == IF bt.on THEN Tear(rq, bt, FALSE) ELSE [t |-> rq, m |-> bt] IN
        Out("fk", d.t, [d.m EXCEPT !.hq = 0, !.cont = FALSE, !.held = {}, !.vf = {}, !.rdy = <<>>,
-                                  !.g = ch.gen], cd, <<>>, hist,
+                                  !.g = ch.gen, !.nt = {}, !.cp = 0, !.fl = 0, !.pf = FALSE, !.lk = 0],
+           cd, <<>>, hist,
            [input |-> "Reset", by |-> "fk", stamp |-> ch.gen])
     /\ Go("fk", "it")
     /\ UNCHANGED <<arg, todo, ch, cap, gg, rp, srv, up, env>>
@@ -1326,6 +1413,23 @@ BlockKeepsStamp == ~hist.foreign
 \* than the one it shows. GaugeSettles: with no SetGauges pending the
 \* gauges show the machines' state."
 GaugeNewest == ~hist.gOld
+
+\* In English: "ValidCopyNotLost: a copy of the running batch's block is
+\* dropped as a duplicate only while another copy of it is held or in
+\* verification for the batch, and a batch whose range ends after a copy
+\* that did not fail verification arrived for it takes the block for the
+\* chain. A failed verification (a local error) must not leave a note
+\* that drops another peer's copy."
+ValidCopyNotLost == ~hist.vlost
+
+\* In English: "LossRetried: a batch that ends with no block taken for the
+\* chain although a copy that did not fail arrived for it leaves its range
+\* due as a continuation (it is refetched, not stranded)."
+LossRetried == ~hist.lendNR
+
+\* In English: "Probe: no batch ends with no block taken for the chain
+\* although a copy that did not fail arrived for it."
+LossEndsBatchProbe == ~hist.lend
 GaugeSettles ==
     Gauges # "off" /\ ~PendFxOf("SetGauges") => [n |-> gg.n, s |-> gg.s] = GView(rq, bt)
 

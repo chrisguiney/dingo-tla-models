@@ -2290,6 +2290,22 @@ verification returns after a teardown is held by the batch running then,
 under its primary's ticket: the per-batch pending list without the
 recheck), `DedupeAt = "verified"` and `Gauges = "none"`.
 
+Verification that fails (DESIGN-state-pattern.md 12 item 4): `VerifyErr`
+lets one `Verify` return an error, a local one (the copies of one hash
+carry the same header bytes, so a fault of the header itself would fail
+every copy): `"drop"` drops the failed copy and leaves its ticket in the
+batch, `"fault"` takes the ticket out (an alternative is dropped; a failed
+primary's range end hands the batch to a live alternative). `NoteScope`
+says what the duplicate check reads: `"held"` (the copies held or in
+verification) or `"batch"` (Dingo's per-batch hash map: a hash noted at
+arrival stays noted until the batch ends). `AltCloseKeeps`: a closed
+alternative's held copies, and those in verification, stay with the
+primary, as at a lapse. Properties: `ValidCopyNotLost` (a copy is dropped
+as a duplicate only while another copy is held or in verification, and a
+batch whose range ends after a copy that did not fail arrived takes the
+block), `LossRetried` (such a batch leaves its range due as a
+continuation) and the probe `LossEndsBatchProbe`.
+
 Two mutations go with them: `ContSplit` (the batch loop clears a due
 continuation in one step and begins it in a later one without checking
 for a running batch, the shape of Dingo's continuation worker) and
@@ -2346,6 +2362,12 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 | `VerifyLateBug` (`VerifyGate = "late"`, forks, range 2) | fails `BlockKeepsStamp` | - | 31 |
 | `VerifyDupBug` (`DedupeAt = "verified"`) | fails `VerifyOnce` | - | 11 |
 | `GaugeNoneBug` (`Gauges = "none"`) | fails `GaugeNewest` | - | 7 |
+| `VerifyFailReleasesNote` (`"held"`, `"fault"`, `AltCloseKeeps`; no gauges) | passes, `ValidCopyNotLost` and `LossRetried` included | 13,216,525 | 67 |
+| `VerifyFailKeepsNoteRetried` (`"batch"`, `"drop"`; range 1, no gauges) | passes `LossRetried` | 3,095,842 | 66 |
+| `VerifyFailKeepsNoteBug` (Dingo: `"batch"`, `"drop"`) | fails `ValidCopyNotLost` | - | 11 |
+| `VerifyFailKeepsNoteEndsBug` (probe) | fails `LossEndsBatchProbe` | - | 12 |
+| `NoteOutlivesCopyBug` (`"batch"`, no failure) | fails `ValidCopyNotLost` | - | 13 |
+| `VerifyFailReleaseOnlyBug` (`"held"`, `"drop"`) | fails `PromotionApplies` | - | 12 |
 | `SwitchSplitBug` | fails `NoRollbackAfterClosed` | - | 10 |
 | `SwitchNoCheckBug` | fails `NoRollbackAfterClosed` | - | 9 |
 | `CloseNoWaitBug` | fails `NoInstallAfterPumpClose` | - | 17 |
@@ -2506,6 +2528,32 @@ removed; `LedgerStateBlocks`' `Base` is unchanged at 3,392,139 / 62.
     With a version that rises on every change both hold under
     `"rounds"`, `"depth"` and forks.
 
+18. **Dingo's dedupe note outlives the copy (base defect).** Dingo notes a
+    block's hash in a per-batch map before verifying it and keeps the note
+    whatever becomes of the copy. A copy dropped after the note (a
+    verification or marker error, or its alternative released during the
+    verification) makes another peer's copy of the same block a duplicate:
+    with one failed verification at 11 states (`VerifyFailKeepsNoteBug`),
+    and with no failure at all when the alternative lapses or closes while
+    its copy is in verification (`NoteOutlivesCopyBug`, 13). The batch then
+    ends without the block (`VerifyFailKeepsNoteEndsBug`, 12): a resync and
+    a continuation that refetches the range (`LossRetried` holds), a
+    promoted alternative with nothing to insert (`PromotionApplies`) or an
+    empty batch after a lapse (`AltLapseKeepsBatch`). Nothing stalls; the
+    cost is a wasted batch and a resync of the peer that served it.
+19. **Releasing the note is not enough.** With the duplicate check reading
+    only the copies held or in verification, a failed alternative is still
+    promoted at its range end with nothing to insert, the primary's copy
+    then dropped as late (`VerifyFailReleaseOnlyBug`, 12). What passes
+    (`VerifyFailReleasesNote`): the note goes with the copy, the failed
+    ticket leaves the batch (an alternative is dropped; a failed primary's
+    range end hands the batch to a live alternative), and an alternative
+    that lapses or closes leaves its copies in verification, and on close
+    its held copies, with the primary. The close half is independent of
+    verification: without it the target loses a closed alternative's held
+    block after the primary's copy was deduplicated against it (found while
+    checking this config; Dingo keeps the batch-wide pending list).
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
@@ -2525,8 +2573,7 @@ workers, so a seed does not pin the traces.
 Three or more connections; intake-core's decoupled switch (35.23); a
 candidate range overlapping a batch range; duplicated idempotent effects
 beyond what their receivers make no-ops; `GaugeRefined` (the gauge has no
-takeover window to differ on); a verification failure (a rejection fault,
-and whether it releases the block's dedupe note) and a deferred
-verification; the first-block deadline change at arrival (the model's
+takeover window to differ on); a deferred verification, a failure's
+connection recycle and more than one failure; the first-block deadline change at arrival (the model's
 primary deadline is armed at the begin only); flushes in the middle of a
 batch; a peer observing a range's end header after the range is queued.
