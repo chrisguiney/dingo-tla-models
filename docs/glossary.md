@@ -234,7 +234,7 @@ Plain-language definitions, with a Go comparison where one helps.
   connection from the batch (the batch's claim *lapses* and its requests
   are released); a batch's claim waits until the candidate's claim and
   requests are gone. A request may begin only under a claim that is still
-  current. See `specs/ledgerstate-net` (`LedgerStateBlocks.tla`).
+  current. See `specs/ledgerstate-net` (`LedgerStateBlockFetch.tla`).
 
 **Takeover window** (Dingo design term)
 : The time between a candidate's claim lapsing a batch and the batch's

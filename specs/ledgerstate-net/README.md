@@ -180,7 +180,7 @@ leaf locks taken and released inside one step are recorded in the order graph
 | `CandidateNotLost` | Intake (action property): a fetched candidate leaves fetch only by being taken, a reset or its connection closing |
 | `OneSwitchAtATime` | Intake and ForkConc: at most one candidate is between `TakeCandidate` and the end of its switch (the serial fork loop: the M5 pull and the one-Switcher options only; the code fails it, `IntakeTargetSlotsSerialBug`, `ForkCandidatesTakeSlotsConcurrentBug`) |
 | `SwitchesSerial`, `NoInterleavedRollback` | Intake and ForkConc: what the code guarantees for concurrent switches: at most one switch is between its tip check and the end of its install (CS), and no switch rolls back while another is between its rollback and its install |
-| `NoRollbackAfterClosed`, `RollbackInstalls`, `NoInstallAfterClosedCheck`, `NoInstallAfterPumpClose` | ForkConc: 35.21 with concurrent switches (as in Blocks), and 35.21 #4's premise that no switch installs after `Pump.Close` |
+| `NoRollbackAfterClosed`, `RollbackInstalls`, `NoInstallAfterClosedCheck`, `NoInstallAfterPumpClose` | ForkConc: 35.21 with concurrent switches (as in `LedgerStateBlockFetch`), and 35.21 #4's premise that no switch installs after `Pump.Close` |
 | `NoStaleSwitch` | Intake: no switch to a candidate whose tip or generation the ledger moved past since it was requested |
 | `CloseWakesTake` | Net: a parked `TakeCandidate` is never left parked, with BF free and no broadcast pending, once the queue is closed |
 | `FetchedEventuallyTaken` | Intake liveness: a fetched candidate is taken or discarded |
@@ -1775,75 +1775,71 @@ Traces (each read):
 
 ## The blocks/ decomposition (M-BLOCKS)
 
-Models DESIGN-fetch-queue.md section 35: `fetch.Queue` replaced by
-`requests.Table`, `batches.Pump` with `batches.Capacity`,
-`candidates.Queue` and `arrivals.Buffer`, against base, where one lock
-(BF) guards all of it. Base is the refactor at `a596ccd4c`; the target is
-the design. Three parts, as the design's model plan (35.11) lays out:
+Models DESIGN-fetch-queue.md section 35 against base, where one lock (BF)
+guards the fetch request table, the batch and the fork candidate. Base is
+the refactor at `a596ccd4c`. Three parts, as the design's model plan
+(35.11) lays out:
 
-- **Spec A**, new: `LedgerStateBlocks.tla` (`Mode = "base"` or
-  `"target"`) and `LedgerStateBlocksRefinement.tla`.
+- **Spec A**: `LedgerStateBlocks.tla` and `LedgerStateBlocksRefinement.tla`,
+  base only.
 - **Spec B**: `LedgerStateNet.tla`, new `CloseStep` values `"split..."`
   (`SplitVals`, each on top of `"dog"`).
 - **Spec C**: `LedgerStateIntakeOwed.tla`, a wrapper over
   `LedgerStateIntake.tla` (which is unchanged).
 
-### Spec A: what the model holds
+**Superseded.** Spec A's target mode (`requests.Table`, `batches.Pump`
+with `batches.Capacity`, `candidates.Queue` and `arrivals.Buffer` under
+their own locks; the claim context, the lapse wakes, reconcile, the
+takeover window, the gauge and capacity-read divergences; the
+alternative's `AltRule`/`AltLapse` mutations, ported to the new spec) is
+superseded by `LedgerStateBlockFetch` ("Block fetch as one state machine",
+below). Its 60 configs, its constants, actions and invariants, and the
+sections that described them (35.16, 35.20 #3, 35.21, 35.29 and 35.30
+against the split design) were removed after `2ab492a`; that commit has
+them (`git show 2ab492a:specs/ledgerstate-net/README.md`, and
+`LedgerStateBlocks.tla` there). Base mode stays: it is what
+`LedgerStateBlockFetchRefinement` checks the cut against.
+
+### Spec A: base
 
 Goroutines: `in` (intake's calls: a header's `Fetch`, a candidate's
 `Request`, a close's `Forget`, a fork's reset and install, all serialised
-by the intake lock), `sub` (the block-fetch subscriber), `dg` (the pump's
-stall goroutine; in base the slot an inline watchdog retry runs on), `fw`
-(the batch loop; in base the continuation goroutine), `ex` (the candidate
-queue's expiry goroutine), and when modelled `wt` (one capacity waiter)
-and `cl` (Close). Base's watchdog and candidate-timer callbacks are atomic
-steps (`WdRun`, `CxRun`, `WdZom`), as `AfterFunc` gives each firing its own
-goroutine. Each lock hold is one step; only the install (P across
-`Replace` and `Flush`) and the `"mid"` mutation hold P across steps
-(`hold`).
+by the intake lock), `sub` (the block-fetch subscriber), `dg` (the slot an
+inline watchdog retry runs on), `fw` (the continuation goroutine), and
+when modelled `wt` (one capacity waiter) and `cl` (Close). The watchdog
+and candidate-timer callbacks are atomic steps (`WdRun`, `CxRun`,
+`WdZom`), as `AfterFunc` gives each firing its own goroutine. Each BF hold
+is one step; only the install holds BF across steps (`hold`, across
+`Replace` and `Flush`).
 
-| Design (35.5-35.8) | Model action |
-| --- | --- |
-| `Table.Claim(c, Candidates)`: lapse, release, wake | `InReq` (target) |
-| `Table.AwaitIdle`, `Begin`, `Bind`, `End`, `Release`, `Forget` | `DWait`/`QWait`, `Begun`, `Bound`, `Ended`, `Drop`, `PumpFg` |
-| `Table.Owner(conn, id)` | `OwnerOf`, used by `SubTake` before any lock |
-| `Table.AwaitExpired(o)` | `DgLoop` (Batches, lapse or deadline), `ExLoop` (Candidates) |
-| `Pump.reconcile`, `unlock` publishing the `Reading` | `Rec` at the start of every pump hold, `PSet` at its end |
-| `Pump.Fetch`: `AwaitIdle`, `begin`, `RequestRange`, `bind`, shadow | `DWait`, `DBegin`, `DSend`, `DBind`, `DSendSh`, `DBindSh` |
-| `stalled` with 35.8's table | `React` (via `DgRun`; base `WdRun`) |
-| `Received`: `current`, `Deliver` with no pump lock, `arrived` | `SubPump`, `SubDeliver`, `SubArrived` |
-| `RangeDone`, `Flush(at)` | `SubPump` with `Done` |
-| `candidates.Queue.Request`: claim, `AwaitIdle`, begin, `RequestRange`, bind | `InReq`, `QWait`, `QBegin`, `QSend`, `QBind` |
-| `Install`: reset, `Replace`, `Flush` | `InReset`, `InReplace`, `InFlush` |
-| `Capacity.Observe`, `Await` | `WtObs`, `WtAwait`, `WtWake` |
-| `candidates.Close`, `Seal`, `Pump.Close` | `CloseT` (base `CloseB`) |
-
-Constants: the design as written is one value, each correction another,
-and each mutation a third, so every Bug config names what it removes.
-`Rank` (`"rank"` corrected, `"idle"` K1 as worded, `"symmetric"`),
-`Route` (`"conn"` K2 corrected, `"id"` as settled), `FlushBy`
-(`"ticket"`, `"gen"` as written, `"none"`), `ForgetFirst` (`"cand"`,
-`"pump"`, `"either"`), `KeepUnbound`, `BeginChecks`, `ReleaseOnClaim`,
-`LapseWake`, `Reconcile`, `TicketCheck`, `CandRecycle`, `CapNote`,
-`Shadow`, `Stall` (`"none"`, `"block"`, `"mute"`: a connection whose
+Constants: `Shadow` (the shadow request at the primary's bind; its end
+only ends it), `Stall` (`"none"`, `"block"`, `"mute"`: a connection whose
 `RequestRange` blocks, or whose peer never answers), `CandStall` (a
-candidate may be requested on that connection). Added for 35.16 (below): `ClaimCtx`, `CandArm` (`"bind"` base,
-`"begin"`), `CandRecycle` (`"never"` base, `"unbound"`, `"always"`),
-`SealRefuses`, `CandCloseRecycle`.
+candidate may be requested on that connection), `KeepUnbound` (a released
+batch request whose `RequestRange` has not returned keeps its deadline),
+`CapOn`, `CloseOn`, `ForkOn`, `MaxRange`, `MaxCand`, `MaxExpire`.
 
 Drift, each deliberate:
 
-| Code or design | Model | Why |
+| Code | Model | Why |
 | --- | --- | --- |
 | a request is answered by many blocks and a terminal event | one block and the terminal event, queued at the `RequestRange` | which block a range holds is `blockfetch-client`'s subject |
-| the pre-queued request on the primary connection (C7) | not modelled; the shadow is | the claim covers both; one more request per connection adds states, not a new interleaving of claims |
+| the pre-queued request on the primary connection (C7) | not modelled; the shadow is | one more request per connection adds states, not a new interleaving of claims |
 | the header queue, its count and window | `hq`, one range or none | the batch's shape, not the headers', is the subject |
 | `Selection` with exclusions and the fence | any open connection | `peer.Selector` is a leaf with one writer; its order is not this model's subject |
 | a candidate's suffix rules (no-op, tail, replace) | every request replaces | `LedgerStateForkCandidates` checks the rules |
 | the fork loop's `Next` and the per-fork switch | `InReset` takes a parked fork directly | the take's wait and close are Net's subject (`tk`) |
-| base's watchdog retry, `startQueuedBlockfetchOnLocked` in the timer's hold | the retry begins on the `dg` slot one step later | one step that both tears down and begins would need a second copy of the begin; the observation (ObsNext) allows either |
-| the continuation flag cleared at the loop's wake | cleared at the begin or the give-up | otherwise the batch reads idle between the wake and the begin, in base and target alike |
+| the watchdog retry, `startQueuedBlockfetchOnLocked` in the timer's hold | the retry begins on the `dg` slot one step later | one step that both tears down and begins would need a second copy of the begin; the observation (ObsNext) allows either |
+| the continuation flag cleared at the goroutine's wake | cleared at the begin or the give-up | otherwise the batch reads idle between the wake and the begin |
 | the capacity caller's context | ends when a connection closes (`WtCancel`) | with every connection closed nothing else ends a wait |
+
+`Base` checks `BaseRefined` (`LedgerStateBlocksRefinement.tla`): base's
+observation (the requests outstanding per connection and their owner, the
+connections a batch runs on, the requested candidate, the forks parked,
+blocks on the chain, the queued range, recycles and resyncs requested)
+changes only by `ObsNext`, so `ObsNext` is no wider than base at this
+level. `LedgerStateBlockFetchRefinement` restates `ObsNext` over the cut's
+variables.
 
 ### Spec B: `CloseStep = "split"` in Net
 
@@ -1867,8 +1863,8 @@ published by the pump with CS still held, never published, or both);
 probe `"splitstep2"` (the seal one step after the closed flag, where
 `Queue.Close` runs today).
 
-Drift: the candidate queue's expiry goroutine is not in Net (it is Spec
-A's); the fork loop's take still waits on BF rather than the candidates
+Drift: the candidate queue's expiry goroutine is not in Net (in
+`LedgerStateBlockFetch` it is the timer driver's); the fork loop's take still waits on BF rather than the candidates
 lock; the purge with the header clear is one call in the design
 (`Headers.Clear`), so `PurgeWithClear` has nothing to interleave and is
 not modelled.
@@ -1885,47 +1881,19 @@ DESIGN-intake 48 has no subject once `Settle` is gone.
 
 ### Results
 
-TLC 2.19 through `heavy-run`, on a scratch copy of the spec directory.
-Passing configs with several workers; Bug configs with one worker
-(shortest traces, each read). Spec A:
+TLC 2.19 through `heavy-run`, 8 workers. Spec A, at the removal of the
+target (the counts and traces are the ones the module had with the
+target in it):
 
-| Config | Result | Distinct states | Depth | Time | Workers | As expected |
-| --- | --- | --- | --- | --- | --- | --- |
-| `LedgerStateBlocksBase.cfg` | passes | 3,013,359 | 61 | 25s | w8 | yes |
-| `LedgerStateBlocksTarget.cfg` | passes | 84,753 | 48 | 01s | w8 | yes |
-| `LedgerStateBlocksTargetTakeover.cfg` | passes | 2,769,707 | 62 | 21s | w8 | yes |
-| `LedgerStateBlocksTargetExpiry.cfg` | passes | 1,536,894 | 71 | 12s | w8 | yes |
-| `LedgerStateBlocksTargetExpiryMute.cfg` | passes | 581,333 | 58 | 04s | w8 | yes |
-| `LedgerStateBlocksTargetCapacity.cfg` | passes | 14,595,720 | 73 | 01min | w8 | yes |
-| `LedgerStateBlocksTargetArrivals.cfg` | passes | 7,092,252 | 62 | 42s | w8 | yes |
-| `LedgerStateBlocksTargetClose.cfg` | passes | 1,240,826 | 67 | 09s | w8 | yes |
-| `LedgerStateBlocksTargetRefinement.cfg` | passes | 643,954 | 63 | 06s | w8 | yes |
-| `LedgerStateBlocksLiveTarget.cfg` | passes | 30,376 | 36 | 04s | w4 | yes |
-| `LedgerStateBlocksLiveTargetClose.cfg` | passes | 620,064 | 56 | 01min | w4 | yes |
-| `LedgerStateBlocksSymmetricClaimBug.cfg` | **fails** `NotLostToBatch` | 87 | 9 | 00s | w1 | yes |
-| `LedgerStateBlocksRouteByIdBug.cfg` | **fails** `RouteMatchesBase` | 16 | 6 | 00s | w1 | yes |
-| `LedgerStateBlocksBeginOnLapsedBug.cfg` | **fails** `OneLiveRequest` | 60 | 7 | 00s | w1 | yes |
-| `LedgerStateBlocksNoReleaseOnClaimBug.cfg` | **fails** `ClaimDoesNotWait` | 17 | 7 | 00s | w1 | yes |
-| `LedgerStateBlocksNoLapseWakeBug.cfg` | **fails** liveness | 10,283 | 13 | 03s | w1 | yes |
-| `LedgerStateBlocksNoReconcileBug.cfg` | **fails** `NoStepOnLapsedClaim` | 59 | 9 | 00s | w1 | yes |
-| `LedgerStateBlocksStaleExpiryBug.cfg` | **fails** `NoStaleExpiry` | 3,361 | 18 | 00s | w1 | yes |
-| `LedgerStateBlocksCandidateRecycleBug.cfg` | **fails** `CandidateTimeoutNeverRecycles` | 101 | 9 | 00s | w1 | yes |
-| `LedgerStateBlocksCapMidHoldBug.cfg` | **fails** `ReadingWasVisible` | 539 | 11 | 00s | w1 | yes |
-| `LedgerStateBlocksCapLateNoteBug.cfg` | **fails** `ReadingNewest` | 5,166 | 16 | 00s | w1 | yes |
-| `LedgerStateBlocksInstallSplitBug.cfg` | **fails** `InstallAtomic` | 7,519 | 21 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetRefinementSymmetricBug.cfg` | **fails** `BaseRefined` | 87 | 9 | 00s | w1 | yes |
-| `LedgerStateBlocksIdleRankBug.cfg` | **fails** `NotLostToBatch` | 585 | 13 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetBeginPreBug.cfg` | **fails** `BeginPreHolds` | 1,485 | 15 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetGaugeBug.cfg` | **fails** `GaugeRefined` | 17 | 7 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetCapReadBug.cfg` | **fails** `ReadMatchesBase` | 31 | 7 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetFlushGenBug.cfg` | **fails** `AppliedOnChain` | 11,647 | 23 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetForgetPumpFirstBug.cfg` | **fails** `BaseRefined` | 73,193 | 35 | 03s | w1 | yes |
-| `LedgerStateBlocksBaseCandOwnBug.cfg` | **fails** `CandOwnEvents` | 633 | 13 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetCandOwnBug.cfg` | **fails** `CandOwnEvents` | 3,736 | 18 | 00s | w1 | yes |
-| `LedgerStateBlocksBaseCandBlockBug.cfg` | **fails**: deadlock | 11 | 4 | 00s | w1 | yes |
-| `LedgerStateBlocksTargetCandBlockBug.cfg` | **fails**: deadlock | 26 | 6 | 00s | w1 | yes |
-| `LedgerStateBlocksBaseReleasedBlockBug.cfg` | **fails**: deadlock | 84,808 | 36 | 02s | w1 | yes |
-| `LedgerStateBlocksTargetReleasedBlockBug.cfg` | **fails**: deadlock | 235,235 | 31 | 06s | w1 | yes |
+| Config | Result | Distinct states | Depth / trace |
+| --- | --- | --- | --- |
+| `LedgerStateBlocksBase.cfg` | passes | 3,392,139 | 62 |
+| `LedgerStateBlocksBaseBeginAfterCloseBug.cfg` | **fails** `NoBeginAfterClosed` (F-C9: a direct start after the queue is closed) | - | 5 |
+| `LedgerStateBlocksBaseCandBlockBug.cfg` | **fails**: deadlock | - | 3 |
+| `LedgerStateBlocksBaseCandOwnBug.cfg` | **fails** `CandOwnEvents` | - | 13 |
+| `LedgerStateBlocksBaseInstallAfterCloseBug.cfg` | **fails** `NoInstallAfterClosedCheck` (35.21 #2) | - | 12 |
+| `LedgerStateBlocksBaseReleasedBlockBug.cfg` | **fails**: deadlock | - | 36 |
+| `LedgerStateBlocksBaseRollbackAfterCloseBug.cfg` | **fails** `NoRollbackAfterClosed` (35.20 #3) | - | 11 |
 
 Spec B (Net) and Spec C (Intake):
 
@@ -1943,16 +1911,9 @@ Spec B (Net) and Spec C (Intake):
 | `LedgerStateNetTargetSplitStep2Bug.cfg` | **fails** `NoBeginAfterClosed` | 2,452 | 15 | 00s | w1 | yes |
 | `LedgerStateIntakeTargetOwed.cfg` | passes | 303,697 | 28 | 02s | w8 | yes |
 
-Constants: Spec A has two connections, two ranges (`TargetTakeover`, the
-two liveness configs and `NoLapseWakeBug`: one), one candidate request
-(`TargetTakeover`, `TargetArrivals`: two) and one expiry
-(`TargetExpiry*`: two). With a shadow, two ranges and two candidates
-`TargetTakeover` passed 13M distinct states in a minute, still growing;
-`TargetExpiryMute` with deadlines that always fire on the mute
-connection had no bound (each retry is a new ticket). Spec B's
-`TargetSplitBlock` and the blocking Bug configs have no apply loop, as
-`TargetDogBlock`. `IntakeTargetOwed` leaves the fork worker out (26M
-distinct states with it, still growing).
+Constants: Spec B's `TargetSplitBlock` and the blocking Bug configs have
+no apply loop, as `TargetDogBlock`. `IntakeTargetOwed` leaves the fork
+worker out (26M distinct states with it, still growing).
 
 Earlier Net configs that the change could reach (the dog and close
 configs: the new steps are gated on `SplitOn`, and the shared ones,
@@ -1989,364 +1950,39 @@ the new `sig` fields (`fc`, `oc`, `op`, `kc`) are constant there.
 `LedgerStateIntake.tla` and `LedgerStateForkCandidates*.tla` are
 unchanged.
 
-### Refinement against base
-
-`BaseRefined` (`LedgerStateBlocksRefinement.tla`) checks the target's
-observation against base's observable steps (`ObsNext`): the requests
-outstanding per connection and their owner, the connections a batch runs
-on, the requested candidate, the forks parked, blocks on the chain, the
-queued range, recycles and resyncs requested. `Base` checks that base
-takes no other observable step, so `ObsNext` is no wider than base's
-behaviour at this level. The mapping hides the takeover window: from the
-candidate's claim on, a lapsed batch is not running and its requests are
-not outstanding, and a claimed candidate is outstanding (base does both in
-the candidate's hold). It is a check against an abstraction of base, not
-a mapping of base's full state: base's internal steps (which goroutine is
-where) are not compared.
-
-| 35.10 | Shortest trace, in plain words | Config |
-| --- | --- | --- |
-| 1 takeover window | A batch runs on c1 and binds; a candidate claims c1: its requests are released at once, but the pump still says a batch is in flight until its next step. Hidden by the mapping (a stutter); seen by the gauge | passes `TargetRefinement`; fails `TargetGaugeBug` (7 states deep) |
-| 1, 8 capacity read | The same window seen by a capacity caller: the reading says busy while base, reading under BF after the candidate's hold, says idle. The waiter is woken by the pump's next unlock (the lapse wakes the stall goroutine) | fails `TargetCapReadBug` (depth 7); `CallerWakes`, `NoLostWakeup` hold in `TargetCapacity` |
-| 2 interleaving on other connections | no observable difference: each hold is one step and the holds touch disjoint state | `TargetRefinement` |
-| 3 routing before the lock | no observable difference on a live route (`RouteMatchesBase` holds); a stale route is dropped by either side | `Target`, `TargetTakeover` |
-| 4 retry hop | a stutter: base begins the retry one step after its teardown here too | `TargetRefinement`, `TargetExpiry` |
-| 7 continuation join after the subscribers | Net, `"split"`: Close returns (`LiveTargetSplit`); the gate is not where 35.10 says (below) | `TargetSplitStep2Bug` |
-| 16 close reaches pump, then candidates | with `Pump.Forget` first, `Table.Forget` drops the candidate's claim, and a continuation whose Selection still names the closed connection begins on it while the candidate is still requested there; base never shows both on one connection. Harmless (the `RequestRange` fails), but not a base trace. Candidate first refines | fails `TargetForgetPumpFirstBug` (depth 35); `ForgetFirst = "cand"` passes |
-| not in 35.10 | `Deliver` takes no pump lock, so a block of a batch torn down between `Received`'s check and `Deliver` stays in the buffer, and the next batch's `Flush(at)` inserts it: base queues under BF with the check, so it never does | fails `TargetFlushGenBug` (depth 23); `FlushBy = "ticket"` passes |
-| not in 35.10 | a block delivered between the install's `Replace` and `Flush` (no pump lock) is inserted with the fork's unless the flush filters by stamp; the rollback before the install moves the generation, so `Flush(at)` does filter it | `TargetArrivals` passes; `InstallSplitBug` fails without the filter |
-
-The other 35.10 items (5, 6, 9 to 15) are below this model's level or
-Net's: 5 and 6 are `RetryIsContinuation`, `NoTimerAfterClose` and
-`CloseJoins` (passing), 10 to 12 are Spec B and C, 9, 13 to 15 are leaves
-and arguments this model does not split.
-
 ### Findings
 
-1. **K1 as worded loses a candidate** (`IdleRankBug`, depth 13). "A
-   `Batches` claim on a connection a candidate holds is granted only once
-   the connection is idle": between the candidate's `Claim` and its
-   `Begin` the connection is idle, so a continuation's `AwaitIdle` returns,
-   its claim is granted, and the candidate's begin is refused. The rule
-   that holds (`Rank = "rank"`): `AwaitIdle` also waits while a
-   `Candidates` claim is current, a `Batches` claim is refused (back to the
-   wait) while one is, and the candidate queue releases its claim at its
-   terminal event, its discard and its expiry. 35.5's `Claim` doc ("A claim
-   by Batches requires that no other owner holds c") is the right one, but
-   says nothing about when the candidate's claim ends; without that the
-   connection is never usable by a batch again.
-2. **The `check.Pre` in `Pump.begin` fires** (`TargetBeginPreBug`, depth
-   15): a candidate can claim, wait and begin on the connection between a
-   continuation's `AwaitIdle` and its `begin`. It must be the refusal in
-   the claim (finding 1), not a precondition. 35.12's row for
-   `NotLostToBatch` needs that change.
-3. **A released `RequestRange` that is still blocked is never recycled**
-   (`BaseReleasedBlockBug`, `TargetReleasedBlockBug`: deadlock). A
-   teardown (a fork install's reset, a candidate's claim) releases a batch
-   request whose dispatch has not returned; its deadline goes with it
-   (base: the watchdog's generation is stale), so nothing recycles the
-   connection and the dispatching goroutine waits for ever. Base leaks an
-   `AfterFunc`-spawned retry goroutine; the target's batch loop is that
-   goroutine, so `Pump.Close` waits for it until
-   `CloseBlockfetchDrainTimeout`. Fix (`KeepUnbound`): `Table.Release`
-   keeps an unbound request's deadline (released, still watched), and its
-   expiry recycles the connection; `Bind` or the dispatch's failure ends
-   it.
-4. **A candidate request on a connection whose `RequestRange` blocks
-   hangs intake** (`BaseCandBlockBug`, depth 4; `TargetCandBlockBug`,
-   depth 6). Its deadline is armed only at the bind (C8) and its timeout
-   never recycles, and `Request` runs with the intake lock held. Base has
-   it. This answers 35.14's open question: Close cannot return either,
-   since intake never comes back to rest. Not fixed here: arming the
-   candidate's deadline at `Begin` and recycling an unbound candidate
-   request on expiry is the obvious fix, against "the candidate timeout
-   never recycles"; for the user. Passing configs keep candidates off the
-   stalled connection (`CandStall = FALSE`).
-5. **`Flush(at)` must not insert a torn-down batch's blocks**
-   (`TargetFlushGenBug`): stamp by ticket as well as generation, or have
-   `arrived` drop the block it delivered when the batch is no longer
-   current.
-6. **The install relies on the generation, not on adjacency**
-   (`InstallSplitBug`): 35.11 describes MB7's bug as "a block delivered
-   between `Replace` and `Flush`"; in the design that delivery is always
-   possible (no pump lock in `Deliver`), and it is harmless only because
-   the rollback before the install moves the generation and the flush
-   filters by it.
-7. **The candidate takes another request's events** (`BaseCandOwnBug`,
-   `TargetCandOwnBug`): a batch request released before its bind, and the
-   candidate's own request before its bind, both route to the candidate
-   (C5 in base; `Owner`'s oldest-unbound fallback in the target). Kept on
-   purpose; listed because K2's correction keeps it.
-8. **The seal must be Close's first act** (`TargetSplitStep2Bug`, Net):
+1. **A released `RequestRange` that is still blocked is never recycled**
+   (`BaseReleasedBlockBug`: deadlock). A teardown (a fork install's
+   reset, a candidate's request) releases a batch request whose dispatch
+   has not returned; the watchdog's generation is stale, so nothing
+   recycles the connection and the dispatching goroutine waits for ever.
+   Fix (`KeepUnbound`, kept in `LedgerStateBlockFetch`): a released
+   unbound request keeps its deadline, and its expiry recycles the
+   connection.
+2. **A candidate request on a connection whose `RequestRange` blocks
+   hangs intake** (`BaseCandBlockBug`): its deadline is armed only at the
+   bind (C8), its timeout never recycles, and `Request` runs with the
+   intake lock held; Close cannot return either. `LedgerStateBlockFetch`
+   arms it at the begin and recycles an unbound one.
+3. **The candidate takes another request's events** (`BaseCandOwnBug`):
+   a batch request released before its bind and the candidate's own
+   request before its bind both route to the candidate (C5). Kept on
+   purpose.
+4. **The seal must be Close's first act** (`TargetSplitStep2Bug`, Net):
    with `Pump.Seal` where `Queue.Close` runs today (35.7 step 2), a
    continuation can begin after `closed.Store(true)` and before the seal;
    today's continuations check `ls.closed` itself (C18). 35.10 item 7's
    "Seal keeps the gate that stops new ones where it is" holds only if the
    seal moves to step 1 (`"split"` does this).
-9. **Forget order is not free** (`TargetForgetPumpFirstBug`): 35.8's "both
-   orders are safe" is true for safety (every invariant holds), but
-   pump-first is not a base trace; candidate-first is.
-10. **A lapse with no further event needs the wake**
-    (`NoLapseWakeBug`): a batch on a peer that never answers, taken by a
-    candidate, stays "in flight" for ever without `LapseWake`; the batch's
-    requests and deadline were released by the claim, so nothing else
-    reaches the pump.
 
 ### Invariants, runtime checks and Go tests
 
-35.12 holds, with these changes from the findings:
-
 | Invariant (spec) | Runtime check | Go test |
 | --- | --- | --- |
-| `NotLostToBatch` (`IdleRankBug`, `TargetBeginPreBug`) | not a `check.Pre` in `Pump.begin`: `Table.Claim(c, Batches)` refuses while a `Candidates` claim is current, and `check.Post` there that a granted claim found none | `TestBatchWaitsForClaimedCandidate` (a candidate claims, then a continuation's `AwaitIdle` and begin run before the candidate's begin: the candidate begins) |
-| deadlock with a released blocked request (`*ReleasedBlockBug`) | `Table.Release`: `check.Post` that an unbound request is still watched | `TestReleasedBlockedRequestRecycled` (a `RequestRange` stub that blocks until recycled; a candidate claims its connection: the deadline still recycles it and `Pump.Close` returns) |
-| `AppliedOnChain` (`TargetFlushGenBug`) | `Flush`: `check.Post` that every inserted block carries a ticket of the flushing batch | `TestTornDownBlockNotFlushed` (teardown between `Received`'s check and `Deliver`; the next batch's flush inserts only its own) |
-| `NoBeginAfterClosed` with the split (Net) | `Pump.begin`: `check.Pre(!p.sealed \|\| direct)`, with `Seal` the first call in `Close` | `TestSealFirstStopsContinuations` (a continuation scheduled before `Close`: none begins after the closed flag) |
+| deadlock with a released blocked request (`BaseReleasedBlockBug`) | the requests machine: `check.Post` that an unbound released request is still watched | `TestReleasedBlockedRequestRecycled` (a `RequestRange` stub that blocks until recycled; a candidate claims its connection: the deadline still recycles it and Close returns) |
+| `NoBeginAfterClosed` with the split (Net) | `check.Pre(!sealed \|\| direct)` at the begin, with `Seal` the first call in `Close` | `TestSealFirstStopsContinuations` (a continuation scheduled before `Close`: none begins after the closed flag) |
 | `SettleOwed`, `NoPublishUnderLock` (Net, Intake) | as 35.12 | as 35.12 |
-
-### The decisions of 2026-12-01 (DESIGN-fetch-queue.md 35.16)
-
-Target configs now model 35.16: `ClaimCtx = TRUE` and `LapseWake =
-FALSE` (the claim context replaces the stall goroutine's lapse wake),
-`CandArm = "begin"`, `CandRecycle = "unbound"`, `SealRefuses = TRUE`,
-`KeepUnbound = TRUE` (already the target value). Base configs take
-`"bind"`, `"never"`, `FALSE`; their counts are unchanged.
-
-| 35.16 | Model | Configs |
-| --- | --- | --- |
-| #1 claim context | `FwLapse`: the batch loop at rest selects on the batch's claim context (done while `Lapsed`) and reconciles in one pump hold. `RequestRange` is not under it | `LiveTarget` passes `LapseSeen`; `NoClaimCtxBug` (renamed from `NoLapseWakeBug`) fails it; `TargetLapseBlockedBug` fails `LapseNotStuck`; `TargetLapseBothWake` passes it |
-| #4 `KeepUnbound` | as before (`Drop` keeps an unbound batch request's deadline in `zom`; `DgRun` recycles) | `TargetReleasedBlock`, `LiveTargetReleasedBlock` pass; `*ReleasedBlockBug` still fail |
-| #5 narrow candidate recycle | the deadline armed at `QBegin`; `XEff` recycles only an unbound request. `CandidateTimeoutNeverRecycles` is replaced by `CandidateTimeoutSparesBound` (as implemented) and `CandidateTimeoutSparesReturned` (as worded) | `TargetCandBlock`, `LiveTargetCandBlock` pass (with `CandCloseRecycle`); `CandidateRecycleBug` (`"always"`) fails `SparesBound`; `TargetCandReturnedBug` fails `SparesReturned`; `TargetCandCloseBug` deadlocks; `TargetCandBlockBug` (base's arming) still deadlocks |
-| #8 `peer.Fence` | not modelled: the fence is not in this model (drift table), and splitting one leaf into two with disjoint state adds no interleaving; its one writer is the pump's stall handler under the pump lock | none |
-| #10, #11 refusals | `Gated` refuses a direct start once sealed; `InReplace` refuses (goes home) once sealed. `Reset` and `Forget` still run. `NoBeginAfterClosed`, `NoInstallAfterSealed` | target pass configs hold both; `BaseBeginAfterCloseBug` (F-C9) and `BaseInstallAfterCloseBug` fail them (expected differences); `TargetDirectStartBug`, `TargetInstallAfterSealBug` (`SealRefuses = FALSE`) fail them. Install's refusal and `NoInstallAfterSealed` are superseded by 35.21 (see "Fork switch at shutdown") |
-| #10 `Switch` refuses | not in Spec A (no switch); in Net the switch's only begin, the replay, is already gated by `closed`, set in the seal's step with `"split"`, and no property reads the handoff after Close. Net unchanged | none |
-| #10 `Close` returns the drain-timeout error | the model has no drain timeout | none |
-
-Net's `NoBeginAfterClosed` already counts every begin on a closed queue
-(`f.closed`), direct starts included, and passes in `TargetSplit`:
-`HdrFetch` checks the queue's flag. It is unchanged.
-
-#### Results
-
-TLC 2.19 through `heavy-run`. Bug configs one worker, pass configs four
-to sixteen (counts do not depend on it).
-
-| Config | Result | Distinct states | Depth |
-| --- | --- | --- | --- |
-| `LedgerStateBlocksTargetCandBlock.cfg` | passes | 2,443,718 | 70 |
-| `LedgerStateBlocksTargetReleasedBlock.cfg` | passes | 2,852,838 | 71 |
-| `LedgerStateBlocksTargetLapseBothWake.cfg` | passes | 379,175 | 59 |
-| `LedgerStateBlocksLiveTargetCandBlock.cfg` | passes | 1,245,072 | 57 |
-| `LedgerStateBlocksLiveTargetReleasedBlock.cfg` | passes | 867,346 | 59 |
-| `LedgerStateBlocksNoClaimCtxBug.cfg` | **fails** `LapseSeen` | 4,074 | 13 (lasso) |
-| `LedgerStateBlocksTargetLapseBlockedBug.cfg` | **fails** `LapseNotStuck` | 1,308 | 14 |
-| `LedgerStateBlocksCandidateRecycleBug.cfg` | **fails** `CandidateTimeoutSparesBound` | 111 | 9 |
-| `LedgerStateBlocksTargetCandReturnedBug.cfg` | **fails** `CandidateTimeoutSparesReturned` | 64 | 8 |
-| `LedgerStateBlocksTargetCandCloseBug.cfg` | **fails**: deadlock | 311 | 9 |
-| `LedgerStateBlocksBaseBeginAfterCloseBug.cfg` | **fails** `NoBeginAfterClosed` | 17 | 5 |
-| `LedgerStateBlocksBaseInstallAfterCloseBug.cfg` | **fails** `NoInstallAfterSealed` | 742 | 11 |
-| `LedgerStateBlocksTargetDirectStartBug.cfg` | **fails** `NoBeginAfterClosed` | 55 | 7 |
-| `LedgerStateBlocksTargetInstallAfterSealBug.cfg` | **fails** `NoInstallAfterSealed` | 5,738 | 15 |
-
-Every earlier Spec A config was re-run, before (HEAD `5a9753c`, the
-table above) and after:
-
-| Config | Before | After |
-| --- | --- | --- |
-| `Base` | passes, 3,013,359 / 61 | passes, 3,013,359 / 61 |
-| `Target` | passes, 84,753 / 48 | passes, 64,789 / 48 |
-| `TargetTakeover` | passes, 2,769,707 / 62 | passes, 1,406,892 / 61 |
-| `TargetExpiry` | passes, 1,536,894 / 71 | passes, 1,672,888 / 71 |
-| `TargetExpiryMute` | passes, 581,333 / 58 | passes, 634,994 / 58 |
-| `TargetCapacity` | passes, 14,595,720 / 73 | passes, 8,611,333 / 73 |
-| `TargetArrivals` | passes, 7,092,252 / 62 | passes, 4,851,577 / 62 |
-| `TargetClose` | passes, 1,240,826 / 67 | passes, 1,005,969 / 67 |
-| `TargetRefinement` | passes, 643,954 / 63 | passes, 562,309 / 63 |
-| `LiveTarget` | passes, 30,376 / 36 | passes, 23,726 / 36 |
-| `LiveTargetClose` | passes, 620,064 / 56 | passes, 501,908 / 56 |
-| `TargetReleasedBlockBug` | deadlock, 235,235 / 31 | deadlock, 190,944 / 30 |
-| `TargetCandBlockBug` | deadlock, 26 / 6 | deadlock, 26 / 6 |
-| `BaseReleasedBlockBug`, `BaseCandBlockBug`, `BaseCandOwnBug` | as before | identical counts |
-| the other 17 Bug configs | each fails its property | each fails the same property, 17 to 69,696 states |
-
-The drops are the lapse wake leaving: with the old constants the new
-spec gives the old counts exactly (`Target` 84,753 / 48, `TargetTakeover`
-2,769,707 / 62); swapping only the lapse wake for the claim context gives
-56,515 and 1,276,095; arming the candidate deadline at `Begin` with the
-unbound recycle and the seal refusals adds the rest (64,789, 1,406,892).
-The stall goroutine's `"sa"` states for a lapse are gone; the batch loop
-reconciles from `"loop"` without leaving it.
-
-#### Against base and 35.10
-
-| Difference | Seen | 35.10 |
-| --- | --- | --- |
-| The takeover window closes at the batch loop's next step | `TargetRefinement` (stutter), `TargetGaugeBug` still fails (the window is one step, not zero) | #1 |
-| ... except when the batch loop is the dispatcher blocked in the batch's `RequestRange`: the window lasts until that request's deadline recycles the connection (base: closed in the candidate's own hold; 35.10: the stall goroutine's lapse wake) | `TargetLapseBlockedBug` | new |
-| A released blocked batch request is recycled at its deadline; base leaks the retry goroutine | `*ReleasedBlockBug`, `TargetReleasedBlock` | new (35.15 #3) |
-| A candidate whose `RequestRange` blocks is recycled at its deadline; base hangs intake | `BaseCandBlockBug`, `TargetCandBlock` | new; reverses "the candidate timeout never recycles" |
-| A candidate's deadline can pass after its `RequestRange` returned and before its bind; its connection is recycled though the peer answered | `TargetCandReturnedBug` | new |
-| A direct start after `Seal` is refused; base begins it | `BaseBeginAfterCloseBug` | reverses "kept on purpose: F-C9" |
-| An install after `Seal` is refused; base installs | `BaseInstallAfterCloseBug` | new |
-
-`BaseRefined` does not separate the recycle differences: its `Shrink`
-step allows a recycle beside a candidate discard, so the target's
-candidate recycle maps to a base step base never takes in that state.
-
-#### Findings
-
-1. **The claim context alone does not bound the window to one step**
-   (`TargetLapseBlockedBug`, depth 14): a continuation's retry blocks in
-   `RequestRange` on the batch loop, a candidate claims that connection,
-   and nothing listens: the loop is not at its select and `RequestRange`
-   does not run under the claim context. The batch stays lapsed until the
-   request's deadline (`KeepUnbound`) recycles the connection. Keeping
-   35.10's lapse wake of the stall goroutine as well closes it in one step
-   (`TargetLapseBothWake`). 35.5 still describes that wake
-   (`Expired.Lapsed`, `Claim` waking `AwaitExpired`).
-2. **"Has not returned" is not "unbound"** (`TargetCandReturnedBug`,
-   depth 8): with the deadline armed at `Begin`, it can pass after
-   `RequestRange` returned and before the bind takes the candidates lock;
-   the expiry sees an unbound request and recycles a peer that answered.
-   The check can only be on bound-ness; the rule should say so.
-3. **`candidates.Close` loses a blocked candidate's deadline**
-   (`TargetCandCloseBug`, depth 9): Close discards the request in flight
-   (and its deadline), joins the expiry goroutine, then waits for intake,
-   which is blocked in that `RequestRange`: deadlock. Passing fix
-   (`CandCloseRecycle`, `TargetCandBlock`, `LiveTargetCandBlock`): Close
-   recycles the connection of the unbound request it discards.
-
-
-### Fork switch after Close (DESIGN-fetch-queue.md 35.20 #3)
-
-A fork switch is now three steps for intake: `InTake` (the worker takes
-the fork and validates it), `InReset` (the freshness check and the
-rollback, one hold) and Install (`InReplace`, `InFlush`). "Closed" is
-`cq.closed`, set by Close's first step in both modes (base's
-`ls.closed`). `SwitchRefuse` places the refusal: `"none"` (base),
-`"check"` (35.20 #3: in the rollback's hold, before it), `"split"` (the
-check a step ahead of the rollback) and `"install"` (mutation). History:
-`rbClose` (a rollback once closed), `rbDrop` (a rollback whose Install
-then refused). Invariants `NoRollbackAfterClosed` and `RollbackInstalls`;
-target pass configs take `"check"` and hold both.
-
-`NoInstallAfterSealed` and Install's refusal after Seal (35.16 #10) are
-kept. With the check before the rollback, a switch that passed it before
-Close starts can still meet Seal between its rollback and its Install,
-which then drops the fork (`TargetSealMidSwitchBug`). The target configs
-therefore take the correction `SealAfterSwitch = TRUE`: Close's Seal
-waits for a switch past its check to install. `TargetInstallAfterSealBug`
-takes `SealAfterSwitch = FALSE` so that Install can still be reached
-sealed and the mutation still fails `NoInstallAfterSealed`.
-
-Not modelled: the pipeline `Switch` refusal (no `Switch` in this spec;
-Net's switch is covered by its own `closed` gate, as for 35.16 #10), and
-the shared Close deadline (35.20 #4: no timeouts here).
-
-| Config | Result | Distinct states | Depth |
-| --- | --- | --- | --- |
-| `LedgerStateBlocksTargetRefuseAtInstallBug.cfg` | **fails** `RollbackInstalls` | 3,714 | 14 |
-| `LedgerStateBlocksTargetSwitchSplitBug.cfg` | **fails** `NoRollbackAfterClosed` | 3,713 | 14 |
-| `LedgerStateBlocksTargetSealMidSwitchBug.cfg` | **fails** `RollbackInstalls` | 7,867 | 16 |
-| `LedgerStateBlocksBaseRollbackAfterCloseBug.cfg` | **fails** `NoRollbackAfterClosed` (expected difference) | 742 | 11 |
-
-Every config with `ForkOn = TRUE` re-run, before (HEAD `548ffe1`) and
-after. Configs with `ForkOn = FALSE` cannot reach the new steps.
-
-| Config | Before | After |
-| --- | --- | --- |
-| `Base` | passes, 3,013,359 / 61 | passes, 3,211,529 / 62 |
-| `TargetArrivals` | passes, 4,851,577 / 62 | passes, 5,336,465 / 64 |
-| `TargetRefinement` | passes, 562,309 / 63 | passes, 591,205 / 64 |
-| `TargetReleasedBlock` | passes, 2,852,838 / 71 | passes, 2,759,057 / 72 |
-| `LiveTargetReleasedBlock` | passes, 867,346 / 59 | passes, 843,380 / 60 |
-| `TargetInstallAfterSealBug` | fails `NoInstallAfterSealed`, 5,738 / 15 | the same, 8,208 / 16 |
-| `BaseInstallAfterCloseBug` | fails `NoInstallAfterSealed`, 742 / 11 | the same, 1,150 / 12 |
-| `InstallSplitBug` | fails `InstallAtomic`, 7,731 / 21 | the same, 9,487 / 22 |
-| `TargetReleasedBlockBug` | deadlock, 190,944 / 30 | deadlock, 257,392 / 32 |
-| `BaseReleasedBlockBug` | deadlock, 84,808 / 36 | deadlock, 93,920 / 37 |
-
-The take step adds states and one step of depth. `TargetReleasedBlock`
-and `LiveTargetReleasedBlock` drop because Seal now waits for a switch in
-flight: with `SealAfterSwitch = FALSE` (and without the two new
-invariants, which it fails) `TargetReleasedBlock` gives 2,978,416 / 72.
-
-#### Findings
-
-1. **The check must be serialised with Close's store of `closed`**
-   (`TargetSwitchSplitBug`, depth 14): the worker's check passes, Close
-   sets `closed`, then the rollback runs. Base's preflight runs under
-   `rollbackMutex` and `ls.RLock`; Close stores `ls.closed` under
-   `closeMu` (`ledger/state.go:3604`), so in base's lock layout the check
-   and the store do not exclude each other. 35.20 #3 holds only if the
-   check reads `closed` under a lock Close takes to set it.
-2. **Seal between a switch's rollback and its Install drops the fork**
-   (`TargetSealMidSwitchBug`, depth 16): a switch that passed the check
-   before Close rolls back; Close discards the candidates and seals;
-   Install refuses (35.16 #10). This is the outcome 35.20 #3 rejects for an
-   Install-only refusal. Passing fix: Seal after the in-flight switch
-   finishes (`SealAfterSwitch`), or Install does not refuse a switch that
-   passed the check. With 35.20 #4's deadline, a Close that stops waiting
-   reopens it; not modelled.
-
-### Fork switch at shutdown (DESIGN-fetch-queue.md 35.21)
-
-35.21 replaces the correction above. Close stores `closed` under
-`rollbackMutex`, which a switch holds from its check through its
-rollback, and Install no longer refuses after Seal.
-
-- `InCheck` now runs for `"check"` as well as `"split"`; both refuse a
-  switch whose check sees `closed`. `RollbackHeld` (intake at `"ir"`,
-  between the check and the rollback) is the lock: with `"check"`,
-  Close's first step waits while it is held. `"split"` is the same check
-  without that wait (Close stores `closed` under base's `closeMu`).
-- `SealAfterSwitch` is removed. `InstallRefuses` (new, mutation only)
-  makes Install refuse once sealed; `SealRefuses` now covers only the
-  direct start (35.16 #11).
-- `NoInstallAfterSealed` is renamed `NoInstallAfterClosedCheck`: no
-  switch whose check ran after Close started reaches Install. An install
-  after Seal by a switch checked before Close is allowed. The old name
-  would read as forbidding exactly that. History `instSealed` becomes
-  `instLate`, set from the scratch flag `arg.ck`, which records `closed`
-  at the check where nothing refuses on it (`"none"`, `"install"`).
-- `TargetInstallAfterSealBug` is renamed `TargetSwitchUncheckedBug`: the
-  target with `SwitchRefuse = "none"` (the check ignores Close). It must
-  fail the narrowed invariant. `SealRefuses = FALSE` no longer reaches
-  that invariant.
-
-| Config | Result | Distinct states | Depth |
-| --- | --- | --- | --- |
-| `LedgerStateBlocksTargetSwitchSplitBug.cfg` | **fails** `NoRollbackAfterClosed` | 3,713 | 14 |
-| `LedgerStateBlocksTargetSealMidSwitchBug.cfg` (`InstallRefuses = TRUE`) | **fails** `RollbackInstalls` | 10,855 | 17 |
-| `LedgerStateBlocksTargetRefuseAtInstallBug.cfg` | **fails** `RollbackInstalls` | 3,714 | 14 |
-| `LedgerStateBlocksTargetSwitchUncheckedBug.cfg` | **fails** `NoInstallAfterClosedCheck` | 3,714 | 14 |
-
-Every config with `ForkOn = TRUE` re-run, before (HEAD `9cc52cd`, the
-table above) and after:
-
-| Config | Before | After |
-| --- | --- | --- |
-| `Base` | passes, 3,211,529 / 62 | passes, 3,211,529 / 62 |
-| `TargetArrivals` | passes, 5,336,465 / 64 | passes, 5,821,353 / 66 |
-| `TargetRefinement` | passes, 591,205 / 64 | passes, 620,101 / 65 |
-| `TargetReleasedBlock` | passes, 2,759,057 / 72 | passes, 2,863,983 / 73 |
-| `LiveTargetReleasedBlock` | passes, 843,380 / 60 | passes, 887,662 / 61 |
-| `TargetSwitchSplitBug` | fails `NoRollbackAfterClosed`, 3,713 / 14 | the same, 3,713 / 14 |
-| `TargetSealMidSwitchBug` | fails `RollbackInstalls`, 7,867 / 16 | the same, 10,855 / 17 |
-| `TargetRefuseAtInstallBug` | fails `RollbackInstalls`, 3,714 / 14 | the same, 3,714 / 14 |
-| `TargetInstallAfterSealBug` -> `TargetSwitchUncheckedBug` | fails `NoInstallAfterSealed`, 8,208 / 16 | fails `NoInstallAfterClosedCheck`, 3,714 / 14 |
-| `BaseInstallAfterCloseBug` | fails `NoInstallAfterSealed`, 1,150 / 12 | fails `NoInstallAfterClosedCheck`, 1,150 / 12 |
-| `BaseRollbackAfterCloseBug` | fails `NoRollbackAfterClosed`, 742 / 11 | the same, 742 / 11 |
-| `InstallSplitBug` | fails `InstallAtomic`, 9,487 / 22 | the same, 11,568 / 23 |
-| `TargetReleasedBlockBug` | deadlock, 257,392 / 32 | deadlock, 292,804 / 33 |
-| `BaseReleasedBlockBug` | deadlock, 93,920 / 37 | deadlock, 93,920 / 37 |
-
-Base configs are unchanged: base takes `"none"` and has no separate
-check step. The target grows from the separate check step (one step of
-depth) and from dropping the Seal wait. A switch now installs after
-Seal. Close's intake stop (`k3`) still waits for intake to be idle, so
-the install finishes before `Pump.Close`. 35.20 #4's shared deadline,
-which could stop that wait, is not modelled.
 
 ## Concurrent fork switches as the code runs them
 
@@ -2431,9 +2067,10 @@ refusal at Install fails `RollbackInstalls`
 #### Finding: 35.21 #4's premise needs "intake idle" to mean the CS lock
 
 35.21 #4 says a switch may install after Seal, safe only because Close
-waits for intake to go idle before `Pump.Close`. In LedgerStateBlocks the
-switch runs on the intake goroutine (`in`), so `k3`'s wait for `in` to be
-idle covers it. In the code the switch runs on a fork-loop goroutine, and
+waits for intake to go idle before `Pump.Close`. In the former
+`LedgerStateBlocks` target the switch ran on the intake goroutine (`in`),
+so `k3`'s wait for `in` to be idle covered it; `LedgerStateBlockFetch`
+models the fork loop and waits for chainsyncMutex (`CloseWaitsCS`). In the code the switch runs on a fork-loop goroutine, and
 `Pump.Close` (`state.go:3428`) runs right after the store, long before the
 fork loop is joined (3574). `TakeSlotsShutdownPumpBug` (35.21's preflight
 check, `Pump.Close` not waiting) fails `NoInstallAfterPumpClose` in 9
@@ -2551,217 +2188,13 @@ tip and generation moves.
 | `IntakeTargetSlotsSerialBug` | new | fails `OneSwitchAtATime`, 90 / 7 |
 | `IntakeTargetTwoTakersBug` | fails `OneSwitchAtATime`, 75 / 7 | fails `OneSwitchAtATime`, 75 / 7 |
 
-## Alternative requests (DESIGN-fetch-queue.md 35.29)
-
-The near-tip "shadow", renamed "alternative": at the primary's bind, one
-request for the batch's range on another peer. Modelled in
-`LedgerStateBlocks.tla` ([T6]) against Dingo `4fc04b5c3`: dispatch
-`chainsync.go` 7187-7315, promotion 10432-10443 (`PromoteShadow`),
-`fetch_deps.go` `beginShadowRequest`, `requests/table.go`
-`BeginUnderCurrent`, `candidates/request.go` `matches`.
-
-### What the model adds
-
-| Code or design | Model |
-| --- | --- |
-| which peer takes the alternative | `AltRule`: `"idle"` (35.29: no claim, no outstanding request, own Batches claim; widened by 35.30, below; 35.29's rule is now `"narrow"`), `"base"` (the code: `Claim(Batches)`, else `BeginUnderCurrent` under the candidate's claim, `pm.shu`), `"claim"` (mutation: `Claim(Batches)` only, no idle check) |
-| blocks deduplicated by hash (`Blocks.NoteHash`) | each answer carries `h`, its range (only with `Shadow`); `Hold` drops a copy already held. `AltDedupe`: `"batch"` compares with the same batch's tickets, `"buffer"` with every held block (mutation), `"none"` (mutation) |
-| alternative's range end first: `PromoteShadow`, batch completes | target `Done`: flush both tickets' blocks, end the alternative, mark the primary `rs` (reserved, deadline off), keep its Batches claim |
-| losing primary reserved until its terminal event or close | `SubPump`: a reserved request's terminal event ends it and frees the claim once idle; `PumpFg` drops it |
-| the pump abandons both tickets at teardown | `TearT` drops the alternative whatever claim it began under; claims end only once idle (`Free`) |
-| candidate `release` only when nothing is outstanding | `DiscT` and the candidate's settle free a C claim only when idle |
-| `request.matches`: a candidate with no ID matches any event on its connection | `CandEff` matches a claimed, not begun candidate (`ph = "cl"`); a non-own terminal event of a live C request is settled (ended, claim freed if idle) |
-
-Base mode keeps the earlier shadow (its end only ends it): promoting there
-needs base's candidate drain wait, which base mode does not model.
-Not modelled: trying a second peer after a failed dispatch (one attempt per
-batch); the alternative on the stalled connection; three or more peers.
-
-New invariants: `AltOnlyIdle`, `AltNotDraining`, `AltRoutesToPump`,
-`CandNotDelayed`, `CandClaimKept`, `NoOrphanClaim`, `NoDoubleApply`,
-`PromotionApplies`, `LateDropped`, `ReservedShape`; liveness
-`CandBegins`. `OneLiveRequest` admits a reserved primary and an
-alternative under a candidate's claim.
-
-### Results
-
-TLC 2.19 through `heavy-run`; pass configs 12 workers, Bug configs 1.
-
-| Config | Verdict | Distinct | Depth / trace |
-| --- | --- | --- | --- |
-| `TargetAlt` | passes | 1,295,573 | 65 |
-| `TargetAltClose` | passes | 848,079 | 56 |
-| `LiveTargetAlt` (`CandBegins`, `LapseSeen`) | passes | 283,941 | 48 |
-| `TargetAltBusyBug` (`"claim"`) | **fails** `AltOnlyIdle` | 10,977 | 19 |
-| `TargetAltBaseRouteBug` (`"base"`) | **fails** `AltRoutesToPump` | 8,831 | 17 |
-| `TargetAltBaseDelayBug` (`"base"`) | **fails** `CandNotDelayed` | 2,378 | 14 |
-| `TargetAltBaseOrphanBug` (`"base"`) | **fails** `NoOrphanClaim` | 9,654 | 18 |
-| `LiveTargetAltBaseBug` (`"base"`) | **fails** `CandBegins` | 384,200 | 40 |
-| `TargetAltDedupeBug` (`"none"`) | **fails** `NoDoubleApply` | 5,778 | 17 |
-| `TargetAltDedupeBufferBug` (`"buffer"`) | **fails** `PromotionApplies` | 53,963 | 25 |
-| `TargetAltDrainingBug` (`"idle"`, probe; now `"narrow"`) | **fails** `AltNotDraining` | 1,699 | 14 |
-
-`"base"` with every other invariant of `TargetAlt` (less `AltOnlyIdle`,
-`AltRoutesToPump`, `CandNotDelayed`, `RouteMatchesBase`, `NoOrphanClaim`)
-passes at 2,104,939 states.
-
-Every existing Blocks config keeps its verdict (Bug configs re-run at
-`c97a8f0` and after, each on its named property). Pass counts:
-
-| Config | Before (`c97a8f0`) | After |
-| --- | --- | --- |
-| `Base` | 3,211,529 / 62 | 3,392,139 / 62 |
-| `TargetTakeover` | 1,406,892 / 61 | 1,333,630 / 58 |
-| `TargetCapacity` | 8,611,333 / 73 | 8,559,948 / 67 |
-| `TargetRefinement` | 620,101 / 65 | 649,980 / 65 |
-| `TargetArrivals` | 5,821,353 / 66 | 5,824,113 / 66 |
-| the other eleven | unchanged | unchanged |
-
-The first four have `Shadow = TRUE` (hashes, dedupe, promotion).
-`TargetArrivals` (no shadow) gains 2,760 states from `matches` on a
-claimed, not begun candidate: the subscriber holds an event of a released
-unbound batch request routed C, and the next candidate on that connection
-takes it as its own (the kept-on-purpose `CandOwnEvents` class, now
-reachable before the candidate begins, as in the code).
-
-### Findings
-
-1. **`"idle"` is sound** for every invariant above and the existing ones,
-   with promotion, the reserved primary meeting the next batch (two
-   ranges), Close and a recycle in flight. A candidate that claims always
-   begins (`CandBegins`); the alternative never delays it
-   (`CandNotDelayed`) and none of its events reach the candidate queue or
-   the reverse (`AltRoutesToPump`).
-2. **What `"base"` (BeginUnderCurrent) costs**, each with a shortest
-   trace: the alternative's events are routed to the candidate queue, so
-   it never completes for the batch (17 steps); a later candidate on that
-   peer waits in AwaitIdle on it (14); a claimed candidate takes the
-   alternative's block and range end as its own and never begins
-   (`CandBegins`, 40); the candidate's claim outlives the candidate when
-   the batch abandons the alternative, so no batch can claim the peer
-   until a candidate or close ends it (18).
-3. **Dedupe must be per batch.** Compared with every held block, a late
-   block of a torn-down batch (held with no pump lock, never flushable)
-   makes the retried batch drop its own copy: the promoted alternative
-   completes with nothing applied (25 steps). Comparing within the
-   primary's and the alternative's tickets passes.
-4. **35.29's 35.10 row is wider than its rule.** "A peer draining a
-   released request is not given the alternative" is not implied by "no
-   claim and no outstanding request": released requests leave the
-   outstanding set, so a peer whose released request is still in flight
-   or still answering is idle and takes the alternative (14 steps). The
-   model's pump checks currency by request ID, so it shows no harm; the
-   table routes an event that arrives before its bind by the oldest
-   unbound request, so a released request's early event can be taken as
-   the alternative's. Either widen idle to "no claim, no outstanding,
-   unbound or released-undrained request", or drop that clause from the
-   row.
-5. **Not in 35.29.** A candidate claiming the alternative's peer lapses
-   the alternative's Batches claim, and `Lapsed` then tears the whole
-   batch down, primary included (as before this change). 35.29 does not
-   say whether losing the alternative should only drop it.
-
-## Alternative requests: 35.30 follow-ups
-
-DESIGN-fetch-queue.md 35.30 amends 35.29 from the findings above. The
-model at `cba7c45` is the "before" column.
-
-### What the model adds
-
-| 35.30 | Model |
-| --- | --- |
-| #1 idle also excludes a released request still undrained | the table keeps `dr` (released, terminal event not yet handled) and `du` (released or ended before its bind, dispatch not yet returned), only with `TrackDr` (target, `Shadow`, `AltRule` `"idle"` or `"released"`); `Drop` adds, the handled terminal event (`Drained`), `Ended` and `Forget` remove, `Bound` moves a `du` entry ended by another ID to `dr`. `AltOk` skips a peer with either |
-| #1, the gap below | `"idle"` also keeps a candidate request ended before its bind, by another request's terminal event (the `CandOwnEvents` class), undrained: in `du` with the ending ID until its bind, then in `dr` until its own terminal event. `"released"` is 35.30 as worded (mutation) |
-| #2 dedupe per batch | unchanged: `AltDedupe = "batch"`; `"buffer"`, `"none"` stay mutations |
-| #3 losing the alternative drops only it | `Lapsed` is the primary's claim only (`AltLapse = "batch"` keeps base's whole-batch teardown, mutation). `Rec` drops a lapsed alternative (`AltLapsed`): its ticket released, the claim left to the candidate, `pm.al` set; with `"alt"` the blocks it already delivered are re-tagged to the primary, with `"altdrop"` (mutation) they are left unflushable |
-| #4 range end matched by ticket | `AltEndBy = "ticket"`; `"conn"` (mutation) takes any live Batches request's range end on the primary's or the alternative's connection as theirs, alternative if on `pm.sh` |
-| refinement | `ObsNext` gains the 35.30 #3 difference (a candidate on `pm.sh` drops only the alternative); the mapping hides a lapsed alternative's request and a reserved losing primary |
-
-`AltNotDraining`'s ground truth (`Draining`) counted a dispatch whose
-`RequestRange` had returned and whose answers were all consumed, its bind
-still pending, as draining; it now counts a `RequestRange` that has not
-returned, queued answers, the subscriber holding an event, and `zom`.
-
-New property: `AltLapseKeepsBatch`, reconcile never tears the batch down
-for the alternative's lapse alone (`hist.altTear`), and a batch whose
-alternative lapsed completes on its primary with its range applied
-(`hist.altEmpty`). `TargetAlt` and `TargetAltClose` now also check it and
-`AltNotDraining`.
-
-### Results
-
-TLC 2.19 through `heavy-run`; pass configs 12-14 workers, Bug configs 1.
-
-| Config | Before (`cba7c45`) | After |
-| --- | --- | --- |
-| `TargetAlt` | passes, 1,295,573 / 65 | passes, 810,335 / 65 |
-| `TargetAltClose` | passes, 848,079 / 56 | passes, 545,065 / 56 |
-| `LiveTargetAlt` (`CandBegins`, `LapseSeen`) | passes, 283,941 / 48 | passes, 195,582 / 48 |
-| `TargetRefinementAlt` (new: alternatives begun) | - | passes, 2,315,650 / 70 |
-| `TargetAltDrainingBug` (`"narrow"`) | fails `AltNotDraining`, 1,699 / 14 | fails `AltNotDraining`, 1,625 / 14 |
-| `TargetAltEndedEarlyBug` (new, `"released"`) | - | fails `AltNotDraining`, 499,433 / 42 |
-| `TargetAltLapseBatchBug` (new, `AltLapse = "batch"`) | - | fails `AltLapseKeepsBatch`, 133 / 10 |
-| `TargetAltLapseDropBug` (new, `"altdrop"`) | - | fails `AltLapseKeepsBatch`, 10,364 / 19 |
-| `TargetAltEndByConnBug` (new, `"conn"` with `"claim"`) | - | fails `LateDropped`, 32,389 / 23 |
-| `TargetAltBusyBug` | fails `AltOnlyIdle`, 10,977 / 19 | fails `AltOnlyIdle`, 10,728 / 19 |
-| `TargetAltBaseRouteBug` | fails `AltRoutesToPump`, 8,831 / 17 | fails `AltRoutesToPump`, 8,537 / 17 |
-| `TargetAltBaseDelayBug` | fails `CandNotDelayed`, 2,378 / 14 | fails `CandNotDelayed`, 2,289 / 14 |
-| `TargetAltBaseOrphanBug` | fails `NoOrphanClaim`, 9,654 / 18 | fails `NoOrphanClaim`, 9,315 / 18 |
-| `LiveTargetAltBaseBug` | fails `CandBegins`, 384,200 / 40 | fails `CandBegins`, 414,655 / 40 |
-| `TargetAltDedupeBug` | fails `NoDoubleApply`, 5,778 / 17 | fails `NoDoubleApply`, 5,509 / 17 |
-| `TargetAltDedupeBufferBug` | fails `PromotionApplies`, 53,963 / 25 | fails `PromotionApplies`, 69,084 / 27 |
-| `Base` | 3,392,139 / 62 | 3,392,139 / 62 |
-| `TargetTakeover` | 1,333,630 / 58 | 1,051,143 / 59 |
-| `TargetCapacity` | 8,559,948 / 67 | 5,255,399 / 67 |
-| `TargetRefinement` | 649,980 / 65 | 661,833 / 65 |
-| `TargetArrivals` (no shadow, spot check) | 5,824,113 / 66 | 5,824,113 / 66 |
-
-`TargetAlt` with `AltEndBy = "conn"` passes at the same 810,335 states:
-under `"idle"` a reserved primary's connection is never idle, so it never
-becomes the next batch's alternative and matching by connection is
-unreachable. With `AltRule = "idle"`, `TargetAltDrainingBug` passes
-`AltNotDraining`. `TargetRefinementAlt` without the new `ObsNext` case
-fails `BaseRefined` in 9 steps. A probe reaches a batch whose alternative
-lapsed processing its primary's range end with a block held (14 steps).
-`TargetRefinement` never begins an alternative (its other connection is
-the stalled one), so before this change no refinement config checked
-promotion or 35.30 #3. The four refinement Bug configs and the non-shadow
-configs are unchanged in behaviour (every change is guarded by `Shadow`
-or an alternative on the batch).
-
-### Findings
-
-1. **35.30 as decided is sound** in the model with one widening of #1
-   (finding 2): dedupe per batch, the alternative's lapse dropping only
-   the alternative, and matching the range end by ticket pass every
-   invariant above, `CandBegins`, `LapseSeen`, Close, Forget and the
-   refinement with alternatives.
-2. **35.30 #1 as worded is not enough** (`TargetAltEndedEarlyBug`, 42
-   steps). A released alternative's block and range end, arriving before
-   the next candidate on that peer binds, match that candidate
-   (`CandOwnEvents`, kept on purpose); the candidate ends on them. It was
-   never released, so nothing tracks its own answers, still queued, and
-   the next batch's alternative is begun there. The table cannot tell
-   whose event ended an unbound request until the bind; the model keeps
-   such a request undrained until its bind, and then until its own
-   terminal event if another ID ended it.
-3. **#3 needs the alternative's delivered blocks kept**
-   (`TargetAltLapseDropBug`, 19 steps). Dedupe keeps the first copy; if
-   the alternative's block came first, the primary's was dropped. Release
-   the alternative's ticket with its blocks and the batch ends on its
-   primary with nothing applied, a resync owed. The model keeps them as
-   the primary's.
-4. **#4 is unreachable under `"idle"`**; with the alternative taken where
-   `Claim(Batches)` is granted (`"claim"`), the reserved primary's
-   connection becomes the next batch's alternative and its late range end
-   is taken as the alternative's (`TargetAltEndByConnBug`, 23 steps).
-
-
 ## Block fetch as one state machine (DESIGN-state-pattern.md 9)
 
 `LedgerStateBlockFetch.tla` re-cuts `LedgerStateBlocks.tla` to the adopted
 pattern; `LedgerStateBlockFetchRefinement.tla` checks it against base.
-`LedgerStateBlocks` and its configs are unchanged and stay the comparison.
+It supersedes `LedgerStateBlocks`' split-component target, removed after
+`2ab492a` (see "The blocks/ decomposition"); `LedgerStateBlocks`' base
+mode stays the comparison.
 No machine exists in code yet (Dingo `ledgerstate-refactor` at
 `8a7cac626` still has `requests.Table`, `batches.Pump`, `candidates.Queue`
 behind `blockfetch.Client`), so the actions name the design.
@@ -2821,7 +2254,7 @@ Net model's property of the same name), `NoEffectAfterClose` (an action
 property: once Close has returned no caller steps, performs an effect or
 expires a deadline; only exits, the connection manager and the capacity
 waiter move). Carried: the claim, rank, alternative, close and switch
-properties of `LedgerStateBlocks`.
+properties of the former `LedgerStateBlocks` target.
 
 Two mutations go with them: `ContSplit` (the batch loop clears a due
 continuation in one step and begins it in a later one without checking
@@ -2856,8 +2289,8 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 | `CloseUndrainedBug` (`CloseWait = "effects"`) | fails `NoEffectAfterClose` | - | 16 |
 | `LockedCapEnds`, `LockedCapNone` | pass | 33,247 | 49 |
 | `LockedInsertNoAck` | passes | 15,948 | 44 |
-| `LockedHeldRefetch` | fails `HeldNotRefetched` | - | 16 |
-| `LockedReplayStale` | fails `StaleReplayIgnored` | - | 26 |
+| `LockedHeldRefetchBug` | fails `HeldNotRefetched` | - | 16 |
+| `LockedReplayStaleBug` | fails `StaleReplayIgnored` | - | 26 |
 | `InsertNoAckBug` | fails `OneInsertInFlight` | - | 19 |
 | `InsertNoAckOrderBug` | fails `InsertOrdered` | - | 21 |
 | `InsertNoPinBug` | fails `QueueContiguous` | - | 18 |
@@ -2889,10 +2322,12 @@ Two connections (symmetry on safety configs), `MaxCand = 1`,
 in `TargetClose`, `LiveTargetClose` and `LiveTargetStall`; neither changes
 a pass config's state count.
 
-Trace lengths count states, initial included. The existing Blocks configs
-are untouched; re-run as a check: `Base` 3,392,139 / 62, `Target` 64,789 /
-48, `TargetAlt` 810,335 / 65, `TargetRefinementAlt` 2,315,650 / 70,
-`IdleRankBug` and `TargetAltLapseDropBug` still fail on their properties.
+Trace lengths count states, initial included. `LockedHeldRefetchBug` and
+`LockedReplayStaleBug` were named `LockedHeldRefetch` and
+`LockedReplayStale`: they fail by design (finding 12), so they carry the
+`Bug` suffix and check only the property they fail. `AltDedupeBuffer` and
+`IdleRank` were ported from `LedgerStateBlocks` target configs that are
+removed; `LedgerStateBlocks`' `Base` is unchanged at 3,392,139 / 62.
 
 ### Findings
 
@@ -2922,7 +2357,7 @@ are untouched; re-run as a check: `Base` 3,392,139 / 62, `Target` 64,789 /
    callers in the other order the stale "idle" wins. The version must rise
    on every change of the reading (`2 * ends + busy`, or a step counter).
 6. **`OfferReplay` must be checked against the chain's generation at use,
-   not only on receipt** (`LockedReplayStale` fails even with effects under
+   not only on receipt** (`LockedReplayStaleBug` fails even with effects under
    the lock, 26 states): the rollback is chain I/O outside the coordinator,
    so an offer can go stale in the slot.
 7. **The insert pin is load-bearing; the insert acknowledgement is, in this

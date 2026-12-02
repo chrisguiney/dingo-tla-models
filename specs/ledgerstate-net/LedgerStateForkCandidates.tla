@@ -442,7 +442,7 @@ SwitchesSerial == Cardinality({c \in wk : at[c.id] # "val"}) <= 1
 \* between its rollback and its install."
 NoInterleavedRollback == ~fl.rbIntl
 
-\* 35.21 at shutdown, as LedgerStateBlocks states them, with the switches
+\* 35.21 at shutdown, as LedgerStateBlockFetch states them, with the switches
 \* concurrent.
 \* In English: "No switch rolls the chain back once closed is set."
 NoRollbackAfterClosed == ~fl.rbClose
