@@ -2564,7 +2564,7 @@ request for the batch's range on another peer. Modelled in
 
 | Code or design | Model |
 | --- | --- |
-| which peer takes the alternative | `AltRule`: `"idle"` (35.29: no claim, no outstanding request, own Batches claim), `"base"` (the code: `Claim(Batches)`, else `BeginUnderCurrent` under the candidate's claim, `pm.shu`), `"claim"` (mutation: `Claim(Batches)` only, no idle check) |
+| which peer takes the alternative | `AltRule`: `"idle"` (35.29: no claim, no outstanding request, own Batches claim; widened by 35.30, below; 35.29's rule is now `"narrow"`), `"base"` (the code: `Claim(Batches)`, else `BeginUnderCurrent` under the candidate's claim, `pm.shu`), `"claim"` (mutation: `Claim(Batches)` only, no idle check) |
 | blocks deduplicated by hash (`Blocks.NoteHash`) | each answer carries `h`, its range (only with `Shadow`); `Hold` drops a copy already held. `AltDedupe`: `"batch"` compares with the same batch's tickets, `"buffer"` with every held block (mutation), `"none"` (mutation) |
 | alternative's range end first: `PromoteShadow`, batch completes | target `Done`: flush both tickets' blocks, end the alternative, mark the primary `rs` (reserved, deadline off), keep its Batches claim |
 | losing primary reserved until its terminal event or close | `SubPump`: a reserved request's terminal event ends it and frees the claim once idle; `PumpFg` drops it |
@@ -2599,7 +2599,7 @@ TLC 2.19 through `heavy-run`; pass configs 12 workers, Bug configs 1.
 | `LiveTargetAltBaseBug` (`"base"`) | **fails** `CandBegins` | 384,200 | 40 |
 | `TargetAltDedupeBug` (`"none"`) | **fails** `NoDoubleApply` | 5,778 | 17 |
 | `TargetAltDedupeBufferBug` (`"buffer"`) | **fails** `PromotionApplies` | 53,963 | 25 |
-| `TargetAltDrainingBug` (`"idle"`, probe) | **fails** `AltNotDraining` | 1,699 | 14 |
+| `TargetAltDrainingBug` (`"idle"`, probe; now `"narrow"`) | **fails** `AltNotDraining` | 1,699 | 14 |
 
 `"base"` with every other invariant of `TargetAlt` (less `AltOnlyIdle`,
 `AltRoutesToPump`, `CandNotDelayed`, `RouteMatchesBase`, `NoOrphanClaim`)
@@ -2660,3 +2660,99 @@ reachable before the candidate begins, as in the code).
    the alternative's Batches claim, and `Lapsed` then tears the whole
    batch down, primary included (as before this change). 35.29 does not
    say whether losing the alternative should only drop it.
+
+## Alternative requests: 35.30 follow-ups
+
+DESIGN-fetch-queue.md 35.30 amends 35.29 from the findings above. The
+model at `cba7c45` is the "before" column.
+
+### What the model adds
+
+| 35.30 | Model |
+| --- | --- |
+| #1 idle also excludes a released request still undrained | the table keeps `dr` (released, terminal event not yet handled) and `du` (released or ended before its bind, dispatch not yet returned), only with `TrackDr` (target, `Shadow`, `AltRule` `"idle"` or `"released"`); `Drop` adds, the handled terminal event (`Drained`), `Ended` and `Forget` remove, `Bound` moves a `du` entry ended by another ID to `dr`. `AltOk` skips a peer with either |
+| #1, the gap below | `"idle"` also keeps a candidate request ended before its bind, by another request's terminal event (the `CandOwnEvents` class), undrained: in `du` with the ending ID until its bind, then in `dr` until its own terminal event. `"released"` is 35.30 as worded (mutation) |
+| #2 dedupe per batch | unchanged: `AltDedupe = "batch"`; `"buffer"`, `"none"` stay mutations |
+| #3 losing the alternative drops only it | `Lapsed` is the primary's claim only (`AltLapse = "batch"` keeps base's whole-batch teardown, mutation). `Rec` drops a lapsed alternative (`AltLapsed`): its ticket released, the claim left to the candidate, `pm.al` set; with `"alt"` the blocks it already delivered are re-tagged to the primary, with `"altdrop"` (mutation) they are left unflushable |
+| #4 range end matched by ticket | `AltEndBy = "ticket"`; `"conn"` (mutation) takes any live Batches request's range end on the primary's or the alternative's connection as theirs, alternative if on `pm.sh` |
+| refinement | `ObsNext` gains the 35.30 #3 difference (a candidate on `pm.sh` drops only the alternative); the mapping hides a lapsed alternative's request and a reserved losing primary |
+
+`AltNotDraining`'s ground truth (`Draining`) counted a dispatch whose
+`RequestRange` had returned and whose answers were all consumed, its bind
+still pending, as draining; it now counts a `RequestRange` that has not
+returned, queued answers, the subscriber holding an event, and `zom`.
+
+New property: `AltLapseKeepsBatch`, reconcile never tears the batch down
+for the alternative's lapse alone (`hist.altTear`), and a batch whose
+alternative lapsed completes on its primary with its range applied
+(`hist.altEmpty`). `TargetAlt` and `TargetAltClose` now also check it and
+`AltNotDraining`.
+
+### Results
+
+TLC 2.19 through `heavy-run`; pass configs 12-14 workers, Bug configs 1.
+
+| Config | Before (`cba7c45`) | After |
+| --- | --- | --- |
+| `TargetAlt` | passes, 1,295,573 / 65 | passes, 810,335 / 65 |
+| `TargetAltClose` | passes, 848,079 / 56 | passes, 545,065 / 56 |
+| `LiveTargetAlt` (`CandBegins`, `LapseSeen`) | passes, 283,941 / 48 | passes, 195,582 / 48 |
+| `TargetRefinementAlt` (new: alternatives begun) | - | passes, 2,315,650 / 70 |
+| `TargetAltDrainingBug` (`"narrow"`) | fails `AltNotDraining`, 1,699 / 14 | fails `AltNotDraining`, 1,625 / 14 |
+| `TargetAltEndedEarlyBug` (new, `"released"`) | - | fails `AltNotDraining`, 499,433 / 42 |
+| `TargetAltLapseBatchBug` (new, `AltLapse = "batch"`) | - | fails `AltLapseKeepsBatch`, 133 / 10 |
+| `TargetAltLapseDropBug` (new, `"altdrop"`) | - | fails `AltLapseKeepsBatch`, 10,364 / 19 |
+| `TargetAltEndByConnBug` (new, `"conn"` with `"claim"`) | - | fails `LateDropped`, 32,389 / 23 |
+| `TargetAltBusyBug` | fails `AltOnlyIdle`, 10,977 / 19 | fails `AltOnlyIdle`, 10,728 / 19 |
+| `TargetAltBaseRouteBug` | fails `AltRoutesToPump`, 8,831 / 17 | fails `AltRoutesToPump`, 8,537 / 17 |
+| `TargetAltBaseDelayBug` | fails `CandNotDelayed`, 2,378 / 14 | fails `CandNotDelayed`, 2,289 / 14 |
+| `TargetAltBaseOrphanBug` | fails `NoOrphanClaim`, 9,654 / 18 | fails `NoOrphanClaim`, 9,315 / 18 |
+| `LiveTargetAltBaseBug` | fails `CandBegins`, 384,200 / 40 | fails `CandBegins`, 414,655 / 40 |
+| `TargetAltDedupeBug` | fails `NoDoubleApply`, 5,778 / 17 | fails `NoDoubleApply`, 5,509 / 17 |
+| `TargetAltDedupeBufferBug` | fails `PromotionApplies`, 53,963 / 25 | fails `PromotionApplies`, 69,084 / 27 |
+| `Base` | 3,392,139 / 62 | 3,392,139 / 62 |
+| `TargetTakeover` | 1,333,630 / 58 | 1,051,143 / 59 |
+| `TargetCapacity` | 8,559,948 / 67 | 5,255,399 / 67 |
+| `TargetRefinement` | 649,980 / 65 | 661,833 / 65 |
+| `TargetArrivals` (no shadow, spot check) | 5,824,113 / 66 | 5,824,113 / 66 |
+
+`TargetAlt` with `AltEndBy = "conn"` passes at the same 810,335 states:
+under `"idle"` a reserved primary's connection is never idle, so it never
+becomes the next batch's alternative and matching by connection is
+unreachable. With `AltRule = "idle"`, `TargetAltDrainingBug` passes
+`AltNotDraining`. `TargetRefinementAlt` without the new `ObsNext` case
+fails `BaseRefined` in 9 steps. A probe reaches a batch whose alternative
+lapsed processing its primary's range end with a block held (14 steps).
+`TargetRefinement` never begins an alternative (its other connection is
+the stalled one), so before this change no refinement config checked
+promotion or 35.30 #3. The four refinement Bug configs and the non-shadow
+configs are unchanged in behaviour (every change is guarded by `Shadow`
+or an alternative on the batch).
+
+### Findings
+
+1. **35.30 as decided is sound** in the model with one widening of #1
+   (finding 2): dedupe per batch, the alternative's lapse dropping only
+   the alternative, and matching the range end by ticket pass every
+   invariant above, `CandBegins`, `LapseSeen`, Close, Forget and the
+   refinement with alternatives.
+2. **35.30 #1 as worded is not enough** (`TargetAltEndedEarlyBug`, 42
+   steps). A released alternative's block and range end, arriving before
+   the next candidate on that peer binds, match that candidate
+   (`CandOwnEvents`, kept on purpose); the candidate ends on them. It was
+   never released, so nothing tracks its own answers, still queued, and
+   the next batch's alternative is begun there. The table cannot tell
+   whose event ended an unbound request until the bind; the model keeps
+   such a request undrained until its bind, and then until its own
+   terminal event if another ID ended it.
+3. **#3 needs the alternative's delivered blocks kept**
+   (`TargetAltLapseDropBug`, 19 steps). Dedupe keeps the first copy; if
+   the alternative's block came first, the primary's was dropped. Release
+   the alternative's ticket with its blocks and the batch ends on its
+   primary with nothing applied, a resync owed. The model keeps them as
+   the primary's.
+4. **#4 is unreachable under `"idle"`**; with the alternative taken where
+   `Claim(Batches)` is granted (`"claim"`), the reserved primary's
+   connection becomes the next batch's alternative and its late range end
+   is taken as the alternative's (`TargetAltEndByConnBug`, 23 steps).
+

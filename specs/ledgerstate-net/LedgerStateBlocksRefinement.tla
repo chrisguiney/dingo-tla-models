@@ -16,25 +16,32 @@
 (* candidate is outstanding from its claim (base begins it in that hold).  *)
 (* GaugeRefined drops the first half: the batch counts as running until    *)
 (* the pump itself tears it down, as the batch-in-flight gauge and the     *)
-(* capacity reading see it.                                                *)
+(* capacity reading see it. 35.30 #3 is a named difference: a candidate   *)
+(* taking the alternative's connection drops only the alternative (Take   *)
+(* on pm.sh keeps the batch on its primary), where base tears it down.    *)
 (***************************************************************************)
 EXTENDS LedgerStateBlocks
 
 \* In English: "The outstanding requests an observer sees: the table's
 \* batch requests, without a lapsed batch's (hidden: base released them in
-\* the candidate's hold), and the requested candidate's."
+\* the candidate's hold), a lapsed alternative's, or a losing primary kept
+\* reserved after a promotion (35.29: hidden from the promotion on, as if
+\* the batch's completion had ended it), and the requested candidate's."
 \* Literally: "AOut is the set of [c, o] for each such B request, with
 \* [cq.rq.c, "C"] added if a candidate is requested."
-HideLapsed(r) == Lapsed(tbl, pm) /\ r.id \in {pm.tk, pm.shk}
+HideLapsed(r) == \/ Lapsed(tbl, pm) /\ r.id \in {pm.tk, pm.shk}
+                 \/ AltLapsed(tbl, pm) /\ r.id = pm.shk
+                 \/ r.rs
 AOut == {[c |-> r.c, o |-> "B"] : r \in {s \in tbl.rq : s.o = "B" /\ ~HideLapsed(s)}}
         \cup (IF cq.rq # NoQ THEN {[c |-> cq.rq.c, o |-> "C"]} ELSE {})
 
 \* In English: "The connections a batch runs on: none while its claim has
 \* lapsed (ABon), or as the pump's own state says (AGauge)."
 \* Literally: "BatchConns is pm.c and pm.sh when on; ABon is it unless
-\* Lapsed; AGauge is it."
+\* Lapsed, without a lapsed alternative's; AGauge is it."
 BatchConns == IF pm.on THEN {pm.c} \cup (IF pm.sh # None THEN {pm.sh} ELSE {}) ELSE {}
-ABon == IF Lapsed(tbl, pm) THEN {} ELSE BatchConns
+ABon == IF Lapsed(tbl, pm) THEN {}
+        ELSE IF AltLapsed(tbl, pm) THEN BatchConns \ {pm.sh} ELSE BatchConns
 AGauge == BatchConns
 
 \* In English: "The requested candidate's connection, or None."
@@ -53,7 +60,9 @@ OfC(S) == {e \in S : e.o = "C"}
 \*         outstanding [B1];
 \*  Take   a candidate is requested on x: the one in flight is replaced,
 \*         a batch using x is torn down with all its requests, and the
-\*         candidate is outstanding on x, in one hold [B4];
+\*         candidate is outstanding on x, in one hold [B4]; in the target
+\*         with AltLapse # "batch", on the alternative's x only the
+\*         alternative goes (35.30 #3, a difference from base);
 \*  Shrink batch requests end and the batch stops on some connections,
 \*         blocks reach the chain, the range drains, a recycle and a
 \*         resync may be requested; in the same hold the candidate may
@@ -80,6 +89,12 @@ ObsNext(Bon(_)) ==
          /\ AOut' = (B0 \ gone) \cup {[c |-> x, o |-> "C"]}
          /\ bo1 = IF x \in bo THEN {} ELSE bo
          /\ Others' = Others
+    \/ /\ IsTarget /\ AltLapse # "batch" /\ pm.on /\ pm.sh \in bo /\ pm.sh # pm.c
+       /\ LET x == pm.sh IN
+          /\ AReq' = x
+          /\ AOut' = {e \in B0 : e.c # x} \cup {[c |-> x, o |-> "C"]}
+          /\ bo1 = bo \ {x}
+          /\ Others' = Others
     \/ /\ B1 \subseteq B0 /\ bo1 \subseteq bo
        /\ \/ C1 = C0 /\ AReq' = AReq /\ cq'.fe \in {cq.fe, cq.fe - 1}
           \/ C1 = {} /\ AReq' = None

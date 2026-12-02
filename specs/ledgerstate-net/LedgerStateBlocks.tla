@@ -60,7 +60,11 @@
 (*       (AltRule says which); blocks deduplicated by hash; its range end *)
 (*       arriving first completes the batch, and the losing primary stays  *)
 (*       reserved until its own terminal event or the close. Base mode    *)
-(*       keeps the earlier shadow (no promotion).                          *)
+(*       keeps the earlier shadow (no promotion). 35.30: idle also means   *)
+(*       no released request still undrained on the peer; a candidate's    *)
+(*       claim on the alternative's peer drops only the alternative, and  *)
+(*       the batch continues on its primary; the range end is matched to  *)
+(*       primary or alternative by ticket (AltEndBy).                      *)
 (*                                                                         *)
 (* Abstractions: each lock hold is one step (nothing inside it blocks),   *)
 (* except where a mutation splits one or the install holds P across       *)
@@ -125,9 +129,15 @@ CONSTANTS
     Shadow,         \* the bind may begin an alternative ("shadow") request
                     \* for the batch's range on a second connection
     AltRule,        \* target, which connection the alternative may take
-                    \* (DESIGN-fetch-queue.md 35.29): "idle" (35.29: no
-                    \* claim, no outstanding request; its own Batches
-                    \* claim); "base" (the code: Claim(Batches), else
+                    \* (DESIGN-fetch-queue.md 35.29, 35.30): "idle" (35.30,
+                    \* widened: no claim, no outstanding request, no released
+                    \* request still undrained, and no request ended before
+                    \* its bind by another request's terminal event whose
+                    \* own answers are still to come; its own Batches
+                    \* claim); "released" (35.30 as worded, without the
+                    \* last clause: mutation); "narrow"
+                    \* (35.29 as worded: no claim, no outstanding request;
+                    \* mutation); "base" (the code: Claim(Batches), else
                     \* BeginUnderCurrent, which begins it under a
                     \* candidate's claim); "claim" (Claim(Batches) only,
                     \* no idle check: mutation)
@@ -136,6 +146,16 @@ CONSTANTS
                     \* primary's and the alternative's), "buffer" (against
                     \* any held block, a torn-down batch's included:
                     \* mutation), "none" (mutation)
+    AltLapse,       \* target, a candidate claims the alternative's connection
+                    \* (35.30 #3): "alt" (only the alternative is dropped;
+                    \* the blocks it already delivered stay the batch's);
+                    \* "altdrop" (only the alternative is dropped, its
+                    \* blocks with it: mutation); "batch" (the whole batch
+                    \* is torn down, as base: mutation)
+    AltEndBy,       \* target, how the range-end handler tells the primary's
+                    \* end from the alternative's (35.30 #4): "ticket";
+                    \* "conn" (by connection, a live Batches request on
+                    \* either: mutation)
     Stall,          \* one connection may be stalled from the start: "none";
                     \* "block": RequestRange on it blocks until it is
                     \* recycled; "mute": RequestRange returns but the peer
@@ -214,7 +234,8 @@ NoHist == [lapsed |-> FALSE, lost |-> FALSE, misroute |-> FALSE,
            cfor |-> FALSE, candRet |-> FALSE, instLate |-> FALSE,
            rbClose |-> FALSE, rbDrop |-> FALSE, altBusy |-> FALSE,
            altDrain |-> FALSE, altMis |-> FALSE, dup |-> FALSE,
-           promEmpty |-> FALSE, lateCur |-> FALSE, freed |-> FALSE]
+           promEmpty |-> FALSE, lateCur |-> FALSE, freed |-> FALSE,
+           altTear |-> FALSE, altEmpty |-> FALSE]
 
 \* In English: "The start: nothing requested, claimed, fetched or held;
 \* every connection open."
@@ -227,10 +248,10 @@ Init ==
     /\ arg = [p \in Procs |-> NoArg]
     /\ hold = None
     /\ tbl = [cl |-> [x \in Conns |-> "N"], rq |-> {}, rel |-> {},
-              lap |-> FALSE, nx |-> 0, zom |-> {}]
+              lap |-> FALSE, nx |-> 0, zom |-> {}, dr |-> {}, du |-> {}]
     /\ pm = [on |-> FALSE, c |-> None, tk |-> 0, sh |-> None, shk |-> 0,
              shu |-> FALSE, cont |-> FALSE, hq |-> 0, sealed |-> FALSE,
-             ends |-> 0, got |-> FALSE]
+             ends |-> 0, got |-> FALSE, al |-> FALSE]
     /\ cq = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
     /\ ar = [held |-> {}, gen |-> 0, n |-> 0, ap |-> {}]
     /\ cap = [now |-> NoRd, bc |-> FALSE]
@@ -251,11 +272,19 @@ Init ==
 OnConn(t, x) == {r \in t.rq : r.c = x}
 Idle(t, x) == OnConn(t, x) = {}
 
+\* In English: "The table tracks released requests until they drain only
+\* where the alternative's idle check reads it."
+\* Literally: "TrackDr: target, Shadow, AltRule "idle" or "released"."
+TrackDr == IsTarget /\ Shadow /\ AltRule \in {"idle", "released"}
+
 \* In English: "Remove the requests R ahead of their terminal events,
 \* remembering each bound ID as released (an unbound one is remembered at
 \* its Bind). With KeepUnbound a batch request whose dispatch has not
 \* returned keeps its deadline in zom: only its expiry can still get the
-\* connection recycled if that RequestRange is blocked."
+\* connection recycled if that RequestRange is blocked. With TrackDr each
+\* is also undrained until its terminal event is handled (dr) and, if
+\* unbound, until its dispatch returns (du), or its connection is
+\* forgotten (35.30 #1)."
 \* Literally: "Drop(t, R) is t with R taken out of rq, [id, o] of each
 \* bound r in R added to rel, and with KeepUnbound each unbound B request
 \* added to zom with its deadline (an expiry already delivered to the
@@ -265,7 +294,11 @@ Drop(t, R) ==
               !.rel = @ \cup {[id |-> r.id, o |-> r.o] : r \in {s \in R : s.bd}},
               !.zom = @ \cup IF ~KeepUnbound THEN {}
                              ELSE {[id |-> r.id, c |-> r.c, dl |-> r.dl] :
-                                   r \in {s \in R : s.o = "B" /\ ~s.bd}}]
+                                   r \in {s \in R : s.o = "B" /\ ~s.bd}},
+              !.dr = @ \cup IF TrackDr THEN {[id |-> r.id, c |-> r.c] : r \in R} ELSE {},
+              !.du = @ \cup IF TrackDr THEN {[id |-> r.id, c |-> r.c, by |-> 0] :
+                                             r \in {s \in R : ~s.bd}}
+                             ELSE {}]
 
 \* In English: "A new request by o on x, with a deadline or not; rs marks a
 \* losing primary kept reserved after its alternative was promoted."
@@ -276,11 +309,15 @@ NewReq(t, x, o, d) == [id |-> t.nx + 1, c |-> x, o |-> o, bd |-> FALSE,
 Begun(t, x, o, d) == [t EXCEPT !.rq = @ \cup {NewReq(t, x, o, d)}, !.nx = @ + 1]
 
 \* In English: "Bind ID id: mark its request bound, arming its deadline if
-\* asked; a request released in the meantime is remembered as released."
-\* Literally: "Bound(t, id, o, d): if some r in rq has r.id = id, it is
+\* asked; a request released in the meantime is remembered as released.
+\* Its dispatch has returned, so it leaves du; one that another request's
+\* terminal event ended (du's by, the ID that ended it) now shows it was
+\* not its own, and stays undrained (dr) until its own."
+\* Literally: "Bound0(t, id, o, d): if some r in rq has r.id = id, it is
 \* replaced by r with bd TRUE (and dl "on" if d); otherwise [id, o] is
-\* added to rel."
-Bound(t, id, o, d) ==
+\* added to rel. Bound is Bound0 after id's du entries leave, moved to dr
+\* when ended by another ID."
+Bound0(t, id, o, d) ==
     IF \E z \in t.zom : z.id = id
     THEN [t EXCEPT !.zom = {z \in @ : z.id # id}, !.rel = @ \cup {[id |-> id, o |-> o]}]
     ELSE IF \E r \in t.rq : r.id = id
@@ -288,11 +325,24 @@ Bound(t, id, o, d) ==
          [t EXCEPT !.rq = (@ \ {r}) \cup {[r EXCEPT !.bd = TRUE,
                                                      !.dl = IF d THEN "on" ELSE @]}]
     ELSE [t EXCEPT !.rel = @ \cup {[id |-> id, o |-> o]}]
+Bound(t, id, o, d) ==
+    LET U == {u \in t.du : u.id = id}
+    IN Bound0([t EXCEPT !.du = @ \ U,
+                        !.dr = @ \cup {[id |-> id, c |-> u.c] :
+                                       u \in {v \in U : v.by # 0 /\ v.by # id}}], id, o, d)
 
 \* In English: "End the request with ID id (its terminal event, or its
 \* dispatch failed)."
 \* Literally: "Ended(t, id) is t with every r of that id taken out of rq."
-Ended(t, id) == [t EXCEPT !.rq = {r \in @ : r.id # id}, !.zom = {z \in @ : z.id # id}]
+Ended(t, id) == [t EXCEPT !.rq = {r \in @ : r.id # id}, !.zom = {z \in @ : z.id # id},
+                          !.dr = {d \in @ : d.id # id}, !.du = {u \in @ : u.id # id}]
+
+\* In English: "The subscriber has handled event k of id: a terminal event
+\* drains a released request; a released request undrained on y."
+\* Literally: "Drained(t, id, k) is t with id's dr entry removed if k is
+\* "e"; Undrained(t, y): some dr or du entry is on y."
+Drained(t, id, k) == IF k = "e" THEN [t EXCEPT !.dr = {d \in @ : d.id # id}] ELSE t
+Undrained(t, y) == \E d \in t.dr \cup t.du : d.c = y
 
 \* In English: "Owner(conn, id) [T1]: a bound ID goes to its owner; a
 \* released one to its owner, stale; otherwise (unbound or unknown) the
@@ -335,11 +385,15 @@ Snap(m) == [e |-> m.ends, i |-> ~m.on /\ ~m.cont]
 Bump(m) == IF ~Snap(pm).i /\ Snap(m).i THEN [m EXCEPT !.ends = @ + 1] ELSE m
 
 \* In English: "A claim the batch holds has lapsed: a candidate took its
-\* primary or shadow connection. An alternative begun under a candidate's
-\* claim (AltRule = "base", shu) never held a Batches claim to lose."
-\* Literally: "Lapsed(t, m) is m.on and the claim on m.c, or on m.sh if
-\* any and not begun under another's claim, is not Batches."
-Lapsed(t, m) == m.on /\ (t.cl[m.c] # "B" \/ (m.sh # None /\ ~m.shu /\ t.cl[m.sh] # "B"))
+\* primary connection, or (AltLapse = "batch") its alternative's. An
+\* alternative begun under a candidate's claim (AltRule = "base", shu)
+\* never held a Batches claim to lose. AltLapsed: the alternative's own
+\* claim has lapsed."
+\* Literally: "AltLapsed(t, m) is m.on, an alternative not begun under
+\* another's claim, and its claim not Batches; Lapsed(t, m) is m.on and the
+\* claim on m.c not Batches, or AltLapsed with AltLapse = "batch"."
+AltLapsed(t, m) == m.on /\ m.sh # None /\ ~m.shu /\ t.cl[m.sh] # "B"
+Lapsed(t, m) == m.on /\ (t.cl[m.c] # "B" \/ (AltLapse = "batch" /\ AltLapsed(t, m)))
 
 \* In English: "Free x's claim if o holds it and nothing is outstanding on x
 \* (endBlockfetchRequest, candidates' release: a claim ends once its
@@ -360,18 +414,36 @@ TearT(t, m) ==
                             IF x \in {m.c, m.sh} /\ t1.cl[x] = "B" /\ Idle(t1, x)
                             THEN "N" ELSE t1.cl[x]]]
 TearM(m, retry) == [m EXCEPT !.on = FALSE, !.c = None, !.tk = 0, !.sh = None,
-                             !.shk = 0, !.shu = FALSE, !.got = FALSE,
+                             !.shk = 0, !.shu = FALSE, !.got = FALSE, !.al = FALSE,
                              !.cont = @ \/ (retry /\ m.hq > 0 /\ ~m.sealed)]
 
 \* In English: "reconcile [T2], the first act of every pump hold in the
 \* target: a lapsed claim tears the batch down and clears the active
-\* connection, as the candidate's own hold does in base [B4]."
+\* connection, as the candidate's own hold does in base [B4]. A lapsed
+\* alternative alone (35.30 #3) is dropped: its ticket released, the
+\* claim left to the candidate, the batch running on its primary; with
+\* "alt" the blocks it already delivered are kept as the primary's (one
+\* copy of each is held, so the primary's own may have been dropped)."
 \* Literally: "Rec(t, m, a) is [t, m, a] torn down if the target
-\* reconciles and Lapsed(t, m), else unchanged."
+\* reconciles and Lapsed(t, m); with the alternative dropped if
+\* AltLapsed(t, m); else unchanged."
 Rec(t, m, a) ==
-    IF IsTarget /\ Reconcile /\ Lapsed(t, m)
-    THEN [t |-> TearT(t, m), m |-> TearM(m, FALSE), a |-> [a EXCEPT !.held = {}]]
-    ELSE [t |-> t, m |-> m, a |-> a]
+    CASE IsTarget /\ Reconcile /\ Lapsed(t, m) ->
+           [t |-> TearT(t, m), m |-> TearM(m, FALSE), a |-> [a EXCEPT !.held = {}]]
+      [] IsTarget /\ Reconcile /\ AltLapsed(t, m) ->
+           [t |-> Drop(t, {r \in t.rq : r.id = m.shk}),
+            m |-> [m EXCEPT !.sh = None, !.shk = 0, !.al = TRUE],
+            a |-> IF AltLapse = "alt"
+                  THEN [a EXCEPT !.held = {IF b.tk = m.shk THEN [b EXCEPT !.tk = m.tk]
+                                           ELSE b : b \in @}]
+                  ELSE a]
+      [] OTHER -> [t |-> t, m |-> m, a |-> a]
+
+\* In English: "This hold's reconcile tears the batch down although its
+\* primary's claim is still Batches: the alternative's lapse alone did it."
+\* Literally: "AltTear: target, Reconcile, Lapsed(tbl, pm) and cl[pm.c] is
+\* Batches."
+AltTear == IsTarget /\ Reconcile /\ Lapsed(tbl, pm) /\ tbl.cl[pm.c] = "B"
 
 \* In English: "The end of a pump hold: the table and the batch take their
 \* new values, the Reading is published (as the last act before the
@@ -384,7 +456,8 @@ Noted(m1) == [now |-> Snap(m1),
 PSet(t, m, h) ==
     LET m1 == Bump(m) IN
     /\ tbl' = t /\ pm' = m1 /\ cap' = Noted(m1)
-    /\ hist' = [h EXCEPT !.lapsed = @ \/ (IsTarget /\ Lapsed(t, m1))]
+    /\ hist' = [h EXCEPT !.lapsed = @ \/ (IsTarget /\ (Lapsed(t, m1) \/ AltLapsed(t, m1))),
+                         !.altTear = @ \/ AltTear]
 
 \* In English: "Whether a batch claim on x may be granted [K1]. Base: x
 \* has no outstanding request [B1]. Target "rank": no request and no
@@ -533,29 +606,32 @@ DFail(p) ==
     /\ UNCHANGED <<hold, cq, srv, up, env>>
 
 \* In English: "Whether connection y may take the batch's alternative
-\* (35.29), on table t. Base mode: no claim and nothing outstanding.
-\* Target: "idle", the same (taken without waiting: a busy peer is
-\* skipped); "claim", wherever Claim(Batches) is granted (no claim or a
-\* Batches one, outstanding requests or not); "base", that or, under a
-\* candidate's current claim, BeginUnderCurrent."
+\* (35.29, 35.30), on table t. Base mode and "narrow": no claim and
+\* nothing outstanding. "idle" and "released": also nothing undrained
+\* (TrackDr's dr and du). Taken without waiting: a busy peer is skipped.
+\* "claim": wherever Claim(Batches) is granted (no claim or a Batches one, outstanding
+\* requests or not); "base", that or, under a candidate's current claim,
+\* BeginUnderCurrent."
 \* Literally: "AltOk(t, y) by those cases."
 AltOk(t, y) ==
-    CASE ~IsTarget \/ AltRule = "idle" -> Grant(t, y) /\ t.cl[y] = "N"
+    CASE ~IsTarget \/ AltRule = "narrow" -> Grant(t, y) /\ t.cl[y] = "N"
+      [] AltRule \in {"idle", "released"} -> Grant(t, y) /\ t.cl[y] = "N" /\ ~Undrained(t, y)
       [] AltRule = "claim" -> t.cl[y] \in {"N", "B"}
       [] OTHER -> TRUE
 
-\* In English: "Something is still to arrive on y or still in flight on it:
-\* answers queued, the subscriber holding one of y's events, a released
-\* request whose dispatch has not returned, or a dispatch on y between
-\* its begin and its bind."
+\* In English: "Something is still to arrive on y: answers queued, the
+\* subscriber holding one of y's events, a released request whose dispatch
+\* has not returned, or a RequestRange on y that has not returned (one
+\* that returned has queued its answers or failed; its bind may still be
+\* pending with nothing left to arrive)."
 \* Literally: "Draining(t, y) by that disjunction."
 Draining(t, y) ==
     \/ srv[y] # <<>>
     \/ pc["sub"] # "idle" /\ arg["sub"].c = y
     \/ \E z \in t.zom : z.c = y
     \/ \E q \in {"in", "fw", "dg"} :
-         \/ pc[q] \in {"fr", "fk", "ff", "fc", "qd", "qk", "qe", "qg"} /\ arg[q].c = y
-         \/ pc[q] \in {"fs", "fu", "ft"} /\ arg[q].c2 = y
+         \/ pc[q] \in {"fr", "fk", "qd", "qk"} /\ arg[q].c = y
+         \/ pc[q] = "fs" /\ arg[q].c2 = y
 
 \* In English: "bind, one pump hold: reconcile, then Bind (or remember the
 \* ID released); with Shadow, a running batch begins one alternative
@@ -985,22 +1061,28 @@ SubTake(x) ==
 \* Not its own: dropped, but a terminal event of a live request routed
 \* here (an alternative begun under the claim) is settled: that request
 \* ends, and the claim with it once nothing is outstanding. A block of
-\* another request taken as its own is recorded (foreign)."
-\* Literally: "CandEff(x, id, k, st) is the effect on tbl, cq, hist."
-CandEff(x, id, k, st) ==
+\* another request taken as its own is recorded (foreign). With "idle", a
+\* request ended before its bind stays undrained until it binds, with the
+\* ID that ended it (the table cannot tell whose event it was before)."
+\* Literally: "CandEff(t, x, id, k, st) is the effect on tbl, cq, hist,
+\* from table t."
+CandEff(t, x, id, k, st) ==
     LET q == cq.rq
-        mine == /\ ~st /\ q # NoQ /\ q.c = x /\ ~\E r \in tbl.rel : r.id = id
+        mine == /\ ~st /\ q # NoQ /\ q.c = x /\ ~\E r \in t.rel : r.id = id
                 /\ \/ q.ph = "cl"
                    \/ /\ q.ph = "bg" /\ (~q.bd \/ q.tk = id)
-                      /\ \E r \in tbl.rq : r.id = q.tk
-        other == k = "e" /\ \E r \in tbl.rq : r.id = id /\ r.o = "C"
-    IN CASE ~mine /\ other -> /\ tbl' = Free(Ended(tbl, id), x, "C")
+                      /\ \E r \in t.rq : r.id = q.tk
+        other == k = "e" /\ \E r \in t.rq : r.id = id /\ r.o = "C"
+    IN CASE ~mine /\ other -> /\ tbl' = Free(Ended(t, id), x, "C")
                              /\ UNCHANGED <<cq, hist>>
-         [] ~mine -> UNCHANGED <<tbl, cq, hist>>
+         [] ~mine -> tbl' = t /\ UNCHANGED <<cq, hist>>
          [] k = "b" -> /\ cq' = [cq EXCEPT !.rq.got = TRUE]
                        /\ hist' = [hist EXCEPT !.cfor = @ \/ id # q.tk]
-                       /\ UNCHANGED tbl
-         [] OTHER -> /\ tbl' = DiscT(Ended(tbl, q.tk), q)
+                       /\ tbl' = t
+         [] OTHER -> /\ tbl' = LET t1 == DiscT(Ended(t, q.tk), q) IN
+                              IF TrackDr /\ AltRule = "idle" /\ ~q.bd /\ q.tk # 0
+                              THEN [t1 EXCEPT !.du = @ \cup {[id |-> q.tk, c |-> x, by |-> id]}]
+                              ELSE t1
                      /\ cq' = [cq EXCEPT !.rq = NoQ,
                                          !.fe = @ + IF q.got THEN 1 ELSE 0]
                      /\ hist' = [hist EXCEPT !.cfor = @ \/ id # q.tk]
@@ -1009,6 +1091,15 @@ CandEff(x, id, k, st) ==
 \* primary or shadow, and the request is still in the table."
 \* Literally: "Cur(t, m, id) by that conjunction."
 Cur(t, m, id) == m.on /\ id \in {m.tk, m.shk} /\ id # 0 /\ \E r \in t.rq : r.id = id
+
+\* In English: "A range end is the batch's: by ticket, as Cur; with
+\* AltEndBy = "conn", any live Batches request's end on the primary's or
+\* the alternative's connection (a reserved losing primary's included)."
+\* Literally: "CurE(t, m, id, c) by those cases."
+CurE(t, m, id, c) ==
+    IF AltEndBy = "conn"
+    THEN m.on /\ c \in {m.c, m.sh} /\ \E r \in t.rq : r.id = id /\ r.o = "B"
+    ELSE Cur(t, m, id)
 
 \* In English: "The blocks a flush applies: the count, the hashes now on
 \* the chain at this generation, and whether one was already there or is
@@ -1032,17 +1123,19 @@ Twice(a, ins) ==
 \* its end only ends it). The inserted blocks are checked: none from
 \* another batch, none from an older generation, none twice; a promotion
 \* applies the range."
-\* Literally: "Done(t, m, a, id) is the record of the new table, batch,
-\* blocks, flags and resyncs."
+\* Literally: "Done(t, m, a, id, c) is the record of the new table, batch,
+\* blocks, flags and resyncs (ae: a batch whose alternative lapsed ends on
+\* its primary with nothing applied)."
 Reserve(t, k) ==
     [t EXCEPT !.rq = {IF r.id = k THEN [r EXCEPT !.rs = TRUE, !.dl = "off"] ELSE r : r \in @}]
-Done(t, m, a, id) ==
+Done(t, m, a, id, c) ==
     IF id = m.shk /\ ~IsTarget
     THEN [t |-> Free(Ended(t, id), m.sh, "B"),
           m |-> [m EXCEPT !.sh = None, !.shk = 0, !.shu = FALSE], a |-> a,
-          fo |-> FALSE, sg |-> FALSE, rs |-> 0, du |-> FALSE, pe |-> FALSE]
+          fo |-> FALSE, sg |-> FALSE, rs |-> 0, du |-> FALSE, pe |-> FALSE,
+          ae |-> FALSE]
     ELSE LET ins == Ins(a, {m.tk, m.shk})
-             prom == id = m.shk
+             prom == IF AltEndBy = "conn" THEN c = m.sh ELSE id = m.shk
              t1 == IF prom
                    THEN Free(Free(Reserve(Ended(t, id), m.tk), m.sh, "B"), m.c, "B")
                    ELSE TearT(Ended(t, id), m)
@@ -1055,7 +1148,8 @@ Done(t, m, a, id) ==
              sg |-> \E b \in ins : b.g # a.gen,
              rs |-> IF applied THEN 0 ELSE 1,
              du |-> Twice(a, ins),
-             pe |-> prom /\ ~applied]
+             pe |-> prom /\ ~applied,
+             ae |-> ~prom /\ m.al /\ ~applied]
 
 \* In English: "Target, the pump side, one hold: reconcile; a block of the
 \* current batch goes on to Deliver with the generation as its stamp; a
@@ -1068,18 +1162,21 @@ SubPump ==
     /\ IsTarget /\ pc["sub"] = "sp" /\ hold = None
     /\ LET a0 == arg["sub"]
            r == Rec(tbl, pm, ar)
-           cur == Cur(r.t, r.m, a0.id) /\ ~a0.st
-           d == Done(r.t, r.m, r.a, a0.id)
+           cur == /\ ~a0.st
+                  /\ IF a0.k = "e" THEN CurE(r.t, r.m, a0.id, a0.c)
+                     ELSE Cur(r.t, r.m, a0.id)
+           d == Done(r.t, r.m, r.a, a0.id, a0.c)
            late == CapNote = "late"
            rsv == \E q \in r.t.rq : q.id = a0.id /\ q.rs
            h == [hist EXCEPT !.foreign = @ \/ (cur /\ d.fo),
                              !.stale = @ \/ (cur /\ d.sg),
                              !.dup = @ \/ (cur /\ a0.k = "e" /\ d.du),
                              !.promEmpty = @ \/ (cur /\ a0.k = "e" /\ d.pe),
-                             !.lateCur = @ \/ (cur /\ rsv)]
+                             !.lateCur = @ \/ (cur /\ rsv),
+                             !.altEmpty = @ \/ (cur /\ a0.k = "e" /\ d.ae)]
        IN CASE ~cur ->
-                 /\ PSet(IF rsv /\ a0.k = "e" THEN Free(Ended(r.t, a0.id), a0.c, "B")
-                         ELSE r.t, r.m, hist)
+                 /\ PSet(Drained(IF rsv /\ a0.k = "e" THEN Free(Ended(r.t, a0.id), a0.c, "B")
+                                 ELSE r.t, a0.id, a0.k), r.m, hist)
                  /\ ar' = r.a
                  /\ GoHome("sub") /\ UNCHANGED <<hold, env>>
             [] a0.k = "b" ->
@@ -1095,7 +1192,8 @@ SubPump ==
                  /\ Go("sub", "sm")
             [] OTHER ->
                  /\ tbl' = d.t /\ pm' = Bump(d.m) /\ ar' = d.a
-                 /\ hist' = [h EXCEPT !.lapsed = @ \/ Lapsed(d.t, Bump(d.m))]
+                 /\ hist' = [h EXCEPT !.lapsed = @ \/ Lapsed(d.t, Bump(d.m)),
+                                     !.altTear = @ \/ AltTear]
                  /\ env' = [env EXCEPT !.rsy = @ + d.rs]
                  /\ IF late
                     THEN /\ cap' = cap
@@ -1171,7 +1269,8 @@ SubArrived ==
 \* Literally: "SubCand: target, sub at "sq": CandEff, home."
 SubCand ==
     /\ IsTarget /\ pc["sub"] = "sq"
-    /\ CandEff(arg["sub"].c, arg["sub"].id, arg["sub"].k, arg["sub"].st)
+    /\ CandEff(Drained(tbl, arg["sub"].id, arg["sub"].k),
+               arg["sub"].c, arg["sub"].id, arg["sub"].k, arg["sub"].st)
     /\ GoHome("sub")
     /\ UNCHANGED <<hold, pm, ar, cap, srv, up, env>>
 
@@ -1183,9 +1282,9 @@ SubBase ==
     /\ ~IsTarget /\ pc["sub"] = "sr" /\ hold = None
     /\ LET a0 == arg["sub"]
            cur == Cur(tbl, pm, a0.id)
-           d == Done(tbl, pm, ar, a0.id)
+           d == Done(tbl, pm, ar, a0.id, a0.c)
        IN CASE C5(a0.c, a0.id) = "C" ->
-                 /\ CandEff(a0.c, a0.id, a0.k, FALSE)
+                 /\ CandEff(tbl, a0.c, a0.id, a0.k, FALSE)
                  /\ GoHome("sub")
                  /\ UNCHANGED <<pm, ar, cap, env>>
             [] ~cur ->
@@ -1247,7 +1346,9 @@ InHdr ==
 \* InForget(x) starts it, InForget2 finishes the target's second hold."
 PumpFg(x, t, m, a) ==
     LET t0 == [t EXCEPT !.zom = {z \in @ : z.c # x}]
-        t1 == [Drop(t0, OnConn(t0, x)) EXCEPT !.cl[x] = "N", !.zom = {z \in @ : z.c # x}]
+        t1 == [Drop(t0, OnConn(t0, x)) EXCEPT !.cl[x] = "N", !.zom = {z \in @ : z.c # x},
+                                              !.dr = {d \in @ : d.c # x},
+                                              !.du = {u \in @ : u.c # x}]
     IN CASE m.on /\ m.c = x ->
               [t |-> TearT(t1, m), m |-> TearM(m, TRUE), a |-> [a EXCEPT !.held = {}]]
          [] m.on /\ m.sh = x ->
@@ -1834,6 +1935,14 @@ ReservedShape ==
     \A r \in tbl.rq : r.rs =>
         /\ r.o = "B" /\ r.bd /\ tbl.cl[r.c] = "B"
         /\ ~(pm.on /\ r.id \in {pm.tk, pm.shk})
+
+\* In English: "AltLapseKeepsBatch (35.30 #3): a candidate claiming the
+\* alternative's connection never tears the batch down (reconcile tears
+\* down only for the primary's claim), and a batch whose alternative was
+\* dropped that way completes on its primary with its range applied."
+\* Literally: "AltLapseKeepsBatch: hist.altTear and hist.altEmpty are
+\* FALSE."
+AltLapseKeepsBatch == ~hist.altTear /\ ~hist.altEmpty
 
 \* In English: "CandBegins: a candidate that has claimed its connection
 \* eventually begins its request (with nothing closing, recycling or
