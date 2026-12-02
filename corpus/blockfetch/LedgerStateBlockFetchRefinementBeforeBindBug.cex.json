@@ -3,7 +3,7 @@
  "divergeAt": 2,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetchRefinement",
- "specHash": "8c94657fb9e87146c77e49fcd9b2653d8767954700a3ca3ec35226349940563c",
+ "specHash": "6c32eb851c355afc3b34e16ddc830b4fdeb4e8a3df762d47e9d47656e9af90a8",
  "steps": [
   {
    "action": {
@@ -43,6 +43,7 @@
      "cont": false,
      "ends": 0,
      "g": 0,
+     "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
@@ -55,7 +56,8 @@
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0
+     "tk": 0,
+     "vf": []
     },
     "cap": {
      "bc": false,
@@ -94,6 +96,10 @@
      "rcq": [],
      "rng": 0,
      "rsy": 0,
+     "seen": {
+      "c1": 0,
+      "c2": 0
+     },
      "stuck": "none",
      "tmc": false,
      "wake": false
@@ -104,18 +110,26 @@
      "sub": [],
      "tm": []
     },
+    "gg": {
+     "n": 0,
+     "s": "none",
+     "v": 0
+    },
     "hist": {
      "altBusy": false,
      "altDrain": false,
      "altEmpty": false,
      "altMis": false,
+     "altShort": false,
      "altTear": false,
      "beginSealed": false,
      "candRcy": false,
      "candRet": false,
      "cfor": false,
      "dup": false,
+     "foreign": false,
      "freed": false,
+     "gOld": false,
      "insOrder": false,
      "instClosed": false,
      "instLate": false,
@@ -127,6 +141,7 @@
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
+     "reVer": false,
      "refetch": false,
      "relCur": false,
      "staleIns": false,
@@ -173,14 +188,22 @@
    "action": {
     "by": "in",
     "input": "Headers",
-    "range": 1
+    "range": 1,
+    "seen": {
+     "c1": 2,
+     "c2": 2
+    }
    },
    "i": 1,
    "state": {
     "act": {
      "by": "in",
      "input": "Headers",
-     "range": 1
+     "range": 1,
+     "seen": {
+      "c1": 2,
+      "c2": 2
+     }
     },
     "arg": {
      "fw": {
@@ -211,6 +234,7 @@
      "cont": false,
      "ends": 0,
      "g": 0,
+     "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
@@ -223,7 +247,8 @@
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0
+     "tk": 0,
+     "vf": []
     },
     "cap": {
      "bc": false,
@@ -262,6 +287,10 @@
      "rcq": [],
      "rng": 1,
      "rsy": 0,
+     "seen": {
+      "c1": 2,
+      "c2": 2
+     },
      "stuck": "none",
      "tmc": false,
      "wake": false
@@ -272,18 +301,26 @@
      "sub": [],
      "tm": []
     },
+    "gg": {
+     "n": 0,
+     "s": "none",
+     "v": 0
+    },
     "hist": {
      "altBusy": false,
      "altDrain": false,
      "altEmpty": false,
      "altMis": false,
+     "altShort": false,
      "altTear": false,
      "beginSealed": false,
      "candRcy": false,
      "candRet": false,
      "cfor": false,
      "dup": false,
+     "foreign": false,
      "freed": false,
+     "gOld": false,
      "insOrder": false,
      "instClosed": false,
      "instLate": false,
@@ -295,6 +332,7 @@
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
+     "reVer": false,
      "refetch": false,
      "relCur": false,
      "staleIns": false,
@@ -381,6 +419,7 @@
      "cont": false,
      "ends": 0,
      "g": 0,
+     "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
@@ -393,7 +432,8 @@
      "sh": "c2",
      "shk": 2,
      "sq": 0,
-     "tk": 1
+     "tk": 1,
+     "vf": []
     },
     "cap": {
      "bc": false,
@@ -432,6 +472,10 @@
      "rcq": [],
      "rng": 1,
      "rsy": 0,
+     "seen": {
+      "c1": 2,
+      "c2": 2
+     },
      "stuck": "none",
      "tmc": false,
      "wake": false
@@ -443,6 +487,11 @@
        "bl": [],
        "c": "c1",
        "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
        "h": 1,
        "k": "SendRange",
        "rd": {
@@ -457,6 +506,11 @@
        "bl": [],
        "c": "c2",
        "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
        "h": 1,
        "k": "SendRange",
        "rd": {
@@ -471,6 +525,11 @@
        "bl": [],
        "c": "none",
        "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
        "h": 0,
        "k": "PublishCapacity",
        "rd": {
@@ -485,18 +544,26 @@
      "sub": [],
      "tm": []
     },
+    "gg": {
+     "n": 0,
+     "s": "none",
+     "v": 0
+    },
     "hist": {
      "altBusy": false,
      "altDrain": false,
      "altEmpty": false,
      "altMis": false,
+     "altShort": false,
      "altTear": false,
      "beginSealed": false,
      "candRcy": false,
      "candRet": false,
      "cfor": false,
      "dup": false,
+     "foreign": false,
      "freed": false,
+     "gOld": false,
      "insOrder": false,
      "instClosed": false,
      "instLate": false,
@@ -508,6 +575,7 @@
      "promEmpty": false,
      "rbClose": false,
      "rbDrop": false,
+     "reVer": false,
      "refetch": false,
      "relCur": false,
      "staleIns": false,
