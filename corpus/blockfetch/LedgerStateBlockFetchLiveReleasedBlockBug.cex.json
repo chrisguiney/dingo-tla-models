@@ -3,7 +3,7 @@
  "divergeAt": 27,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetch",
- "specHash": "7cfe6cc2e514392b2c9802f6b3b262f4989a7ba7bccda22c0d287dd48a551546",
+ "specHash": "63b45e7061e830d5cbd54fca4cc1c5a51f8d1cb310b1a7cb50492c6c76ebcaff",
  "steps": [
   {
    "action": {
@@ -46,15 +46,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 0,
      "sealed": false,
@@ -105,8 +110,9 @@
       "c1": 0,
       "c2": 0
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -140,6 +146,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -151,7 +159,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -225,7 +234,7 @@
       "e": 0
      },
      "in": {
-      "c": "c2",
+      "c": "c1",
       "ck": false,
       "e": 0
      },
@@ -245,15 +254,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -304,8 +318,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -339,6 +354,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -350,7 +367,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -395,7 +413,7 @@
    "action": {
     "alt": "none",
     "by": "in",
-    "conn": "c2",
+    "conn": "c1",
     "input": "Fetch"
    },
    "i": 2,
@@ -403,7 +421,7 @@
     "act": {
      "alt": "none",
      "by": "in",
-     "conn": "c2",
+     "conn": "c1",
      "input": "Fetch"
     },
     "arg": {
@@ -435,18 +453,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c2",
+     "c": "c1",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -497,8 +520,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -507,7 +531,7 @@
      "in": [
       {
        "bl": [],
-       "c": "c2",
+       "c": "c1",
        "g": 0,
        "gd": {
         "n": 0,
@@ -571,6 +595,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -582,7 +608,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -597,8 +624,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "B"
+      "c1": "B",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -606,7 +633,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c2",
+       "c": "c1",
        "id": 1,
        "o": "B",
        "rs": false
@@ -634,7 +661,7 @@
   {
    "action": {
     "by": "in",
-    "conn": "c2",
+    "conn": "c1",
     "ends": 0,
     "h": 1,
     "id": 1,
@@ -647,7 +674,7 @@
    "state": {
     "act": {
      "by": "in",
-     "conn": "c2",
+     "conn": "c1",
      "ends": 0,
      "h": 1,
      "id": 1,
@@ -685,18 +712,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c2",
+     "c": "c1",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -747,8 +779,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -802,6 +835,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -813,7 +848,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -828,8 +864,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "B"
+      "c1": "B",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -837,7 +873,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c2",
+       "c": "c1",
        "id": 1,
        "o": "B",
        "rs": false
@@ -846,8 +882,7 @@
      "rel": []
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -860,13 +895,15 @@
        "k": "e",
        "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
      "fw": [],
      "in": [
       {
+       "er": false,
        "g": 0,
        "h": 0,
        "k": "Bound",
@@ -938,18 +975,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c2",
+     "c": "c1",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -1000,8 +1042,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -1035,6 +1078,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -1046,7 +1091,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -1061,8 +1107,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "B"
+      "c1": "B",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -1070,7 +1116,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c2",
+       "c": "c1",
        "id": 1,
        "o": "B",
        "rs": false
@@ -1079,8 +1125,7 @@
      "rel": []
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -1093,13 +1138,15 @@
        "k": "e",
        "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
      "fw": [],
      "in": [
       {
+       "er": false,
        "g": 0,
        "h": 0,
        "k": "Bound",
@@ -1161,18 +1208,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c2",
+     "c": "c1",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -1223,8 +1275,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -1258,6 +1311,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -1269,7 +1324,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -1284,8 +1340,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "B"
+      "c1": "B",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -1293,7 +1349,7 @@
      "out": [
       {
        "bd": true,
-       "c": "c2",
+       "c": "c1",
        "id": 1,
        "o": "B",
        "rs": false
@@ -1302,8 +1358,7 @@
      "rel": []
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -1316,7 +1371,8 @@
        "k": "e",
        "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -1378,15 +1434,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -1437,8 +1498,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -1492,6 +1554,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -1503,7 +1567,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -1533,8 +1598,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -1547,7 +1611,8 @@
        "k": "e",
        "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -1565,14 +1630,14 @@
   {
    "action": {
     "by": "in",
-    "conn": "c2",
+    "conn": "c1",
     "input": "Request"
    },
    "i": 7,
    "state": {
     "act": {
      "by": "in",
-     "conn": "c2",
+     "conn": "c1",
      "input": "Request"
     },
     "arg": {
@@ -1607,15 +1672,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -1637,7 +1707,7 @@
      "fe": 0,
      "rq": {
       "bd": false,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": false,
       "ph": "bg",
@@ -1666,8 +1736,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -1676,7 +1747,7 @@
      "in": [
       {
        "bl": [],
-       "c": "c2",
+       "c": "c1",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1741,6 +1812,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -1752,7 +1825,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -1767,8 +1841,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -1776,7 +1850,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -1790,8 +1864,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -1804,7 +1877,8 @@
        "k": "e",
        "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -1822,7 +1896,7 @@
   {
    "action": {
     "by": "in",
-    "conn": "c2",
+    "conn": "c1",
     "ends": 0,
     "h": 0,
     "id": 2,
@@ -1835,7 +1909,7 @@
    "state": {
     "act": {
      "by": "in",
-     "conn": "c2",
+     "conn": "c1",
      "ends": 0,
      "h": 0,
      "id": 2,
@@ -1876,15 +1950,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -1906,7 +1985,7 @@
      "fe": 0,
      "rq": {
       "bd": false,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": false,
       "ph": "bg",
@@ -1935,8 +2014,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -1990,6 +2070,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -2001,7 +2083,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -2016,8 +2099,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -2025,7 +2108,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -2039,8 +2122,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -2065,13 +2147,15 @@
        "k": "e",
        "s": "C"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
      "fw": [],
      "in": [
       {
+       "er": false,
        "g": 0,
        "h": 0,
        "k": "Bound",
@@ -2136,15 +2220,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -2166,7 +2255,7 @@
      "fe": 0,
      "rq": {
       "bd": true,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": false,
       "ph": "bg",
@@ -2195,8 +2284,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -2250,6 +2340,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -2261,7 +2353,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -2276,8 +2369,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -2285,7 +2378,7 @@
      "out": [
       {
        "bd": true,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -2299,8 +2392,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -2325,7 +2417,8 @@
        "k": "e",
        "s": "C"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -2343,7 +2436,7 @@
   {
    "action": {
     "by": "sub",
-    "conn": "c2",
+    "conn": "c1",
     "h": 1,
     "id": 1,
     "input": "Received"
@@ -2352,7 +2445,7 @@
    "state": {
     "act": {
      "by": "sub",
-     "conn": "c2",
+     "conn": "c1",
      "h": 1,
      "id": 1,
      "input": "Received"
@@ -2389,15 +2482,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -2419,7 +2517,7 @@
      "fe": 0,
      "rq": {
       "bd": true,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": false,
       "ph": "bg",
@@ -2448,8 +2546,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -2503,6 +2602,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -2514,7 +2615,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -2529,8 +2631,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -2538,7 +2640,7 @@
      "out": [
       {
        "bd": true,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -2552,8 +2654,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
        "id": 1,
@@ -2572,7 +2673,8 @@
        "k": "e",
        "s": "C"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -2590,7 +2692,7 @@
   {
    "action": {
     "by": "sub",
-    "conn": "c2",
+    "conn": "c1",
     "h": 1,
     "id": 1,
     "input": "RangeEnd"
@@ -2599,7 +2701,7 @@
    "state": {
     "act": {
      "by": "sub",
-     "conn": "c2",
+     "conn": "c1",
      "h": 1,
      "id": 1,
      "input": "RangeEnd"
@@ -2636,15 +2738,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -2666,7 +2773,7 @@
      "fe": 0,
      "rq": {
       "bd": true,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": false,
       "ph": "bg",
@@ -2695,8 +2802,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -2750,6 +2858,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -2761,7 +2871,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -2776,8 +2887,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -2785,7 +2896,7 @@
      "out": [
       {
        "bd": true,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -2799,8 +2910,7 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 0,
        "id": 2,
@@ -2813,7 +2923,8 @@
        "k": "e",
        "s": "C"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -2831,7 +2942,7 @@
   {
    "action": {
     "by": "sub",
-    "conn": "c2",
+    "conn": "c1",
     "h": 0,
     "id": 2,
     "input": "Received"
@@ -2840,7 +2951,7 @@
    "state": {
     "act": {
      "by": "sub",
-     "conn": "c2",
+     "conn": "c1",
      "h": 0,
      "id": 2,
      "input": "Received"
@@ -2877,15 +2988,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -2907,7 +3023,7 @@
      "fe": 0,
      "rq": {
       "bd": true,
-      "c": "c2",
+      "c": "c1",
       "dl": "on",
       "got": true,
       "ph": "bg",
@@ -2936,8 +3052,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -2991,6 +3108,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -3002,7 +3121,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -3017,8 +3137,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
-      "c2": "C"
+      "c1": "C",
+      "c2": "N"
      },
      "dr": [],
      "du": [],
@@ -3026,7 +3146,7 @@
      "out": [
       {
        "bd": true,
-       "c": "c2",
+       "c": "c1",
        "id": 2,
        "o": "C",
        "rs": false
@@ -3040,15 +3160,15 @@
      ]
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 0,
        "id": 2,
        "k": "e",
        "s": "C"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fk": [],
@@ -3066,7 +3186,7 @@
   {
    "action": {
     "by": "sub",
-    "conn": "c2",
+    "conn": "c1",
     "h": 0,
     "id": 2,
     "input": "RangeEnd"
@@ -3075,7 +3195,7 @@
    "state": {
     "act": {
      "by": "sub",
-     "conn": "c2",
+     "conn": "c1",
      "h": 0,
      "id": 2,
      "input": "RangeEnd"
@@ -3112,15 +3232,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -3171,8 +3296,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -3246,6 +3372,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -3257,7 +3385,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -3360,15 +3489,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -3419,8 +3553,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -3474,6 +3609,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -3485,7 +3622,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -3588,15 +3726,20 @@
      "c": "none",
      "closed": false,
      "cont": true,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -3647,8 +3790,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": true
     },
     "fx": {
@@ -3682,6 +3826,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -3693,7 +3839,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -3743,7 +3890,7 @@
    "action": {
     "alt": "none",
     "by": "fw",
-    "conn": "c1",
+    "conn": "c2",
     "input": "Continue"
    },
    "i": 16,
@@ -3751,7 +3898,7 @@
     "act": {
      "alt": "none",
      "by": "fw",
-     "conn": "c1",
+     "conn": "c2",
      "input": "Continue"
     },
     "arg": {
@@ -3783,18 +3930,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c1",
+     "c": "c2",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -3845,8 +3997,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -3854,7 +4007,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3900,6 +4053,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -3911,7 +4066,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -3926,8 +4082,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "B",
-      "c2": "N"
+      "c1": "N",
+      "c2": "B"
      },
      "dr": [],
      "du": [],
@@ -3935,7 +4091,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c1",
+       "c": "c2",
        "id": 3,
        "o": "B",
        "rs": false
@@ -4005,18 +4161,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c1",
+     "c": "c2",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -4067,8 +4228,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -4076,7 +4238,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -4122,6 +4284,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -4133,7 +4297,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "ia",
@@ -4148,8 +4313,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "B",
-      "c2": "N"
+      "c1": "N",
+      "c2": "B"
      },
      "dr": [],
      "du": [],
@@ -4157,7 +4322,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c1",
+       "c": "c2",
        "id": 3,
        "o": "B",
        "rs": false
@@ -4229,18 +4394,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c1",
+     "c": "c2",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -4291,8 +4461,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -4300,7 +4471,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -4346,6 +4517,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -4357,7 +4530,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "ir",
@@ -4372,8 +4546,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "B",
-      "c2": "N"
+      "c1": "N",
+      "c2": "B"
      },
      "dr": [],
      "du": [],
@@ -4381,7 +4555,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c1",
+       "c": "c2",
        "id": 3,
        "o": "B",
        "rs": false
@@ -4453,18 +4627,23 @@
     },
     "bt": {
      "al": false,
-     "c": "c1",
+     "c": "c2",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 0,
+     "fl": 0,
      "g": 0,
      "gv": 0,
      "held": [],
      "hq": 1,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": true,
      "orph": [],
      "pdl": "on",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -4515,8 +4694,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -4524,7 +4704,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -4570,6 +4750,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -4581,7 +4763,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "rs",
@@ -4596,8 +4779,8 @@
     },
     "rq": {
      "cl": {
-      "c1": "B",
-      "c2": "N"
+      "c1": "N",
+      "c2": "B"
      },
      "dr": [],
      "du": [],
@@ -4605,7 +4788,7 @@
      "out": [
       {
        "bd": false,
-       "c": "c1",
+       "c": "c2",
        "id": 3,
        "o": "B",
        "rs": false
@@ -4680,15 +4863,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -4739,8 +4927,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -4768,7 +4957,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -4814,6 +5003,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -4825,7 +5016,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "it",
@@ -4928,15 +5120,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -4987,8 +5184,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -4996,7 +5194,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -5042,6 +5240,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -5053,7 +5253,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "it",
@@ -5144,15 +5345,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 1,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -5203,8 +5409,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -5238,7 +5445,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -5284,6 +5491,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -5295,7 +5504,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -5398,15 +5608,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 1,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -5457,8 +5672,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -5466,7 +5682,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -5512,6 +5728,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -5523,7 +5741,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -5559,6 +5778,7 @@
     "todo": {
      "fk": [
       {
+       "er": false,
        "g": 0,
        "h": 0,
        "k": "Inserted",
@@ -5623,15 +5843,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -5682,8 +5907,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -5691,7 +5917,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -5737,6 +5963,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -5748,7 +5976,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -5837,15 +6066,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -5896,8 +6130,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -5905,7 +6140,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -5951,6 +6186,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -5962,7 +6199,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "sl",
@@ -6051,15 +6289,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -6110,8 +6353,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -6119,7 +6363,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -6165,6 +6409,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -6176,7 +6422,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "loop",
@@ -6265,15 +6512,20 @@
      "c": "none",
      "closed": false,
      "cont": false,
+     "cp": 0,
      "ends": 1,
+     "fl": 0,
      "g": 1,
      "gv": 0,
      "held": [],
      "hq": 0,
      "ins": 0,
+     "lk": 0,
+     "nt": [],
      "on": false,
      "orph": [],
      "pdl": "off",
+     "pf": false,
      "rdy": [],
      "rg": 1,
      "sealed": false,
@@ -6324,8 +6576,9 @@
       "c1": 2,
       "c2": 2
      },
-     "stuck": "c1",
+     "stuck": "c2",
      "tmc": false,
+     "vfl": 0,
      "wake": false
     },
     "fx": {
@@ -6333,7 +6586,7 @@
      "fw": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -6379,6 +6632,8 @@
      "instClosed": false,
      "instLate": false,
      "lateCur": false,
+     "lend": false,
+     "lendNR": false,
      "lost": false,
      "misroute": false,
      "older": false,
@@ -6390,7 +6645,8 @@
      "refetch": false,
      "relCur": false,
      "staleIns": false,
-     "staleRp": false
+     "staleRp": false,
+     "vlost": false
     },
     "pc": {
      "fk": "sl",
