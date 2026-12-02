@@ -69,7 +69,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS
     Conns,          \* connections, interchangeable (SYMMETRY)
     Rank,           \* "rank" (35.15 #1); "idle", "symmetric": mutations
-    Shadow,         \* the primary's bind may begin an alternative
+    Alternative,    \* the primary's bind may begin an alternative
     AltRule,        \* "idle" (35.31 #1); "released", "narrow", "claim": mutations
     AltDedupe,      \* "batch" (35.30 #2); "buffer", "none": mutations
     AltLapse,       \* "alt" (35.31 #2); "altdrop", "batch": mutations
@@ -271,7 +271,7 @@ Idle(t, x) == OnConn(t, x) = {}
 
 \* In English: "The machine tracks released and early-ended requests until
 \* they drain only where the alternative's idle rule reads it (35.31 #1)."
-TrackDr == Shadow /\ AltRule \in {"idle", "released"}
+TrackDr == Alternative /\ AltRule \in {"idle", "released"}
 
 \* In English: "Release R ahead of their terminal events (Drop): a bound
 \* one's ID is remembered as released; with TrackDr each stays undrained
@@ -710,7 +710,7 @@ StepBound(p, r) ==
         live == bt.on /\ bt.tk = tk /\ bt.sh = None
         Ys == AltYs(t1, bt.c, bt.rg)
         a == [input |-> "Bound", by |-> p, id |-> tk, alt |-> None]
-    IN IF Shadow /\ AltAfterBind /\ live /\ Ys # {}
+    IN IF Alternative /\ AltAfterBind /\ live /\ Ys # {}
        THEN \E y \in Ys :
               LET b == BeginAlt(t1, m0, y) IN
               Out(p, b.t, b.m, q1, b.e,
@@ -842,7 +842,7 @@ Fetch(p, x, live, a) ==
                                  !.lost = @ \/ (cd.rq # NoQ /\ cd.rq.c = x /\ rq.cl[x] = "C"),
                                  !.refetch = @ \/ bt.rg \in Fetched]
                Ys == AltYs(b.t, x, bt.rg)
-           IN IF Shadow /\ ~AltAfterBind /\ Ys # {}
+           IN IF Alternative /\ ~AltAfterBind /\ Ys # {}
               THEN \E y \in Ys :
                      LET c == BeginAlt(b.t, b.m, y) IN
                      Out(p, c.t, c.m, cd, b.e \o c.e,

@@ -3,7 +3,7 @@
  "divergeAt": 14,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetch",
- "specHash": "63b45e7061e830d5cbd54fca4cc1c5a51f8d1cb310b1a7cb50492c6c76ebcaff",
+ "specHash": "a38efcb2618c200a6b866433a6bf0c53ac600db953e9214ed8da4ae190871f8d",
  "steps": [
   {
    "action": {
@@ -891,28 +891,20 @@
   },
   {
    "action": {
-    "by": "in",
-    "conn": "none",
-    "ends": 0,
-    "h": 0,
-    "id": 0,
-    "idle": false,
-    "perform": "PublishCapacity",
-    "seq": 0,
-    "stamp": 0
+    "by": "sub",
+    "conn": "c1",
+    "h": 1,
+    "id": 1,
+    "input": "Received"
    },
    "i": 4,
    "state": {
     "act": {
-     "by": "in",
-     "conn": "none",
-     "ends": 0,
-     "h": 0,
-     "id": 0,
-     "idle": false,
-     "perform": "PublishCapacity",
-     "seq": 0,
-     "stamp": 0
+     "by": "sub",
+     "conn": "c1",
+     "h": 1,
+     "id": 1,
+     "input": "Received"
     },
     "arg": {
      "fw": {
@@ -962,13 +954,19 @@
      "shk": 0,
      "sq": 0,
      "tk": 1,
-     "vf": []
+     "vf": [
+      {
+       "ag": 0,
+       "h": 1,
+       "tk": 1
+      }
+     ]
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": false
+      "i": true
      }
     },
     "cd": {
@@ -1012,8 +1010,48 @@
     },
     "fx": {
      "fw": [],
-     "in": [],
-     "sub": [],
+     "in": [
+      {
+       "bl": [],
+       "c": "none",
+       "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
+       "h": 0,
+       "k": "PublishCapacity",
+       "rd": {
+        "e": 0,
+        "i": false
+       },
+       "s": "",
+       "sq": 0,
+       "tk": 0
+      }
+     ],
+     "sub": [
+      {
+       "bl": [],
+       "c": "c1",
+       "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
+       "h": 1,
+       "k": "Verify",
+       "rd": {
+        "e": 0,
+        "i": true
+       },
+       "s": "",
+       "sq": 0,
+       "tk": 1
+      }
+     ],
      "tm": []
     },
     "gg": {
@@ -1090,12 +1128,6 @@
       {
        "h": 1,
        "id": 1,
-       "k": "b",
-       "s": "B"
-      },
-      {
-       "h": 1,
-       "id": 1,
        "k": "e",
        "s": "B"
       }
@@ -1126,18 +1158,28 @@
   },
   {
    "action": {
-    "alt": "c2",
     "by": "in",
-    "id": 1,
-    "input": "Bound"
+    "conn": "none",
+    "ends": 0,
+    "h": 0,
+    "id": 0,
+    "idle": false,
+    "perform": "PublishCapacity",
+    "seq": 0,
+    "stamp": 0
    },
    "i": 5,
    "state": {
     "act": {
-     "alt": "c2",
      "by": "in",
-     "id": 1,
-     "input": "Bound"
+     "conn": "none",
+     "ends": 0,
+     "h": 0,
+     "id": 0,
+     "idle": false,
+     "perform": "PublishCapacity",
+     "seq": 0,
+     "stamp": 0
     },
     "arg": {
      "fw": {
@@ -1183,11 +1225,17 @@
      "rdy": [],
      "rg": 1,
      "sealed": false,
-     "sh": "c2",
-     "shk": 2,
+     "sh": "none",
+     "shk": 0,
      "sq": 0,
      "tk": 1,
-     "vf": []
+     "vf": [
+      {
+       "ag": 0,
+       "h": 1,
+       "tk": 1
+      }
+     ]
     },
     "cap": {
      "bc": false,
@@ -1237,10 +1285,11 @@
     },
     "fx": {
      "fw": [],
-     "in": [
+     "in": [],
+     "sub": [
       {
        "bl": [],
-       "c": "c2",
+       "c": "c1",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1248,17 +1297,16 @@
        },
        "gv": 0,
        "h": 1,
-       "k": "SendRange",
+       "k": "Verify",
        "rd": {
         "e": 0,
         "i": true
        },
-       "s": "A",
+       "s": "",
        "sq": 0,
-       "tk": 2
+       "tk": 1
       }
      ],
-     "sub": [],
      "tm": []
     },
     "gg": {
@@ -1314,21 +1362,14 @@
     "rq": {
      "cl": {
       "c1": "B",
-      "c2": "B"
+      "c2": "N"
      },
      "dr": [],
      "du": [],
-     "nx": 2,
+     "nx": 1,
      "out": [
       {
        "bd": false,
-       "c": "c2",
-       "id": 2,
-       "o": "B",
-       "rs": false
-      },
-      {
-       "bd": true,
        "c": "c1",
        "id": 1,
        "o": "B",
@@ -1342,12 +1383,6 @@
       {
        "h": 1,
        "id": 1,
-       "k": "b",
-       "s": "B"
-      },
-      {
-       "h": 1,
-       "id": 1,
        "k": "e",
        "s": "B"
       }
@@ -1356,7 +1391,17 @@
     },
     "todo": {
      "fw": [],
-     "in": [],
+     "in": [
+      {
+       "er": false,
+       "g": 0,
+       "h": 0,
+       "k": "Bound",
+       "s": "B",
+       "sq": 0,
+       "tk": 1
+      }
+     ],
      "sub": [],
      "tm": []
     },
@@ -1368,20 +1413,18 @@
   },
   {
    "action": {
-    "by": "sub",
-    "conn": "c1",
-    "h": 1,
+    "alt": "c2",
+    "by": "in",
     "id": 1,
-    "input": "Received"
+    "input": "Bound"
    },
    "i": 6,
    "state": {
     "act": {
-     "by": "sub",
-     "conn": "c1",
-     "h": 1,
+     "alt": "c2",
+     "by": "in",
      "id": 1,
-     "input": "Received"
+     "input": "Bound"
     },
     "arg": {
      "fw": {
@@ -3194,18 +3237,18 @@
   {
    "action": {
     "by": "sub",
-    "conn": "c1",
+    "conn": "c2",
     "h": 1,
-    "id": 1,
+    "id": 2,
     "input": "RangeEnd"
    },
    "i": 13,
    "state": {
     "act": {
      "by": "sub",
-     "conn": "c1",
+     "conn": "c2",
      "h": 1,
-     "id": 1,
+     "id": 2,
      "input": "RangeEnd"
     },
     "arg": {
@@ -3246,13 +3289,7 @@
      "lk": 0,
      "nt": [],
      "on": false,
-     "orph": [
-      {
-       "c": "c2",
-       "dl": "on",
-       "id": 2
-      }
-     ],
+     "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
@@ -3346,7 +3383,7 @@
       },
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3437,36 +3474,33 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
+      "c1": "B",
       "c2": "N"
      },
-     "dr": [
-      {
-       "c": "c2",
-       "id": 2
-      }
-     ],
-     "du": [
-      {
-       "by": 0,
-       "c": "c2",
-       "id": 2
-      }
-     ],
+     "dr": [],
+     "du": [],
      "nx": 2,
-     "out": [],
+     "out": [
+      {
+       "bd": true,
+       "c": "c1",
+       "id": 1,
+       "o": "B",
+       "rs": true
+      }
+     ],
      "rel": []
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
-       "id": 2,
+       "id": 1,
        "k": "e",
-       "s": "A"
+       "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fw": [],
@@ -3553,13 +3587,7 @@
      "lk": 0,
      "nt": [],
      "on": false,
-     "orph": [
-      {
-       "c": "c2",
-       "dl": "on",
-       "id": 2
-      }
-     ],
+     "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
@@ -3628,7 +3656,7 @@
      "sub": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3719,36 +3747,33 @@
     },
     "rq": {
      "cl": {
-      "c1": "N",
+      "c1": "B",
       "c2": "N"
      },
-     "dr": [
-      {
-       "c": "c2",
-       "id": 2
-      }
-     ],
-     "du": [
-      {
-       "by": 0,
-       "c": "c2",
-       "id": 2
-      }
-     ],
+     "dr": [],
+     "du": [],
      "nx": 2,
-     "out": [],
+     "out": [
+      {
+       "bd": true,
+       "c": "c1",
+       "id": 1,
+       "o": "B",
+       "rs": true
+      }
+     ],
      "rel": []
     },
     "srv": {
-     "c1": [],
-     "c2": [
+     "c1": [
       {
        "h": 1,
-       "id": 2,
+       "id": 1,
        "k": "e",
-       "s": "A"
+       "s": "B"
       }
-     ]
+     ],
+     "c2": []
     },
     "todo": {
      "fw": [],

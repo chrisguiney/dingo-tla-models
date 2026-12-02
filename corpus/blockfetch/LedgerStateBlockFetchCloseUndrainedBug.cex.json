@@ -1,9 +1,9 @@
 {
  "config": "LedgerStateBlockFetchCloseUndrainedBug.cfg",
- "divergeAt": 15,
+ "divergeAt": 17,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetch",
- "specHash": "63b45e7061e830d5cbd54fca4cc1c5a51f8d1cb310b1a7cb50492c6c76ebcaff",
+ "specHash": "a38efcb2618c200a6b866433a6bf0c53ac600db953e9214ed8da4ae190871f8d",
  "steps": [
   {
    "action": {
@@ -418,15 +418,23 @@
   {
    "action": {
     "by": "in",
-    "conn": "c1",
-    "input": "Request"
+    "input": "Headers",
+    "range": 1,
+    "seen": {
+     "c1": 1,
+     "c2": 2
+    }
    },
    "i": 2,
    "state": {
     "act": {
      "by": "in",
-     "conn": "c1",
-     "input": "Request"
+     "input": "Headers",
+     "range": 1,
+     "seen": {
+      "c1": 1,
+      "c2": 2
+     }
     },
     "arg": {
      "cl": {
@@ -445,7 +453,7 @@
       "e": 0
      },
      "in": {
-      "c": "none",
+      "c": "c2",
       "ck": false,
       "e": 0
      },
@@ -471,7 +479,7 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
@@ -480,7 +488,7 @@
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": false,
      "sh": "none",
      "shk": 0,
@@ -500,11 +508,11 @@
      "fe": 0,
      "rq": {
       "bd": false,
-      "c": "c1",
-      "dl": "on",
+      "c": "none",
+      "dl": "off",
       "got": false,
-      "ph": "bg",
-      "tk": 1
+      "ph": "none",
+      "tk": 0
      }
     },
     "ch": {
@@ -514,7 +522,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 0,
      "fg": [],
      "fkc": false,
@@ -523,11 +531,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -538,27 +546,7 @@
      "cl": [],
      "fk": [],
      "fw": [],
-     "in": [
-      {
-       "bl": [],
-       "c": "c1",
-       "g": 0,
-       "gd": {
-        "n": 0,
-        "s": "none"
-       },
-       "gv": 0,
-       "h": 0,
-       "k": "SendRange",
-       "rd": {
-        "e": 0,
-        "i": true
-       },
-       "s": "C",
-       "sq": 0,
-       "tk": 1
-      }
-     ],
+     "in": [],
      "sub": [],
      "tm": []
     },
@@ -606,7 +594,7 @@
      "cl": "k1",
      "fk": "loop",
      "fw": "loop",
-     "in": "idle",
+     "in": "fa",
      "sub": "idle",
      "tm": "loop"
     },
@@ -616,21 +604,13 @@
     },
     "rq": {
      "cl": {
-      "c1": "C",
+      "c1": "N",
       "c2": "N"
      },
      "dr": [],
      "du": [],
-     "nx": 1,
-     "out": [
-      {
-       "bd": false,
-       "c": "c1",
-       "id": 1,
-       "o": "C",
-       "rs": false
-      }
-     ],
+     "nx": 0,
+     "out": [],
      "rel": []
     },
     "srv": {
@@ -653,18 +633,18 @@
   },
   {
    "action": {
-    "by": "tm",
-    "id": 1,
-    "input": "Expire",
-    "which": "C"
+    "alt": "none",
+    "by": "in",
+    "conn": "c2",
+    "input": "Fetch"
    },
    "i": 3,
    "state": {
     "act": {
-     "by": "tm",
-     "id": 1,
-     "input": "Expire",
-     "which": "C"
+     "alt": "none",
+     "by": "in",
+     "conn": "c2",
+     "input": "Fetch"
     },
     "arg": {
      "cl": {
@@ -700,7 +680,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -709,21 +689,21 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
-     "pdl": "off",
+     "pdl": "on",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": false,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
@@ -752,8 +732,8 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
-     "due": 1,
+     "cand": 0,
+     "due": 0,
      "fg": [],
      "fkc": false,
      "frk": false,
@@ -761,11 +741,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -779,29 +759,26 @@
      "in": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
         "s": "none"
        },
        "gv": 0,
-       "h": 0,
+       "h": 1,
        "k": "SendRange",
        "rd": {
         "e": 0,
         "i": true
        },
-       "s": "C",
+       "s": "B",
        "sq": 0,
        "tk": 1
-      }
-     ],
-     "sub": [],
-     "tm": [
+      },
       {
        "bl": [],
-       "c": "c1",
+       "c": "none",
        "g": 0,
        "gd": {
         "n": 0,
@@ -809,16 +786,18 @@
        },
        "gv": 0,
        "h": 0,
-       "k": "RecycleConn",
+       "k": "PublishCapacity",
        "rd": {
         "e": 0,
-        "i": true
+        "i": false
        },
        "s": "",
        "sq": 0,
        "tk": 0
       }
-     ]
+     ],
+     "sub": [],
+     "tm": []
     },
     "gg": {
      "n": 0,
@@ -875,23 +854,20 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
-     "du": [
-      {
-       "by": 0,
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
+     "du": [],
      "nx": 1,
-     "out": [],
+     "out": [
+      {
+       "bd": false,
+       "c": "c2",
+       "id": 1,
+       "o": "B",
+       "rs": false
+      }
+     ],
      "rel": []
     },
     "srv": {
@@ -957,7 +933,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -966,21 +942,21 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
-     "pdl": "off",
+     "pdl": "on",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
@@ -1009,8 +985,8 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
-     "due": 1,
+     "cand": 0,
+     "due": 0,
      "fg": [],
      "fkc": false,
      "frk": false,
@@ -1018,11 +994,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -1036,29 +1012,26 @@
      "in": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
         "s": "none"
        },
        "gv": 0,
-       "h": 0,
+       "h": 1,
        "k": "SendRange",
        "rd": {
         "e": 0,
         "i": true
        },
-       "s": "C",
+       "s": "B",
        "sq": 0,
        "tk": 1
-      }
-     ],
-     "sub": [],
-     "tm": [
+      },
       {
        "bl": [],
-       "c": "c1",
+       "c": "none",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1066,16 +1039,18 @@
        },
        "gv": 0,
        "h": 0,
-       "k": "RecycleConn",
+       "k": "PublishCapacity",
        "rd": {
         "e": 0,
-        "i": true
+        "i": false
        },
        "s": "",
        "sq": 0,
        "tk": 0
       }
-     ]
+     ],
+     "sub": [],
+     "tm": []
     },
     "gg": {
      "n": 0,
@@ -1132,23 +1107,20 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
-     "du": [
-      {
-       "by": 0,
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
+     "du": [],
      "nx": 1,
-     "out": [],
+     "out": [
+      {
+       "bd": false,
+       "c": "c2",
+       "id": 1,
+       "o": "B",
+       "rs": false
+      }
+     ],
      "rel": []
     },
     "srv": {
@@ -1172,9 +1144,9 @@
   {
    "action": {
     "by": "in",
-    "conn": "c1",
+    "conn": "c2",
     "ends": 0,
-    "h": 0,
+    "h": 1,
     "id": 1,
     "idle": true,
     "perform": "SendRange",
@@ -1185,9 +1157,9 @@
    "state": {
     "act": {
      "by": "in",
-     "conn": "c1",
+     "conn": "c2",
      "ends": 0,
-     "h": 0,
+     "h": 1,
      "id": 1,
      "idle": true,
      "perform": "SendRange",
@@ -1228,7 +1200,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -1237,21 +1209,21 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
-     "pdl": "off",
+     "pdl": "on",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
@@ -1280,7 +1252,519 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
+     "due": 0,
+     "fg": [],
+     "fkc": false,
+     "frk": false,
+     "fwc": false,
+     "lclosed": true,
+     "nrc": 0,
+     "rcq": [],
+     "rng": 1,
+     "rsy": 0,
+     "seen": {
+      "c1": 1,
+      "c2": 2
+     },
+     "stuck": "none",
+     "tmc": false,
+     "vfl": 0,
+     "wake": false
+    },
+    "fx": {
+     "cl": [],
+     "fk": [],
+     "fw": [],
+     "in": [
+      {
+       "bl": [],
+       "c": "none",
+       "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
+       "h": 0,
+       "k": "PublishCapacity",
+       "rd": {
+        "e": 0,
+        "i": false
+       },
+       "s": "",
+       "sq": 0,
+       "tk": 0
+      }
+     ],
+     "sub": [],
+     "tm": []
+    },
+    "gg": {
+     "n": 0,
+     "s": "none",
+     "v": 0
+    },
+    "hist": {
+     "altBusy": false,
+     "altDrain": false,
+     "altEmpty": false,
+     "altMis": false,
+     "altShort": false,
+     "altTear": false,
+     "beginSealed": false,
+     "candRcy": false,
+     "candRet": false,
+     "cfor": false,
+     "dup": false,
+     "foreign": false,
+     "freed": false,
+     "gOld": false,
+     "insOrder": false,
+     "instClosed": false,
+     "instLate": false,
+     "lateCur": false,
+     "lend": false,
+     "lendNR": false,
+     "lost": false,
+     "misroute": false,
+     "older": false,
+     "over": false,
+     "promEmpty": false,
+     "rbClose": false,
+     "rbDrop": false,
+     "reVer": false,
+     "refetch": false,
+     "relCur": false,
+     "staleIns": false,
+     "staleRp": false,
+     "vlost": false
+    },
+    "pc": {
+     "cl": "k2",
+     "fk": "loop",
+     "fw": "loop",
+     "in": "idle",
+     "sub": "idle",
+     "tm": "loop"
+    },
+    "rp": {
+     "c": "none",
+     "g": 0
+    },
+    "rq": {
+     "cl": {
+      "c1": "N",
+      "c2": "B"
+     },
+     "dr": [],
+     "du": [],
+     "nx": 1,
+     "out": [
+      {
+       "bd": false,
+       "c": "c2",
+       "id": 1,
+       "o": "B",
+       "rs": false
+      }
+     ],
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
+    },
+    "todo": {
+     "cl": [],
+     "fk": [],
+     "fw": [],
+     "in": [
+      {
+       "er": false,
+       "g": 0,
+       "h": 0,
+       "k": "Bound",
+       "s": "B",
+       "sq": 0,
+       "tk": 1
+      }
+     ],
+     "sub": [],
+     "tm": []
+    },
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "in",
+    "conn": "none",
+    "ends": 0,
+    "h": 0,
+    "id": 0,
+    "idle": false,
+    "perform": "PublishCapacity",
+    "seq": 0,
+    "stamp": 0
+   },
+   "i": 6,
+   "state": {
+    "act": {
+     "by": "in",
+     "conn": "none",
+     "ends": 0,
+     "h": 0,
+     "id": 0,
+     "idle": false,
+     "perform": "PublishCapacity",
+     "seq": 0,
+     "stamp": 0
+    },
+    "arg": {
+     "cl": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "fk": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "fw": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "in": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "sub": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "tm": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     }
+    },
+    "bt": {
+     "al": false,
+     "c": "c2",
+     "closed": false,
+     "cont": false,
+     "cp": 0,
+     "ends": 0,
+     "fl": 0,
+     "g": 0,
+     "gv": 0,
+     "held": [],
+     "hq": 1,
+     "ins": 0,
+     "lk": 0,
+     "nt": [],
+     "on": true,
+     "orph": [],
+     "pdl": "on",
+     "pf": false,
+     "rdy": [],
+     "rg": 1,
+     "sealed": true,
+     "sh": "none",
+     "shk": 0,
+     "sq": 0,
+     "tk": 1,
+     "vf": []
+    },
+    "cap": {
+     "bc": false,
+     "now": {
+      "e": 0,
+      "i": false
+     }
+    },
+    "cd": {
+     "closed": true,
+     "fe": 0,
+     "rq": {
+      "bd": false,
+      "c": "none",
+      "dl": "off",
+      "got": false,
+      "ph": "none",
+      "tk": 0
+     }
+    },
+    "ch": {
+     "ap": [],
+     "gen": 0,
+     "last": 0,
+     "n": 0
+    },
+    "env": {
+     "cand": 0,
+     "due": 0,
+     "fg": [],
+     "fkc": false,
+     "frk": false,
+     "fwc": false,
+     "lclosed": true,
+     "nrc": 0,
+     "rcq": [],
+     "rng": 1,
+     "rsy": 0,
+     "seen": {
+      "c1": 1,
+      "c2": 2
+     },
+     "stuck": "none",
+     "tmc": false,
+     "vfl": 0,
+     "wake": false
+    },
+    "fx": {
+     "cl": [],
+     "fk": [],
+     "fw": [],
+     "in": [],
+     "sub": [],
+     "tm": []
+    },
+    "gg": {
+     "n": 0,
+     "s": "none",
+     "v": 0
+    },
+    "hist": {
+     "altBusy": false,
+     "altDrain": false,
+     "altEmpty": false,
+     "altMis": false,
+     "altShort": false,
+     "altTear": false,
+     "beginSealed": false,
+     "candRcy": false,
+     "candRet": false,
+     "cfor": false,
+     "dup": false,
+     "foreign": false,
+     "freed": false,
+     "gOld": false,
+     "insOrder": false,
+     "instClosed": false,
+     "instLate": false,
+     "lateCur": false,
+     "lend": false,
+     "lendNR": false,
+     "lost": false,
+     "misroute": false,
+     "older": false,
+     "over": false,
+     "promEmpty": false,
+     "rbClose": false,
+     "rbDrop": false,
+     "reVer": false,
+     "refetch": false,
+     "relCur": false,
+     "staleIns": false,
+     "staleRp": false,
+     "vlost": false
+    },
+    "pc": {
+     "cl": "k2",
+     "fk": "loop",
+     "fw": "loop",
+     "in": "idle",
+     "sub": "idle",
+     "tm": "loop"
+    },
+    "rp": {
+     "c": "none",
+     "g": 0
+    },
+    "rq": {
+     "cl": {
+      "c1": "N",
+      "c2": "B"
+     },
+     "dr": [],
+     "du": [],
+     "nx": 1,
+     "out": [
+      {
+       "bd": false,
+       "c": "c2",
+       "id": 1,
+       "o": "B",
+       "rs": false
+      }
+     ],
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
+    },
+    "todo": {
+     "cl": [],
+     "fk": [],
+     "fw": [],
+     "in": [
+      {
+       "er": false,
+       "g": 0,
+       "h": 0,
+       "k": "Bound",
+       "s": "B",
+       "sq": 0,
+       "tk": 1
+      }
+     ],
+     "sub": [],
+     "tm": []
+    },
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "tm",
+    "id": 1,
+    "input": "Expire",
+    "which": "P"
+   },
+   "i": 7,
+   "state": {
+    "act": {
+     "by": "tm",
+     "id": 1,
+     "input": "Expire",
+     "which": "P"
+    },
+    "arg": {
+     "cl": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "fk": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "fw": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "in": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "sub": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     },
+     "tm": {
+      "c": "none",
+      "ck": false,
+      "e": 0
+     }
+    },
+    "bt": {
+     "al": false,
+     "c": "c2",
+     "closed": false,
+     "cont": false,
+     "cp": 0,
+     "ends": 0,
+     "fl": 0,
+     "g": 0,
+     "gv": 0,
+     "held": [],
+     "hq": 1,
+     "ins": 0,
+     "lk": 0,
+     "nt": [],
+     "on": true,
+     "orph": [],
+     "pdl": "off",
+     "pf": false,
+     "rdy": [],
+     "rg": 1,
+     "sealed": true,
+     "sh": "none",
+     "shk": 0,
+     "sq": 0,
+     "tk": 1,
+     "vf": []
+    },
+    "cap": {
+     "bc": false,
+     "now": {
+      "e": 0,
+      "i": false
+     }
+    },
+    "cd": {
+     "closed": true,
+     "fe": 0,
+     "rq": {
+      "bd": false,
+      "c": "none",
+      "dl": "off",
+      "got": false,
+      "ph": "none",
+      "tk": 0
+     }
+    },
+    "ch": {
+     "ap": [],
+     "gen": 0,
+     "last": 0,
+     "n": 0
+    },
+    "env": {
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": false,
@@ -1289,11 +1773,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -1309,7 +1793,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1383,41 +1867,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
-     "du": [
-      {
-       "by": 0,
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
+     "du": [],
      "nx": 1,
-     "out": [],
+     "out": [
+      {
+       "bd": false,
+       "c": "c2",
+       "id": 1,
+       "o": "B",
+       "rs": false
+      }
+     ],
      "rel": []
     },
     "srv": {
-     "c1": [
+     "c1": [],
+     "c2": [
       {
-       "h": 0,
+       "h": 1,
        "id": 1,
        "k": "b",
-       "s": "C"
+       "s": "B"
       },
       {
-       "h": 0,
+       "h": 1,
        "id": 1,
        "k": "e",
-       "s": "C"
+       "s": "B"
       }
-     ],
-     "c2": []
+     ]
     },
     "todo": {
      "cl": [],
@@ -1429,7 +1910,7 @@
        "g": 0,
        "h": 0,
        "k": "Bound",
-       "s": "C",
+       "s": "B",
        "sq": 0,
        "tk": 1
       }
@@ -1450,7 +1931,7 @@
     "id": 1,
     "input": "Bound"
    },
-   "i": 6,
+   "i": 8,
    "state": {
     "act": {
      "alt": "none",
@@ -1492,7 +1973,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -1501,28 +1982,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -1544,7 +2025,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": false,
@@ -1553,11 +2034,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -1573,7 +2054,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1647,40 +2128,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -1701,7 +2180,7 @@
     "by": "cl",
     "shell": "StopCallers"
    },
-   "i": 7,
+   "i": 9,
    "state": {
     "act": {
      "by": "cl",
@@ -1741,7 +2220,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -1750,28 +2229,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -1793,7 +2272,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": false,
@@ -1802,11 +2281,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -1822,7 +2301,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -1896,40 +2375,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -1950,7 +2427,7 @@
     "by": "cl",
     "shell": "WaitSwitch"
    },
-   "i": 8,
+   "i": 10,
    "state": {
     "act": {
      "by": "cl",
@@ -1990,7 +2467,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": false,
      "cont": false,
      "cp": 0,
@@ -1999,28 +2476,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -2042,7 +2519,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": false,
@@ -2051,11 +2528,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -2071,7 +2548,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -2145,40 +2622,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -2199,7 +2674,7 @@
     "by": "cl",
     "input": "Close"
    },
-   "i": 9,
+   "i": 11,
    "state": {
     "act": {
      "by": "cl",
@@ -2239,7 +2714,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -2248,28 +2723,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -2291,7 +2766,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -2300,11 +2775,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -2320,7 +2795,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -2394,40 +2869,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -2445,13 +2918,13 @@
   },
   {
    "action": {
-    "by": "fk",
+    "by": "fw",
     "shell": "Exit"
    },
-   "i": 10,
+   "i": 12,
    "state": {
     "act": {
-     "by": "fk",
+     "by": "fw",
      "shell": "Exit"
     },
     "arg": {
@@ -2488,7 +2961,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -2497,28 +2970,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -2540,7 +3013,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -2549,11 +3022,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -2569,7 +3042,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -2630,8 +3103,8 @@
     },
     "pc": {
      "cl": "k5",
-     "fk": "exit",
-     "fw": "loop",
+     "fk": "loop",
+     "fw": "exit",
      "in": "stopped",
      "sub": "stopped",
      "tm": "loop"
@@ -2643,40 +3116,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -2694,13 +3165,13 @@
   },
   {
    "action": {
-    "by": "fw",
+    "by": "fk",
     "shell": "Exit"
    },
-   "i": 11,
+   "i": 13,
    "state": {
     "act": {
-     "by": "fw",
+     "by": "fk",
      "shell": "Exit"
     },
     "arg": {
@@ -2737,7 +3208,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -2746,28 +3217,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -2789,7 +3260,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -2798,11 +3269,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": false,
@@ -2818,7 +3289,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -2892,40 +3363,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -2946,7 +3415,7 @@
     "by": "cl",
     "shell": "JoinLoops"
    },
-   "i": 12,
+   "i": 14,
    "state": {
     "act": {
      "by": "cl",
@@ -2986,7 +3455,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -2995,28 +3464,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -3038,7 +3507,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -3047,11 +3516,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": true,
@@ -3067,7 +3536,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3141,40 +3610,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -3195,7 +3662,7 @@
     "by": "tm",
     "shell": "Exit"
    },
-   "i": 13,
+   "i": 15,
    "state": {
     "act": {
      "by": "tm",
@@ -3235,7 +3702,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -3244,28 +3711,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -3287,7 +3754,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -3296,11 +3763,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": true,
@@ -3316,7 +3783,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3390,40 +3857,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -3444,7 +3909,7 @@
     "by": "cl",
     "shell": "JoinTimer"
    },
-   "i": 14,
+   "i": 16,
    "state": {
     "act": {
      "by": "cl",
@@ -3484,7 +3949,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -3493,28 +3958,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -3536,7 +4001,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -3545,11 +4010,11 @@
      "lclosed": true,
      "nrc": 0,
      "rcq": [],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": true,
@@ -3565,7 +4030,7 @@
      "tm": [
       {
        "bl": [],
-       "c": "c1",
+       "c": "c2",
        "g": 0,
        "gd": {
         "n": 0,
@@ -3639,40 +4104,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],
@@ -3691,7 +4154,7 @@
   {
    "action": {
     "by": "tm",
-    "conn": "c1",
+    "conn": "c2",
     "ends": 0,
     "h": 0,
     "id": 0,
@@ -3700,11 +4163,11 @@
     "seq": 0,
     "stamp": 0
    },
-   "i": 15,
+   "i": 17,
    "state": {
     "act": {
      "by": "tm",
-     "conn": "c1",
+     "conn": "c2",
      "ends": 0,
      "h": 0,
      "id": 0,
@@ -3747,7 +4210,7 @@
     },
     "bt": {
      "al": false,
-     "c": "none",
+     "c": "c2",
      "closed": true,
      "cont": false,
      "cp": 0,
@@ -3756,28 +4219,28 @@
      "g": 0,
      "gv": 0,
      "held": [],
-     "hq": 0,
+     "hq": 1,
      "ins": 0,
      "lk": 0,
      "nt": [],
-     "on": false,
+     "on": true,
      "orph": [],
      "pdl": "off",
      "pf": false,
      "rdy": [],
-     "rg": 0,
+     "rg": 1,
      "sealed": true,
      "sh": "none",
      "shk": 0,
      "sq": 0,
-     "tk": 0,
+     "tk": 1,
      "vf": []
     },
     "cap": {
      "bc": false,
      "now": {
       "e": 0,
-      "i": true
+      "i": false
      }
     },
     "cd": {
@@ -3799,7 +4262,7 @@
      "n": 0
     },
     "env": {
-     "cand": 1,
+     "cand": 0,
      "due": 1,
      "fg": [],
      "fkc": true,
@@ -3808,13 +4271,13 @@
      "lclosed": true,
      "nrc": 1,
      "rcq": [
-      "c1"
+      "c2"
      ],
-     "rng": 0,
+     "rng": 1,
      "rsy": 0,
      "seen": {
-      "c1": 0,
-      "c2": 0
+      "c1": 1,
+      "c2": 2
      },
      "stuck": "none",
      "tmc": true,
@@ -3884,40 +4347,38 @@
     "rq": {
      "cl": {
       "c1": "N",
-      "c2": "N"
+      "c2": "B"
      },
-     "dr": [
-      {
-       "c": "c1",
-       "id": 1
-      }
-     ],
+     "dr": [],
      "du": [],
      "nx": 1,
-     "out": [],
-     "rel": [
+     "out": [
       {
+       "bd": true,
+       "c": "c2",
        "id": 1,
-       "o": "C"
-      }
-     ]
-    },
-    "srv": {
-     "c1": [
-      {
-       "h": 0,
-       "id": 1,
-       "k": "b",
-       "s": "C"
-      },
-      {
-       "h": 0,
-       "id": 1,
-       "k": "e",
-       "s": "C"
+       "o": "B",
+       "rs": false
       }
      ],
-     "c2": []
+     "rel": []
+    },
+    "srv": {
+     "c1": [],
+     "c2": [
+      {
+       "h": 1,
+       "id": 1,
+       "k": "b",
+       "s": "B"
+      },
+      {
+       "h": 1,
+       "id": 1,
+       "k": "e",
+       "s": "B"
+      }
+     ]
     },
     "todo": {
      "cl": [],

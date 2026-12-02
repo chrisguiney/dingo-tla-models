@@ -3,7 +3,7 @@
  "divergeAt": 23,
  "kind": "counterexample",
  "spec": "LedgerStateBlockFetch",
- "specHash": "63b45e7061e830d5cbd54fca4cc1c5a51f8d1cb310b1a7cb50492c6c76ebcaff",
+ "specHash": "a38efcb2618c200a6b866433a6bf0c53ac600db953e9214ed8da4ae190871f8d",
  "steps": [
   {
    "action": {
@@ -4621,16 +4621,28 @@
   },
   {
    "action": {
-    "by": "fk",
-    "gen": 1,
-    "shell": "Rollback"
+    "by": "sub",
+    "conn": "c2",
+    "ends": 0,
+    "h": 0,
+    "id": 0,
+    "idle": true,
+    "perform": "OfferReplay",
+    "seq": 0,
+    "stamp": 0
    },
    "i": 19,
    "state": {
     "act": {
-     "by": "fk",
-     "gen": 1,
-     "shell": "Rollback"
+     "by": "sub",
+     "conn": "c2",
+     "ends": 0,
+     "h": 0,
+     "id": 0,
+     "idle": true,
+     "perform": "OfferReplay",
+     "seq": 0,
+     "stamp": 0
     },
     "arg": {
      "fk": {
@@ -4713,7 +4725,7 @@
        "h": 1
       }
      ],
-     "gen": 1,
+     "gen": 0,
      "last": 1,
      "n": 1
     },
@@ -4743,25 +4755,6 @@
      "fw": [],
      "in": [],
      "sub": [
-      {
-       "bl": [],
-       "c": "c2",
-       "g": 0,
-       "gd": {
-        "n": 0,
-        "s": "none"
-       },
-       "gv": 0,
-       "h": 0,
-       "k": "OfferReplay",
-       "rd": {
-        "e": 0,
-        "i": true
-       },
-       "s": "",
-       "sq": 0,
-       "tk": 0
-      },
       {
        "bl": [],
        "c": "none",
@@ -4825,14 +4818,14 @@
      "vlost": false
     },
     "pc": {
-     "fk": "rs",
+     "fk": "ir",
      "fw": "loop",
      "in": "idle",
      "sub": "idle",
      "tm": "loop"
     },
     "rp": {
-     "c": "none",
+     "c": "c2",
      "g": 0
     },
     "rq": {
@@ -4875,28 +4868,16 @@
   },
   {
    "action": {
-    "by": "sub",
-    "conn": "c2",
-    "ends": 0,
-    "h": 0,
-    "id": 0,
-    "idle": true,
-    "perform": "OfferReplay",
-    "seq": 0,
-    "stamp": 0
+    "by": "fk",
+    "gen": 1,
+    "shell": "Rollback"
    },
    "i": 20,
    "state": {
     "act": {
-     "by": "sub",
-     "conn": "c2",
-     "ends": 0,
-     "h": 0,
-     "id": 0,
-     "idle": true,
-     "perform": "OfferReplay",
-     "seq": 0,
-     "stamp": 0
+     "by": "fk",
+     "gen": 1,
+     "shell": "Rollback"
     },
     "arg": {
      "fk": {
