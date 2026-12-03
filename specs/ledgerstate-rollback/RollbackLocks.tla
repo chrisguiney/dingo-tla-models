@@ -99,8 +99,8 @@ CONSTANTS
 ASSUME Mode \in {"current", "target", "adopted"}
 ASSUME Mut \subseteq {"ReadsLs", "WriterBeforeFetch", "NoBoundary",
                       "InsertUnderPin", "HdrInsertUnderPin", "InsertNoLock",
-                      "PeerNoInsertLock"}
-ASSUME PipeKinds \subseteq {"chunk", "recover", "atTip", "iter"}
+                      "PeerNoInsertLock", "ReconNoInsertLock"}
+ASSUME PipeKinds \subseteq {"chunk", "recover", "atTip", "iter", "recon"}
 
 NONE == "none"
 
@@ -230,6 +230,30 @@ Iter == <<X("rb"), X("tem")>> \o ReadLs \o LedgerRollback \o <<U("tem"), U("rb")
 PeerExIn == IF "PeerNoInsertLock" \in Mut THEN <<>> ELSE <<X(ExLock)>>
 PeerExOut == IF "PeerNoInsertLock" \in Mut THEN <<>> ELSE <<U(ExLock)>>
 
+\* In English: "The reconciliation's exclusion of inserts across its chain
+\* truncation (state.go 12616-12660 at ad15becff, ledger/state.go 12654 at
+\* fb10c7e19): the code takes none; the fix takes the exclusion lock after the
+\* gather lock, as the peer rollback does, and holds it to the end of the
+\* function (the worst case for the lock order). Under the ReconNoInsertLock
+\* mutation: none, the code as it is."
+\* Literally: "the exclusion lock's acquisition (release), or nothing."
+ReconExIn == IF "ReconNoInsertLock" \in Mut THEN <<>> ELSE <<X(ExLock)>>
+ReconExOut == IF "ReconNoInsertLock" \in Mut THEN <<>> ELSE <<U(ExLock)>>
+
+\* In English: "The primary-chain/ledger reconciliation (reconcilePrimary-
+\* ChainTipWithLedgerTip, run by the ledger reader on a missing iterator
+\* start point, by the chainsync rollback handler after an over-K refusal,
+\* by fork resolution after the pin is released, and by the plateau
+\* watchdog; at startup no block-fetch runs): rollbackMutex, the gather
+\* lock, the writer mutex around the intent preparation (which finishes a
+\* pending intent, prepareRollbackIntent), the chain truncation and the
+\* ledger rollback that follows it inside the writer mutex."
+\* Literally: "the concatenation of these step sequences."
+Recon ==
+    RbIn \o <<X("gather")>> \o ReconExIn \o <<X("tem")>> \o Preflight
+        \o <<X("chain"), U("chain")>> \o LedgerRollback
+        \o <<U("tem")>> \o ReconExOut \o <<U("gather")>> \o RbOut
+
 \* In English: "The peer rollback [L4]: its preflight runs inside the
 \* chain's RollbackDeferredWithPreflight barrier (state.go 5634)."
 \* Literally: "the concatenation of these step sequences."
@@ -274,6 +298,7 @@ PipeProg(k) == CASE k = "chunk"   -> Chunk
                  [] k = "recover" -> Recover
                  [] k = "atTip"   -> AtTip
                  [] k = "iter"    -> Iter
+                 [] k = "recon"   -> Recon
 
 VARIABLES
     prog,     \* each goroutine's current program
@@ -452,13 +477,13 @@ PinRankSafe ==
 \* In English: "InsertExcluded: no chain insert is inside its write while a
 \* recovery rewind or the peer rollback holds the writer around its
 \* truncation, undo preflight and (peer) generation advance."
-\* Literally: "never ins holds chain or audit while pipe runs Recover or
-\* AtTip, or peer runs, holding tem."
+\* Literally: "never ins holds chain or audit while pipe runs Recover, AtTip
+\* or Recon, or peer runs, holding tem."
 InsWriting == Running("ins") /\ Holds("ins") \cap {"chain", "audit"} # {}
 RollbackWindow(p) ==
     /\ Running(p) /\ "tem" \in Holds(p)
     /\ \/ p = "peer"
-       \/ p = "pipe" /\ prog["pipe"] \in {Recover, AtTip}
+       \/ p = "pipe" /\ prog["pipe"] \in {Recover, AtTip, Recon}
 InsertExcluded == ~(InsWriting /\ \E p \in {"pipe", "peer"} : RollbackWindow(p))
 
 \* In English: "Every goroutine finishes (liveness, under FairSpec)."

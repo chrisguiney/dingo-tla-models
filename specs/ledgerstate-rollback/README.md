@@ -137,7 +137,7 @@ chain insert of fetched blocks (exclusion lock → chain → audit).
 | `IntentPending` | a rollback intent is pending when a recovery rewinds |
 | `Eval` | an evaluation goroutine publishes (protocol-version bump or hard-fork stability) |
 | `PeerOn`, `PipeKinds`, `PipeRounds` | which paths run |
-| `Mut` | `ReadsLs`, `WriterBeforeFetch`, `NoBoundary`; adopted: `InsertUnderPin` (the insert takes `blockInsertMutex` under the pin), `HdrInsertUnderPin` (the header path does), `InsertNoLock`, `PeerNoInsertLock` (the peer rollback keeps no exclusion) |
+| `Mut` | `ReadsLs`, `WriterBeforeFetch`, `NoBoundary`; adopted: `InsertUnderPin` (the insert takes `blockInsertMutex` under the pin), `HdrInsertUnderPin` (the header path does), `InsertNoLock`, `PeerNoInsertLock` (the peer rollback keeps no exclusion), `ReconNoInsertLock` (the reconciliation keeps none: the code at `fb10c7e19`, and at `9c3aae104` against the fetch mutex); `PipeKinds` also takes `recon` |
 
 Properties: deadlock check; `TypeOK`, `Exclusive`; `PinSafe` (nobody waits
 for `ls` or for the fence's write side while holding fetch); `PinRankSafe`
@@ -192,6 +192,10 @@ symmetry reduction is declared).
 | `RollbackLocksAdoptedHdrInsertUnderPinBug` | **deadlocks** (15): the same with the header path taking `blockInsertMutex` under the pin |
 | `RollbackLocksAdoptedInsertNoLockBug` | **fails** `InsertExcluded` (8) |
 | `RollbackLocksAdoptedPeerNoInsertLockBug` | **fails** `InsertExcluded` (7): the peer rollback must take `blockInsertMutex` too |
+| `RollbackLocksAdoptedReconNoInsertLockBug` | **fails** `InsertExcluded` (about 270; varies with workers): the primary-chain/ledger reconciliation (`state.go` 12654 at `fb10c7e19`) truncates the chain with no `blockInsertMutex` (DC29) |
+| `RollbackLocksCurrentReconNoInsertLockBug` | **fails** `InsertExcluded` (about 265): at `9c3aae104` the reconciliation took no `chainsyncBlockfetchMutex` either, so the window predates the refactor |
+| `RollbackLocksAdoptedRecon` | passes with the fix (62,200): the reconciliation takes `blockInsertMutex` after the gather lock and before the writer mutex, as the peer rollback does, held to its end; `PinSafe`, `PinRankSafe`, `InsertExcluded`, the peer rollback and an evaluation |
+| `RollbackLocksAdoptedReconIntent` | passes with the fix and a pending intent (17,564); the peer rollback is left out because `AdoptedPeerIntentBug` already deadlocks it |
 | `RollbackRunnerCurrent`, `RollbackRunnerTarget` | pass core (2,868 each) |
 | `RollbackRunnerCurrentTwo`, `TargetTwo` | pass core (1,661 each) |
 | `RollbackRunnerCurrentCrash`, `TargetCrash` | pass `ConvergedView`, `Recovered`, `NonceHealed` with a crash at any step (958 each) |
