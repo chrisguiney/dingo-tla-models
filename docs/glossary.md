@@ -319,3 +319,21 @@ Plain-language definitions, with a Go comparison where one helps.
   (each step is a step of the second, or leaves the mapped variables
   unchanged). Like a subtype: anything the second promises, the first
   keeps.
+
+**Action property (`[][A]_vars`)** (config `PROPERTY`)
+: A rule about steps rather than states: "every step satisfies `A`". TLC
+  checks it on every transition, so a violation is reported with the trace up
+  to the offending step, like an invariant. Used for "a chain insert only
+  happens while `blockInsertMutex` is free".
+
+**Generation pin** (Dingo)
+: The shared side of the publication fence, held by header admission while it
+  waits for the block-fetch lock. A durable transition's `Begin` and a
+  snapshot publication take the fence's write side and wait for every pin to
+  be released, so nothing that a pin holder waits for may be held by a
+  goroutine waiting for the fence's write side.
+
+**Re-entrant job** (Dingo)
+: A writer job run by a caller that already holds the writer mutex: the
+  writer runs it without taking the mutex again, and the job's return leaves
+  the mutex with its caller. A writer that locked again would wait on itself.

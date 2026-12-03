@@ -1,41 +1,94 @@
 # Ledger write path (LedgerState refactor)
 
-How Dingo's ledger reaches its database: block-apply chunks, the two
-rollback paths and background jobs; the order of each transaction's
-post-commit steps and events; and what tip readers see. One spec checks the
-code as it is (`Mode = "current"`) and the refactor plan's single writer
-(`Mode = "target"`), so the tip-reader phase and the writer phase can be
-checked against it.
+How Dingo's ledger reaches its database: block-apply chunks, the rollback
+paths (peer, iterator, reconciliation, replay recovery) and background jobs;
+the order of each transaction's post-commit steps and events; the locks each
+path takes; and what tip readers see. One spec checks the code as it is
+(`Mode = "current"`, Dingo `ad15becff`) and two shapes of the writer phase
+(`Mode = "target"`): `Plan = "owner"`, P6 as the user decided it (the writer
+owns the mutex, the pool and the post-commit list; other writers keep their
+own transactions; the peer's ledger truncation stays outside the writer), and
+`Plan = "single"`, the plan's single writer (every background job and that
+truncation also go through the writer).
 
-Dingo source: base `9c3aae104` (worktree `ledgerstate-baseline`). Plan:
-`~/Write path.md` ("After"), `~/Code rules.md` ("Locks", "Goroutines").
-No reference implementation rule covers Dingo's own write serialization;
-the properties are UNSOURCED against cardano-node and stated from the plan
-and the code's own comments. The Agda spec has no rule for it either.
+Dingo source: `ad15becff` (the refactor tip; the first version of this model
+was made at `9c3aae104`, 2026-11-28). Plan: `~/Write path.md` ("After"),
+`~/Code rules.md` ("Locks", "Goroutines"), `~/Migration.md` phase 6. User
+decisions: `BRIEF.md`, "P6 writer = ownership only". No reference
+implementation rule covers Dingo's own write serialization; the properties are
+UNSOURCED against cardano-node and stated from the plan and the code's own
+comments. The Agda spec has no rule for it either.
+
+Related models (read, not repeated): `ledgerstate-rollback` (`RollbackLocks`
+checks the pin against every rollback lock program, `RollbackRunner` the
+steps; its `Adopted` configs are the `blockInsertMutex` shape),
+`ledgerstate-jobs` (reward and governance job fences), `ledgerstate-apply`
+(the apply loop), `ledgerstate-net` (the block-fetch insert), `ledgerstate-leaf`
+(the fence protocol itself).
+
+## Changes since `9c3aae104`
+
+| # | Change | Where (`ad15becff`) | Effect on the model |
+| --- | --- | --- | --- |
+| W1 | `blockInsertMutex` (`ins`) replaces `chainsyncBlockfetchMutex` in the peer rollback and in both replay-recovery rewinds; every chain insert takes it alone, pump lock and pin released. Introduced by `5f7d6b39a` (2026-12-02), all inserts routed by `58018c07e` | `state.go` 2076-2086, 5504-5508; `replay_recovery.go` 1118-1133, 1290-1305; `fetch_deps.go` 266-310 | lock `ins`, rank 18 (before the writer mutex, after gather); `PeerLockF`; `ExtAdd` needs `ins` free; `InsertExcluded` |
+| W2 | The peer rollback and the recoveries advance the rollback generation under `ins` (`gen.Advance`/`Restore`) | `state.go` 5506, 5537; `replay_recovery.go` 1126, 1298 | not modelled (the generation guards the block-fetch batch, `ledgerstate-net`) |
+| W3 | `rollbackMutex` (`rbm`) serializes every rollback path. It existed at `9c3aae104` (`withRollbackBoundary`) but the first version of this model left it out | `state.go` 1776-1780, 4402-4410, 5386; `block_event.go` 993-1003 | lock `rbm`, rank 12, taken by `PeerStart`, `RecovStart`, `ApplyHeal` |
+| W4 | The generation fence (`tip.Fence`) replaces `txValidationCommitMutex`: `Begin` before every durable transition, `Publish` around the two snapshot stores; both wait for header pins | `internal/tip/fence.go`; `state.go` 2564, 15219 | lock `pin` (read side); `ApplyBegin`, `PeerBegin`, `RecovBegin`, and `Pub2` wait for no pin; `PinSafe` |
+| W5 | Intake, fetch and peer code moved packages (P4): `internal/intake`, `internal/blockfetch`, `internal/peer`; the block-fetch pump is `batches.Machine` | `ledger/internal/*` | none: the ledger's locks and the chain insert are as in W1 |
+| W6 | The post-commit order is now a list of named steps: `finish` (the `OnFinish` drain) first, then the `AfterCommit` callbacks in registration order | `database/txn.go` 1235-1275, 949-960, 1085-1099 | `Canon`/`Steps` gain `finish` and `markers` |
+| W7 | The consumed-UTxO pruner and its locks are gone (`82f0aff46`, already in the first model's base); `tip.Store` fields moved to `consensus`/`tip` atomics (`storeSnapshots`) | `state.go` 2541-2625 | none |
+
+Unchanged since `9c3aae104`, re-read at `ad15becff`: the chunk path
+(`submitBlockApplyDBTxn` 760-805, publish after the writer returns 9929-9979),
+the peer rollback's ledger half (`rollbackWithBlocksAndIntentOptions` 4533, no
+writer mutex), the iterator rollback (5718-5834), reconciliation
+(12329-12800), the pool (238-340, 374-430), `Txn.Commit`.
+
+One observation, not modelled: the reconciliation, iterator and
+Mithril-boundary rewinds of the primary chain take neither `blockInsertMutex`
+nor advance the generation (`state.go` 12616-12660; only 3 `gen.Advance`
+sites), while the comment at `state.go` 2076 says it excludes the inserts from
+"every rollback of the chain". Whether a range end can charge the peer for
+blocks that do not extend a reconciled chain is a `ledgerstate-net` question.
 
 ## The code, traced
 
 ### Goroutines and locks on the write path
 
-| Goroutine | What it does on the write path | Locks held, in order |
-| --- | --- | --- |
-| chunk apply (`processBlocksFromSource`, `state.go` 8458) | per chunk: copy the tip, `submitBlockApplyDBTxn` (729-767): under `transactionEventMutex` check `currentTip` and that the last block exists, then `submitDBTxnOperation` (376-394) and wait for the worker; after it returns, `ls.Lock`, `currentTip = pendingTip`, `publishSnapshotsLocked`, unlock, `publishTipEvent` (10057-10123) | `transactionEventMutex` → (worker wait); then `ls` RWMutex → `txValidationCommitMutex` (in `publishSnapshotsLocked`) |
-| epoch rollover (same goroutine, 8706-8930) | `SubmitAsyncDBTxn` with no mutex unless an unticked Leios closure is pending (then `submitBlockApplyDBTxn`); publish under `ls.Lock` (8929) | none, or as a chunk |
-| `DatabaseWorkerPool` workers (175-360; 5 workers, queue 50) | run the operation: open the transaction, re-check the durable tip (`GetTip`), run the body, `Txn.Commit` | none of the ledger's |
-| peer-driven rollback (`rollbackChainAndStateDeferredDepthIf`, 5585-5703; called with `chainsyncMutex` held) | `blockPipelineGatherMutex` (write) for the rest of the call; drain the decode pipeline; `chainsyncBlockfetchMutex` → `transactionEventMutex`: chain truncation whose preflight emits the undo events of the committed blocks above the point; release both; then `rollbackWithBlocks` → `rollbackWithBlocksAndIntentOptions` (4692): read `currentTip`, return if it is the point (4715-4733), take `rewardPrecomputeWriteMu` to bump the job fences (4848-4871), `SubmitAsyncDBTxn` the truncation (4942), `ls.Lock`, `currentTip`, publish (5161-5259) | `chainsyncMutex` → `blockPipelineGatherMutex` → `chainsyncBlockfetchMutex` → `transactionEventMutex`; afterwards `chainsyncMutex` → gather → `rewardPrecomputeWriteMu`; → (worker wait); → `ls` |
-| applied-state rollback (`rollbackAppliedStateWithUndo`, `block_event.go` 993; `processChainIteratorRollback` 5840; reconciliation 12706, 12842) | `transactionEventMutex` held across: read `currentTip`, build the undo list (`reconciliationUndoBlocks`, `block_event.go` 882, bounded by that tip's slot; the iterator rollback reads the durable tip instead), rewind the chain (reconciliation), fence bump, truncation transaction, undo events (after the commit, 4957), publish | (gather →) `transactionEventMutex` → `rewardPrecomputeWriteMu`; → (worker wait); → `ls` |
-| reward precompute (`reward_precompute_schedule.go` 356-358), ratification (`ratification_deferred.go` 199-206) | `rewardPrecomputeWriteMu`, then `ledgerDB().Begin(ctx, true)` on its own goroutine: not the pool, not the mutex | `rewardPrecomputeWriteMu` → (own write transaction) |
-| reward credit compaction (`reward_credit_compaction.go` 161) | `Begin(ctx, true)` on its own goroutine | none |
-| other direct writers | `chainsync.go` 10606, `fork_candidate.go` 472, `governance_boundary_rebuild.go` 220, `hardfork_rule.go` 73, `heal_*_gap_nonce.go`, `reward_stake_input_deferred.go` 62/98, `snapshot/rotation.go` 87/1230, `state.go` 12042, `mid_epoch_era.go` 200 (pool) | various |
-| deferred header markers | blob-only transactions of their own (`database/deferred_header_marker.go` 43-136); the delete after a chunk runs inside its `AfterCommit`, so under `transactionEventMutex` | none, or `transactionEventMutex` |
+Lock names: intake `chainsyncMutex`, `rbm` `rollbackMutex`, gather
+`blockPipelineGatherMutex`, `pin` the fence's shared side, `ins`
+`blockInsertMutex`, fetch `chainsyncBlockfetchMutex`, `tem`
+`transactionEventMutex` (the writer mutex), `ls` the embedded RWMutex, `gf`
+the fence's write side (`Begin`, `Publish`), `fence` `rewardPrecomputeWriteMu`.
+Order, outermost first: intake, `rbm`, gather, pin, `ins`, fetch, `tem`, pool
+worker, `ls`, `gf`, `fence`.
 
-### `Txn.Commit` (`database/txn.go` 1231-1391)
+| Goroutine | What it does on the write path | Locks, in order |
+| --- | --- | --- |
+| chunk apply (`processBlocksFromSource`, `state.go` 8295) | per chunk: `fence.Begin` (9318), then `submitBlockApplyDBTxn` (760-805): under `tem` check `currentTip` and the last block, `submitDBTxnOperation` (409-430), wait for the worker; after it returns (`tem` released) `ls.Lock`, `currentTip`, `publishCommittedSnapshotsLocked` (9929-9979: `fence.Publish` inside `ls`), `finish` (9990), then `publishTipEvent` | `gf`(brief) -> `tem` -> (worker wait); then `ls` -> `gf` |
+| epoch rollover (same goroutine, 8537-8770) | `fence.Begin`, `SubmitAsyncDBTxn` with no mutex unless an unticked Leios closure is pending (then `submitBlockApplyDBTxn`); publish under `ls` | none, or as a chunk |
+| `DatabaseWorkerPool` workers (238-340, 5 workers, queue 50) | open the transaction, re-check the durable tip, run the body, `Txn.Commit` (the post-commit steps run inside it) | none of the ledger's |
+| peer rollback (`rollbackChainAndStateDeferredDepthIf`, 5379-5600; caller holds `chainsyncMutex`) | `rbm` (5386); `fence.Begin` (destructive transition); gather write side; drain the decode pipeline; `ins` (5504), `gen.Advance`, `tem` (5507): chain truncation whose preflight emits the undo events (and finishes a pending intent: `ls`, `gf`); release `ins` and `tem`; `rollbackWithBlocks` (5565): read `currentTip`, same-tip return, `fence` to bump job fences (4719-4742), `SubmitAsyncDBTxn` (4813), `ls.Lock` (5034), publish, `finish` (5133). No `tem` around the second half | intake -> `rbm` -> `gf`(brief) -> gather -> `ins` -> `tem`; afterwards intake -> `rbm` -> gather -> `fence` -> (worker) -> `ls` -> `gf` |
+| chain-iterator rollback (`processChainIteratorRollback`, 5718-5834; the apply goroutine) | `rbm` then `tem` held across: read durable tip, `currentTip`, undo list, truncation (4813), undo events after the commit, publish | `rbm` -> `tem` -> `fence` -> (worker) -> `ls` -> `gf` |
+| reconciliation (`reconcilePrimaryChainTipWithLedgerTipLocked`, 12339-12800; start-up, reader, plateau watchdog) | `rbm`, `fence.Begin`, gather write side, `tem` held across: `currentTip`, undo list bounded by it (F-W2), chain rewind (no `ins`), fence bump, truncation, undo, publish | `rbm` -> `gf`(brief) -> gather -> `tem` -> `fence` -> (worker) -> `ls` -> `gf` |
+| replay recovery (`tryRecoverFromTxValidationError`, `replay_recovery.go` 230-420; deterministic 823; at-tip 1792; Mithril 2176; header validation `header_validation_recovery.go` 112; the apply goroutine) | `rbm` (366), `fence.Begin`; chain rewind `rollbackPrimaryChainInSecurityParamWindows` (1106) or `...WithinSecurityParam` (1284): `ins`, `gen.Advance`, `tem`, preflight undo (the at-tip path first runs `recoverRollbackIntentLocked`: a ledger rollback of its own: `ls`, `gf`), chain truncation; release; then `rollbackWithBlocks` (the second half of the peer rollback) or, when the chain was not rewound, `rollbackAppliedStateWithUndo` (`block_event.go` 994: `tem` across read, truncation, undo, publish) | `rbm` -> `gf` -> `ins` -> `tem`; then as the peer's second half |
+| chain insert (`chainInserter.Insert`, `fetch_deps.go` 266-290; `insertBlocks` `chainsync.go` 6732; block-fetch worker) | `ins` alone, `Chain.AddBlock...` under the chain's own mutex; queued chain updates publish after `ins` is released | `ins` |
+| header admission (pin holder) | `chainsyncMutex`, the generation pin (shared side of the fence), then `chainsyncBlockfetchMutex`; never `ins` | intake -> pin -> fetch |
+| reward precompute (`reward_precompute_schedule.go` 356-358), ratification (`ratification_deferred.go` 199-206), stake-input completion (`reward_stake_input_deferred.go` 57-62), compaction (`reward_credit_compaction.go` 139-161) | `rewardPrecomputeWriteMu`, then `ledgerDB().Begin(ctx, true)` on their own goroutine: not the pool, not `tem` (compaction takes the mutex but is not modelled apart) | `fence` -> (own write transaction) |
+| other direct writers | `chainsync.go` 9066, `fork_candidate.go` 237, `governance_boundary_rebuild.go` 220, `hardfork_rule.go` 73, `heal_mithril_gap_nonce.go` 286, `heal_truncate_gap_nonce.go` 312, `state.go` 11752, `snapshot/rotation.go` 87/1230; `mid_epoch_era.go` 198-203 (`fence.Begin`, pool) | various |
+| deferred header markers | blob-only transactions of their own (`database/deferred_header_marker.go`); the delete after a chunk runs inside its `AfterCommit` (`chainsync.go` 1019), so under `tem` | none, or `tem` |
+
+### `Txn.Commit` (`database/txn.go` 1235-1415)
 
 `writeRetreatingTip`; blob commit; `BlobStore.Sync` and the metadata
 commit only when the transaction holds a metadata store; the advancing
 staged tip and the revert mark (metadata only); `committed = true`; then,
-after unlocking, `dispatchOnFinish` and `dispatchAfterCommit` on the
-committing goroutine, before `Commit` returns. Since `82f0aff46` a
+after unlocking, `dispatchOnFinish` (every `OnFinish` callback: the live
+set forgets a rolled-back batch, a nonce pin is released) and then
+`dispatchAfterCommit` (every `AfterCommit` callback, in registration order;
+one registered by a callback runs after the current batch) on the committing
+goroutine, before `Commit` returns. So the post-commit list is `finish`
+first, then the registered steps. Since `82f0aff46` a
 ledger-role database opens no metadata store, so a ledger transaction is
 one Badger commit with no `Sync` (Badger runs with `SyncWrites=false`,
 `plugin/blob/badger/database.go` 766-775). Read-write transactions take
@@ -49,21 +102,21 @@ chain and rollback transactions.
 
 | # | Site | Callback | Transaction |
 | --- | --- | --- | --- |
-| 1 | `ledger/chainsync.go` 1085 | delete the deferred header marker (a blob transaction of its own) | chunk, registered during the block step |
-| 2 | `ledger/leios_apply.go` 610 | publish an unticked endorser closure's UTxO events, record it | chunk with an endorser block awaiting its certifier |
-| 3 | `ledger/leios_apply.go` 623 | publish a certified closure's transaction events | chunk with a certified endorser block |
-| 4 | `ledger/leios_apply.go` 2258 | publish the pending closure when its certifier commits | chunk or rollover |
+| 1 | `ledger/chainsync.go` 1019 | delete the deferred header marker (a blob transaction of its own) | chunk, registered during the block step |
+| 2 | `ledger/leios_apply.go` 612 | publish an unticked endorser closure's UTxO events, record it | chunk with an endorser block awaiting its certifier |
+| 3 | `ledger/leios_apply.go` 625 | publish a certified closure's transaction events | chunk with a certified endorser block |
+| 4 | `ledger/leios_apply.go` 2264 | publish the pending closure when its certifier commits | chunk or rollover |
 | 5 | `ledger/utxo_set.go` 490 | apply the staged live-set batch (`applyUtxoSet`; under `utxoSetApplyMu`) | every transaction that stages: registered at the first staging call (`state.go` 9945 nonces, `delta.go` 341, `block_event.go` 1058) |
 | 6 | `ledger/delta.go` 425 | publish the block's transaction events: `ledger.tx` then `ledger.utxo` for each, on ordered lanes | chunk, once per block, block order |
 | 7 | `ledger/block_event.go` 1066 | publish a UTxO event (genesis `chainsync.go` 8583; AVVM removal `epoch_engine.go` 186) | genesis, rollover |
 | 8 | `ledger/ratification_deferred.go` 101 | start the deferred ratification job | rollover |
 | 9 | `ledger/ratification_deferred.go` 258 | settle the job | ratification write, rollover |
 | 10 | `ledger/ratification_deferred.go` 405 | drop and settle a job a rollback outran | rollback truncation |
-| 11 | `ledger/epochengine/reward_calculation.go` 1291 | queue reward credit compaction | rollover |
+| 11 | `ledger/epochengine/reward_calculation.go` 1292 | queue reward credit compaction | rollover |
 | 12 | `ledger/snapshot/manager.go` 827 | snapshot capture metrics | rollover |
 | 13-16 | `database/blob_orphan.go` 71, `retained_bound.go` 103, `rollback_intent.go` 437, `truncate.go` 269 | orphan metrics, retained-bound update, intent release, truncate follow-up | chain and rollback transactions |
 
-Order in a chunk transaction: (1) per deferred block, then (2)/(3) where an
+Order in a chunk transaction: `finish` (the `OnFinish` drain), then (1) per deferred block, then (2)/(3) where an
 endorser block applies, then (5) once (its first staging call precedes every
 event registration: the nonce stage at 9945, or the first delta's
 `stageUtxoSet` at `delta.go` 341, which also precedes (2)/(3)), then (6) per
@@ -74,12 +127,12 @@ holds `transactionEventMutex`.
 
 ### Snapshots and readers
 
-`publishSnapshotsLocked` (`state.go` 2737-2770; 16 production call sites)
-runs under `ls.Lock`, takes `txValidationCommitMutex`, stores the consensus
-pointer, then the tip pointer, with one generation, and wakes the
-publication waiters. `loadStateSnapshots` (2890-2902) and its siblings (118
-call sites) load both pointers and retry until the generations match.
-`ls.RLock` is still taken at 74 production sites, `ls.Lock` at 38.
+`publishSnapshotsLocked` (`state.go` 2541; 12 production call sites)
+runs under `ls.Lock` and calls `fence.Publish` (`internal/tip/fence.go`),
+which takes the fence's write side (waiting for every pin) around
+`storeSnapshots` (2563-2625): the consensus pointer, then the tip pointer,
+one generation; then `notifySnapshotPublished` wakes the publication waiters.
+Readers load both pointers and retry until the generations match.
 
 ## The model
 
@@ -92,21 +145,44 @@ process; a rollback truncates the chain and new blocks get fresh ids.
 
 | Constant | Meaning |
 | --- | --- |
-| `Mode` | `"current"` (9c3aae104) or `"target"` (the plan) |
-| `Mut` | mutations of the target, each for a `*Bug.cfg` |
-| `PeerRollback`, `AppliedRollback` | which rollback paths may run (once each) |
+| `Mode` | `"current"` (`ad15becff`) or `"target"` (P6) |
+| `Plan` | target only: `"owner"` (the user's decision: ownership only) or `"single"` (the plan's single writer) |
+| `PeerKind` | `"peer"` (chain-sync rollback, under intake and gather) or `"replay"` (a recovery rewind on the apply goroutine: no intake, no gather) |
+| `Pin`, `IntentPending` | a header admission holds the generation pin; the rollback's preflight first finishes a pending rollback intent (a ledger rollback of its own under the held locks) |
+| `Mut` | mutations, each for a `*Bug.cfg` |
+| `PeerRollback`, `AppliedRollback` | which rollback paths may run (once each); the peer goroutine runs the `PeerKind` program |
 | `Submitters`, `Workers`, `Readers` | background writers, pool workers, tip readers |
 | `ReaderMode` | `"rlock"` (embedded RWMutex) or `"atomic"` (snapshots) |
 | `MaxBlocks`, `MaxJobs`, `BatchMax`, `LaneCap` | blocks in all, jobs per submitter, gather size, lane capacity |
 
-Target differences: every background job takes the writer mutex and runs
-on the pool with its fence lock taken inside the job; the peer rollback's
-truncation is a writer job; readers use the atomic snapshot. Post-commit
-steps are the job's list (`Steps`); `tip.Store.Publish` is `Pub1`/`Pub2`
-with its post-condition checked as `PublishMonotone`.
+Target differences. `Plan = "single"` (the plan): every background job takes
+the writer mutex and runs on the pool with its fence lock taken inside the
+job; the peer rollback's truncation is a writer job; readers use the atomic
+snapshot. `Plan = "owner"` (P6 as decided): the lock programs are the
+current code's; the writer's contract is checked on top: the post-commit
+list is a named, ordered `Steps` (`finish`, `markers`, `sets`, `txEvents` for
+a chunk) that must run completely; a caller holding the mutex runs its job
+re-entrantly (`RecovSub`); `rewardPrecomputeWriteMu` is taken after the
+writer mutex (`q_fence`), and a background job that keeps its own transaction
+never takes the writer mutex. `tip.Store.Publish` is `Pub1`/`Pub2` with its
+post-condition checked as `PublishMonotone`; `Pub2` waits for the fence's
+write side (no pin).
+
+Locks added since the first version (see "Changes since `9c3aae104`"): `rbm`,
+`ins`, `pin`; the fence's write side is the guard `Free("pin")` at the
+`*Begin` steps and in `Pub2`, ranked `gf` for `LockOrder`. The header
+admission is one goroutine (`hdr`): intake, pin, then fetch (or `ins` under
+the `PinTakesIns` mutation). The chain insert is `ExtAdd`, which needs `ins`
+free. The replay-recovery rewind is the peer program without intake and
+gather, run while the apply goroutine is idle (`ReplayBusy`).
 
 Abstracted: one block per chunk; the epoch rollover, Leios closures,
-deferred header markers and the live set's own store; Badger write
+deferred header markers (only their position in the step list) and the live
+set's own store; the fence's "transition open" state (`Settled`, `IfCurrent`:
+`ledgerstate-leaf`); the rollback generation (`gen.Advance`: `ledgerstate-net`);
+the windowed loop of the recovery rewind (one rewind is modelled); the
+pending-intent rollback's own writes (only its wait for `ls` and the fence);
+Badger write
 conflicts; a full pool queue. The chain iterator's own rollback
 (`processChainIteratorRollback`) is the apply goroutine's heal step: under
 the mutex, roll the durable ledger back to its common ancestor with the
@@ -116,10 +192,12 @@ chain, undo what it removed (read from the durable record), publish.
 
 | Property | Meaning |
 | --- | --- |
-| `SingleWriter` | at most one write transaction is open |
+| `SingleWriter` | at most one write transaction is open (the plan's single writer only) |
 | `ApplyRecovExclusive` | chunk and applied-state rollback transactions never overlap |
 | `RollbackExcluded` | no rollback commits a truncation, rewinds the chain or emits an undo between a chunk's passed tip check and the end of its post-commit steps |
-| `PostOrder`, `PostAfterCommit`, `SetsBeforeEvents` | post-commit steps run in the fixed order, only after the commit; the live set holds a block before its Apply event |
+| `PostOrder`, `PostAfterCommit`, `SetsBeforeEvents` | post-commit steps run in the fixed order (`finish`, `markers`, `sets`, `txEvents` for a chunk), only after the commit; the live set holds a block before its Apply event |
+| `StepsComplete` | a job's result is delivered only after every step of its list ran |
+| `EventsAfterCommit` | every Apply event on the lane names a committed block: no transaction's events are visible before its commit |
 | `EventsAlternate` | per block the lane alternates Apply, Undo, starting with Apply |
 | `ApplyInCommitOrder` | Apply events are enqueued in chunk commit order |
 | `ChunkPublishCommitted` | a chunk publishes only a committed block |
@@ -127,113 +205,294 @@ chain, undo what it removed (read from the durable record), publish.
 | `PublishMonotone` | the published block number falls only through a rollback |
 | `FieldMatchesSnapshot` | with `ls` free, `currentTip` is the published tip and both snapshots share a generation: an RLock read equals an atomic read |
 | `ReadersSeePublished` | a reader returns only a fully published tip |
-| `LockOrder` | a goroutine waiting for a lock (or a pool worker, ranked just inside the writer) holds only earlier locks: intake 10, gather 15, fetch 20, writer 30, worker 35, `ls` 50, fence 60 |
-| `NoLockAcrossBlockingPublish` | nobody blocks on a full lane while it, or the submitter waiting on its job, holds a lock |
+| `LockOrder` | a goroutine waiting for a lock (or a pool worker, ranked just inside the writer) holds only earlier locks: intake 10, `rbm` 12, gather 15, pin 17, `ins` 18, fetch 20, writer 30, worker 35, `ls` 50, fence write side 55, `rewardPrecomputeWriteMu` 60 |
+| `PinSafe` | nobody waits for `ls` or the fence's write side while holding a lock a pin holder waits for (fetch; `ins` under `PinTakesIns`): the pin would never be released |
+| `NoSelfWait` | the writer never waits for its own mutex: a holder runs its job re-entrantly |
+| `ReentryKeepsLock` | a re-entrant job's return leaves the mutex with its caller until the caller's publish ends |
+| `InsertExcluded` | action property: a step that adds a chain block finds `blockInsertMutex` free |
+| `NoLockAcrossBlockingPublish` | nobody blocks on a full lane while it, or the submitter waiting on its job, holds a lock (the writer's documented exception) |
 | `ConvergedTip`, `ConvergedEvents` | once all has run, the published tip is the durable tip; the subscriber's view equals the durable ledger |
 | deadlock check | on; `Terminated` stutters once everything but the readers has ended |
-| `JobsComplete`, `CloseJoins` | liveness: every submitted job completes; Close joins every worker |
+| `JobsComplete`, `CloseJoins`, `HdrAdmits` | liveness: every submitted job completes; Close joins every worker; the header admission completes |
 
 ## Results
 
-TLC, `-workers auto`, symmetry over `Submitters` and `Workers` in the safety
-configs. Every config's constants are in its file.
+TLC 2.19, `-workers 8`, through `heavy-run`, symmetry over `Submitters` and
+`Workers` in the safety configs, none in the `Live` configs. Distinct states
+of a Bug config are those found before the violation, so they vary run to
+run; the verdict does not. "Before" is the first version of this model run
+again at `21c1260` with its own configs; "after" is the model at this
+version. A `*Live` config checks the liveness properties named above, not
+the invariants.
 
-| Config | Shape | Result |
-| --- | --- | --- |
-| `LedgerWriteCurrent.cfg` | current; reconciliation rollback, 2 background writers, RLock reader | passes core + `EventsAlternate`, `RollbackExcluded`, `ReadersSeePublished` (1,337,976 distinct states) |
-| `LedgerWriteCurrentPeer.cfg` | current; both rollbacks, 1 background writer | passes core (2,606,040) |
-| `LedgerWriteTarget.cfg` | target; both rollbacks | passes core + `SingleWriter`, `RollbackExcluded` (2,867,802) |
-| `LedgerWriteTargetReaders.cfg` | target; reconciliation, atomic reader | passes core + `SingleWriter`, `RollbackExcluded`, `EventsAlternate`, `ReadersSeePublished` (2,661,492) |
-| `LedgerWriteFixed.cfg` | not the refactor: target with publication inside the writer and the peer's tip read under it | passes every property, `PublishedIsDurable`, `EventsAlternate`, `ConvergedEvents` included (479,528) |
-| `LedgerWriteCurrentLive.cfg`, `LedgerWriteTargetLive.cfg` | both rollbacks, 2 blocks, `FairSpec` | `JobsComplete`, `CloseJoins` pass (627,830; 741,344) |
-| `LedgerWriteCurrentStalePublishBug.cfg` | current | **fails** `PublishedIsDurable` (1,687): F-W1 |
-| `LedgerWriteCurrentReconcileUndoBug.cfg` | current | **fails** `ConvergedEvents` (7,857): F-W2 |
-| `LedgerWriteCurrentSameTipBug.cfg` | current | **fails** `EventsAlternate` (10,274): F-W3 |
-| `LedgerWriteCurrentPeerTruncateBug.cfg` | current | **fails** `RollbackExcluded` (1,890): F-W4 |
-| `LedgerWriteCurrentPublishUnderLockBug.cfg` | current | **fails** `NoLockAcrossBlockingPublish` (2,197): F-W5 |
-| `LedgerWriteCurrentConcurrentWritersBug.cfg` | current, probe | **fails** `SingleWriter` (1,089): ledger writers are not serialized today |
-| `LedgerWriteTargetStalePublishBug.cfg`, `TargetReconcileUndoBug`, `TargetSameTipBug` | target | **fail** as their current twins (1,725; 9,316; 6,798): the refactor preserves F-W1..F-W3 |
-| `LedgerWriteTargetPublishUnderLockBug.cfg` | target | **fails** `NoLockAcrossBlockingPublish` (2,053): the plan keeps F-W5 by design |
-| `LedgerWriteTargetPublishBeforeCommitBug.cfg` | mutation | **fails** `ChunkPublishCommitted` (40) |
-| `LedgerWriteTargetPostOrderBug.cfg` | mutation: events before the set apply | **fails** `SetsBeforeEvents` (68) |
-| `LedgerWriteTargetEventsBeforeCommitBug.cfg` | mutation: post-commit steps before the commit | **fails** `PostAfterCommit` (61) |
-| `LedgerWriteTargetPostAfterReleaseBug.cfg` | mutation: the writer returns at the commit, post-commit steps run unlocked | **fails** `ApplyInCommitOrder` (9,809): the next chunk's Apply overtakes this one's |
-| `LedgerWriteTargetBypassBug.cfg` | mutation: a background job opens its own transaction | **fails** `SingleWriter` (730) |
-| `LedgerWriteTargetFenceDeadlockBug.cfg` | mutation: `rewardPrecomputeWriteMu` taken before the writer | **fails** `LockOrder` (137) |
-| `LedgerWriteTargetFenceDeadlockOnlyBug.cfg` | the same, no invariant | **deadlocks** (5,713): the job holds the fence lock and waits for the writer; reconciliation holds the writer and waits for the fence lock |
+| Config | Expected | Before (9c3aae104 model) | After (ad15becff model) | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `Current` | pass | ok (1,337,976) | ok (1,705,428) | 101 | 31s |
+| `CurrentConcurrentWritersBug` | Bug | fails SingleWriter (407) | fails SingleWriter (425) | 17 | 1s |
+| `CurrentFetchNotInsBug` | Bug | new | fails PinSafe (188) | 8 | 1s |
+| `CurrentFetchNotInsDeadlockOnlyBug` | Bug | new | fails deadlock (1,108) | 13 | 1s |
+| `CurrentInsertNoLockBug` | Bug | new | fails InsertExcluded (341) | 11 | 1s |
+| `CurrentLive` | pass | ok (627,830) | ok (824,426) | 91 | 96s |
+| `CurrentPeer` | pass | ok (2,606,040) | ok (3,481,416) | 116 | 40s |
+| `CurrentPeerTruncateBug` | Bug | fails RollbackExcluded (1,520) | fails RollbackExcluded (2,044) | 22 | 1s |
+| `CurrentPin` | pass | new | ok (13,884,012) | 121 | 229s |
+| `CurrentPinTakesInsBug` | Bug | new | fails PinSafe (299) | 8 | 1s |
+| `CurrentPinTakesInsDeadlockOnlyBug` | Bug | new | fails deadlock (827) | 12 | 1s |
+| `CurrentPublishUnderLockBug` | Bug | fails NoLockAcrossBlockingPublish (2,000) | fails NoLockAcrossBlockingPublish (3,632) | 24 | 1s |
+| `CurrentReconcileUndoBug` | Bug | fails ConvergedEvents (8,973) | fails ConvergedEvents (11,404) | 49 | 1s |
+| `CurrentReplay` | pass | new | ok (5,514,900) | 115 | 117s |
+| `CurrentReplayLive` | pass | new | ok (1,546,210) | 95 | 257s |
+| `CurrentSameTipBug` | Bug | fails EventsAlternate (9,276) | fails EventsAlternate (14,161) | 35 | 3s |
+| `CurrentStalePublishBug` | Bug | fails PublishedIsDurable (1,305) | fails PublishedIsDurable (1,153) | 32 | 4s |
+| `Fixed` | pass | ok (479,528) | ok (962,774) | 116 | 21s |
+| `Owner` | pass | new | ok (3,481,416) | 116 | 44s |
+| `OwnerEventsBeforeCommitBug` | Bug | new | fails EventsAfterCommit (89) | 17 | 0s |
+| `OwnerFenceOutsideWriterBug` | Bug | new | fails LockOrder (53) | 6 | 0s |
+| `OwnerFenceOutsideWriterDeadlockOnlyBug` | Bug | new | fails deadlock (10,173) | 31 | 2s |
+| `OwnerInsInsideWriterBug` | Bug | new | fails LockOrder (207) | 9 | 1s |
+| `OwnerInsertUnderWriterBug` | Bug | new | fails LockOrder (2) | 2 | 0s |
+| `OwnerInsertUnderWriterDeadlockOnlyBug` | Bug | new | fails deadlock (506) | 15 | 1s |
+| `OwnerLive` | pass | new | ok (1,546,210) | 95 | 228s |
+| `OwnerMarkersLastBug` | Bug | new | fails PostOrder (82) | 16 | 1s |
+| `OwnerNoReentryBug` | Bug | new | fails NoSelfWait (627) | 25 | 1s |
+| `OwnerNoReentryDeadlockOnlyBug` | Bug | new | fails deadlock (1,334) | 32 | 1s |
+| `OwnerPeerTruncateBug` | Bug | new | fails RollbackExcluded (2,270) | 21 | 121s |
+| `OwnerPin` | pass | new | ok (13,884,012) | 122 | 158s |
+| `OwnerPostAfterReleaseBug` | Bug | new | fails ApplyInCommitOrder (821) | 31 | 1s |
+| `OwnerPostOrderBug` | Bug | new | fails PostOrder (89) | 17 | 1s |
+| `OwnerPublishUnderLockBug` | Bug | new | fails NoLockAcrossBlockingPublish (3,502) | 24 | 1s |
+| `OwnerReconcileUndoBug` | Bug | new | fails ConvergedEvents (11,246) | 48 | 2s |
+| `OwnerReentryUnlocksBug` | Bug | new | fails ReentryKeepsLock (2,909) | 34 | 1s |
+| `OwnerReplay` | pass | new | ok (5,514,900) | 115 | 66s |
+| `OwnerSameTipBug` | Bug | new | fails EventsAlternate (12,219) | 33 | 2s |
+| `OwnerStalePublishBug` | Bug | new | fails PublishedIsDurable (1,768) | 31 | 1s |
+| `OwnerStepSkippedBug` | Bug | new | fails StepsComplete (89) | 17 | 1s |
+| `Target` | pass | ok (2,867,802) | ok (4,710,822) | 125 | 45s |
+| `TargetBypassBug` | Bug | fails SingleWriter (392) | fails SingleWriter (424) | 16 | 0s |
+| `TargetEventsBeforeCommitBug` | Bug | fails PostAfterCommit (61) | fails PostAfterCommit (68) | 14 | 1s |
+| `TargetFenceDeadlockBug` | Bug | fails LockOrder (60) | fails LockOrder (56) | 7 | 1s |
+| `TargetFenceDeadlockOnlyBug` | Bug | fails deadlock (5,783) | fails deadlock (10,560) | 31 | 1s |
+| `TargetInsInsideWriterBug` | Bug | new | fails LockOrder (173) | 9 | 1s |
+| `TargetLive` | pass | ok (741,344) | ok (1,168,548) | 100 | 89s |
+| `TargetMarkersLastBug` | Bug | new | fails PostOrder (82) | 16 | 0s |
+| `TargetNoReentryBug` | Bug | new | fails NoSelfWait (641) | 26 | 1s |
+| `TargetPostAfterReleaseBug` | Bug | fails ApplyInCommitOrder (6,909) | fails ApplyInCommitOrder (12,709) | 28 | 1s |
+| `TargetPostOrderBug` | Bug | fails SetsBeforeEvents (68) | fails SetsBeforeEvents (89) | 17 | 1s |
+| `TargetPublishBeforeCommitBug` | Bug | fails ChunkPublishCommitted (40) | fails ChunkPublishCommitted (47) | 11 | 1s |
+| `TargetPublishUnderLockBug` | Bug | fails NoLockAcrossBlockingPublish (1,603) | fails NoLockAcrossBlockingPublish (3,027) | 25 | 1s |
+| `TargetReaders` | pass | ok (2,661,492) | ok (4,013,912) | 106 | 46s |
+| `TargetReconcileUndoBug` | Bug | fails ConvergedEvents (8,979) | fails ConvergedEvents (9,785) | 47 | 1s |
+| `TargetReentryUnlocksBug` | Bug | new | fails ReentryKeepsLock (3,111) | 33 | 1s |
+| `TargetSameTipBug` | Bug | fails EventsAlternate (5,491) | fails EventsAlternate (8,031) | 34 | 1s |
+| `TargetStalePublishBug` | Bug | fails PublishedIsDurable (1,301) | fails PublishedIsDurable (1,696) | 31 | 1s |
+| `TargetStepSkippedBug` | Bug | new | fails StepsComplete (89) | 17 | 1s |
 
 Core = `ApplyRecovExclusive PostOrder PostAfterCommit SetsBeforeEvents
 ApplyInCommitOrder ChunkPublishCommitted PublishMonotone
-FieldMatchesSnapshot LockOrder ConvergedTip`, plus the deadlock check.
+FieldMatchesSnapshot LockOrder ConvergedTip`, plus the deadlock check. Every
+pass config also checks `PinSafe NoSelfWait ReentryKeepsLock StepsComplete
+EventsAfterCommit`, and the `InsertExcluded` action property; `Target` and
+`Fixed` add `SingleWriter`, `Fixed` adds `EventsAlternate`,
+`ConvergedEvents`, `PublishedIsDurable`, `RollbackExcluded`.
 
-What the results say for the phases:
+### What changed between the two columns
 
-- P2 (tip reader): `FieldMatchesSnapshot` holds in every config, so an
-  `RLock` read of `currentTip` (with `ls` free, which `RLock` waits for)
-  returns exactly what `loadStateSnapshots` returns; switching readers to the
-  snapshot changes no value they can see. It removes readers from `ls`, so
-  publishers no longer wait for them; nothing in the model relies on that
-  wait.
-- P6 (writer): the target passes every core property the current code
-  passes, adds `SingleWriter` and `RollbackExcluded`, and keeps F-W1..F-W3
-  and F-W5 unchanged. Two conditions: background jobs take their fence lock
-  (`rewardPrecomputeWriteMu`) inside the writer job, never before it
-  (`FenceDeadlock` configs); and the writer must run a job for a caller that
-  already holds its mutex (the reconciliation and iterator rollbacks hold it
-  across their truncation; today `withTransactionEventMutexHeld` marks the
-  context).
+- **No verdict changed.** The 24 original configs give the verdicts they
+  gave at `9c3aae104`, with the new locks (`rbm`, `ins`, the fence's write
+  side, the pin) in every program. The state counts grew (`Current`
+  1.34M to 1.71M, `Target` 2.87M to 4.71M) because the programs have more
+  steps, not because behaviour was lost.
+- **`rollbackMutex` was missing from the first model.** It existed at
+  `9c3aae104`; adding it removes the interleavings of two rollbacks with one
+  another and none of the F-W1..F-W5 counterexamples (they are chunk against
+  rollback).
+- **No Bug config stopped failing.** F-W1..F-W5 are all still in the code
+  (the chunk path, the peer's ledger half, reconciliation and the lane
+  enqueues under the mutex are unchanged by `ad15becff`), so the model and the
+  code agree. The defect the code did lose is not in the original configs:
+  `CurrentFetchNotInsBug` and `CurrentFetchNotInsDeadlockOnlyBug` model the
+  `9c3aae104` recovery (fetch lock where `ad15becff` takes `blockInsertMutex`)
+  with a pending rollback intent, and fail `PinSafe` and deadlock: the pin
+  holder waits for the fetch lock, the recovery holds it and waits for the
+  fence's write side (the F-R1 shape of `ledgerstate-rollback`). Commit
+  `5f7d6b39a` removed it; `CurrentPin`/`CurrentReplay` pass.
+- **`Owner` and `Current` have the same state space.** `LedgerWriteOwner`
+  equals `LedgerWriteCurrentPeer` (3,481,416), `OwnerReplay` equals
+  `CurrentReplay` (5,514,900), `OwnerPin` equals `CurrentPin` (13,884,012) and
+  `OwnerLive` equals `CurrentReplayLive` (1,546,210) in distinct states: P6 as
+  decided adds no behaviour (consistent with "no new serialization, no
+  goroutine hop"), and keeps F-W1..F-W5 (`Owner*Bug`).
 
+## P6 (writer phase), as modelled
+
+What the Go developer must reproduce, each held by a config:
+
+1. The writer owns `transactionEventMutex` and the pool; other writers
+   (reward precompute, ratification, compaction, the peer's ledger
+   truncation) keep their own transactions and never take the writer mutex
+   while holding `rewardPrecomputeWriteMu` (`OwnerFenceOutsideWriterBug`:
+   `LockOrder`, and a deadlock with reconciliation).
+2. A caller that holds the writer mutex runs its job without locking again,
+   and the job's return leaves the mutex with the caller
+   (`OwnerNoReentryBug`: `NoSelfWait`; `OwnerReentryUnlocksBug`:
+   `ReentryKeepsLock`).
+3. The post-commit steps are one named list per kind, run in order after the
+   commit and before the result is delivered, with `finish` first and the
+   marker delete before the live-set apply (`OwnerPostOrderBug`,
+   `OwnerMarkersLastBug`: `PostOrder`; `OwnerStepSkippedBug`:
+   `StepsComplete`; `OwnerEventsBeforeCommitBug`: `EventsAfterCommit`;
+   `OwnerPostAfterReleaseBug`: `ApplyInCommitOrder`).
+4. The mutex stays held across the ordered-lane enqueue (a documented
+   exception, `OwnerPublishUnderLockBug`), and the chunk's publish still runs
+   after the mutex is released (F-W1, `OwnerStalePublishBug`); the peer's
+   ledger truncation stays outside the writer (F-W4, `OwnerPeerTruncateBug`).
+
+### Where `blockInsertMutex` sits in the writer's order
+
+Outside and before the writer mutex, never inside it: intake, `rollbackMutex`,
+gather, (the pin, for header admission, which never takes `ins`), `ins`, the
+fetch mutex (not on the write path since `5f7d6b39a`), the writer mutex, a
+pool worker, `ls`, the fence's write side, `rewardPrecomputeWriteMu`.
+
+- It must precede the fence's write side and be taken by no pin holder
+  (`LedgerWriteCurrentPinTakesInsBug`: `PinSafe`, deadlock): a pin holder
+  waiting for `ins` waits on a rollback that waits for the pin.
+- It must precede the writer mutex (`OwnerInsInsideWriterBug`: `LockOrder`):
+  the peer rollback and both recovery rewinds hold `ins` and then take the
+  writer mutex.
+- A writer job must not take it, and the chain insert must not move inside
+  the writer while the rollbacks keep the order above
+  (`OwnerInsertUnderWriterBug`: `LockOrder`; `...DeadlockOnlyBug`: deadlock,
+  the insert holds the writer mutex and waits for `ins`, the peer rollback
+  holds `ins` and waits for the writer mutex). `chainInserter`'s comment says
+  it is transitional until the writer owns the insert: that move needs the
+  rollbacks to take the writer mutex first, or the insert to stay outside it.
+- The rollback model's rule agrees: `PinSafe` (nobody waits for `ls` or the
+  fence's write side while holding fetch) holds in every `Current*`/`Owner*`
+  pass config, with the recovery waiting for the fence's write side under
+  `ins` (`IntentPending`).
+
+### Shell, machine, effects: does the writer fit?
+
+Assessment of `DESIGN-state-pattern.md` section 9 against what the model
+needs of the writer (not a design):
+
+- The writer's state is a lock holder, a re-entry depth, a cursor into a
+  constant list per job kind, and metric timestamps. `NoSelfWait` and
+  `ReentryKeepsLock` need only "who holds the mutex"; the depth is a
+  counter that `ReentryKeepsLock` checks indirectly. The list is a table
+  (`Canon`); `StepsComplete` and `PostOrder` check a cursor against it.
+  None of it decides anything a machine would branch on.
+- Rule 1 and rule 4 (nothing slow under the lock; effects never need the
+  lock) are the opposite of the writer's contract: the commit and its
+  post-commit steps, including the ordered-lane enqueue, are effects that
+  must run under the mutex in order (`OwnerPublishUnderLockBug` is the
+  documented exception; `OwnerPostAfterReleaseBug` is the failure when they
+  leave it). A shell that released the lock before `perform` would reintroduce
+  that bug.
+- So the writer is a lock owner plus an ordered list of steps, with the
+  re-entry check as its only logic. The class that does fit it in section 9
+  is the open "turns" extension (operations serial across I/O: rollback,
+  fork switch), not the machine; P6 as decided does not need it.
+
+## Coverage of the write path, function by function
+
+"Modelled" names the property that would fail; "contract" means a caller
+contract the model assumes and the Go code must keep; "gap" is not checked
+here (the other model, when one covers it, is named).
+
+| Function (`ad15becff`) | Class | Where |
+| --- | --- | --- |
+| `submitBlockApplyDBTxn` (`state.go` 760) | modelled | `ApplyCheck`..`ApplyResult`: `RollbackExcluded`, `ChunkPublishCommitted` |
+| `submitDBTxnOperation`, `SubmitAsyncDBOperation` (374-430) | modelled | queue and `Work*`: `JobsComplete`; the pool-disabled synchronous fallback is a gap |
+| `DatabaseWorkerPool.Submit`/`worker`/`Shutdown` (238-340, 841) | modelled | `WorkTake`, `CloseShut`, `CloseJoin`: `CloseJoins`; queue-full error and panic recovery: gap |
+| `Txn.Commit`, `dispatchOnFinish`, `dispatchAfterCommit` | modelled | `WorkCommit`, `WorkPost`: `PostOrder`, `PostAfterCommit`, `StepsComplete`; registration during the drain: gap |
+| chunk publish (`state.go` 9929-9979) | modelled | `ApplyPub1`/`ApplyPub2`: `PublishedIsDurable` fails (F-W1), `PublishMonotone` holds |
+| `publishSnapshotsLocked`, `storeSnapshots`, `fence.Publish` | modelled | `Pub1`/`Pub2`: `FieldMatchesSnapshot`, `PinSafe`; `notifySnapshotPublished` waiters: gap |
+| snapshot loads (`loadStateSnapshots`) | modelled | `ReadStart`/`ReadEnd`: `ReadersSeePublished` |
+| `fence.Begin`/`Hold`/`IfCurrent`/`Settled`, `beginTxValidationTransition` | partly | the write-side wait: `PinSafe`; transition-open state and sessions: gap (`ledgerstate-leaf`) |
+| `rollbackChainAndStateDeferredDepthIf` (5379) | modelled | `Peer*`: `LockOrder`, `RollbackExcluded` (fails, F-W4), `EventsAlternate` (fails, F-W3) |
+| `rollbackWithBlocksAndIntentOptions` (4533) | partly | read, same-tip return, fence bump, truncation, publish: `Peer*`/`Recov*`; epoch-cache, nonce heal, transition recompute: gap (`ledgerstate-rollback`) |
+| `processChainIteratorRollback` (5718) | modelled | `ApplyHeal*`: `EventsAlternate`, `ConvergedEvents` |
+| `reconcilePrimaryChainTipWithLedgerTipLocked`, `reconciliationUndoBlocks` | modelled | `Recov*`: `ConvergedEvents` fails (F-W2) |
+| `rollbackAppliedStateWithUndo` (`block_event.go` 994) | modelled | `Recov*` second half (re-entry: `NoSelfWait`, `ReentryKeepsLock` in `owner`) |
+| `rollbackPrimaryChainInSecurityParamWindows`, `...WithinSecurityParam` | partly | `Peer*` with `PeerKind = "replay"`: one rewind; the window loop and the over-K retries: gap |
+| `recoverRollbackIntentLocked`, `validateAndEmitRollbackUndo` | partly | the undo emission and the wait for `ls` and the fence (`IntentPending`); intent persistence and crash recovery: gap (`ledgerstate-rollback`) |
+| `withRollbackBoundary`, `markClosed` | modelled | `rbm` in `PeerStart`, `RecovStart`, `ApplyHeal`; close ordering: gap |
+| `chainInserter.Insert` / `insertBlocks` | modelled | `ExtAdd`: `InsertExcluded`; the insert's own checks (stamp, extend): `ledgerstate-net` |
+| `chainInserter.Discard` / `Current` | contract | take `blockInsertMutex` alone and no pin: `PinTakesIns` configs |
+| header admission pin (`withTxValidationSession`, pin in `chainsync.go`) | contract | holds the pin only while waiting for the fetch lock: `PinSafe` |
+| `rewardPrecomputeWriteMu` writers (`reward_precompute_schedule.go` 356, `ratification_deferred.go` 199, `reward_stake_input_deferred.go` 57, `reward_credit_compaction.go` 139) | modelled as one writer | `Sub*`: `LockOrder`; their guards and bodies: gap (`ledgerstate-jobs`) |
+| epoch rollover (`state.go` 8537-8770) | gap | abstracted as a chunk without the tip check |
+| mid-epoch era writer (`mid_epoch_era.go` 198) | gap | a pool job under `fence.Begin` with no writer mutex: not a modelled goroutine |
+| other direct writers (`fork_candidate.go` 237, `governance_boundary_rebuild.go` 220, `hardfork_rule.go` 73, heal nonce, `snapshot/rotation.go`) | gap | keep their transactions; no lock of the write path |
+| deferred header marker delete (`chainsync.go` 1019) | contract | first `AfterCommit` step; position: `OwnerMarkersLastBug`; row semantics: `ledgerstate-hdr` |
+| live-set apply (`utxo_set.go` 490) | modelled | step `sets`: `SetsBeforeEvents`; batch lifetime: `ledgerstate-jobs` `SetStage` |
+| `publishTipEvent`, `observeBlockAdoptions` | gap | after the locks are released |
+| pool and writer metrics | gap | not modelled; the P6 writer adds wait and hold metrics |
 
 ## Three-way table
 
-| Behaviour | Code (9c3aae104) | Model | Plan target | Note |
+| Behaviour | Code (`ad15becff`) | Model | Plan target (`Plan = "single"`) | Note (P6 as decided = `Plan = "owner"`) |
 | --- | --- | --- | --- | --- |
 | Who serializes ledger writes | `transactionEventMutex` for chunks, the applied-state rollbacks and the peer's chain truncation; nothing for the rollover, background jobs or the peer's ledger truncation; the database admits concurrent write transactions (no metadata store, shared `commitBarrier`) | `owner["tem"]`; `open`; `CurrentConcurrentWritersBug` | the writer mutex, taken by every write job | plan says SQLite's single write connection serializes the rest: not true for the ledger since `82f0aff46` |
-| Chunk transaction | tip check under the mutex, worker runs body + commit + AfterCommit, mutex released when the result returns (`state.go` 729-767) | `ApplyCheck` .. `ApplyResult`, `WorkCommit`, `WorkPost` | `writer.Write(chunk job)` | same |
-| Commit | `writeRetreatingTip`, blob (Badger) commit; `Sync` and metadata commit only with a metadata store (`txn.go` 1231-1391) | one step, `WorkCommit` | unchanged | plan lists blob commit, Sync, metadata commit: the last two do not run for the ledger |
-| Post-commit order | AfterCommit registration order: markers, Leios closures, live set, per-block events (`ledger.tx` then `ledger.utxo`) | `Steps`/`Canon`, `PostOrder`, `SetsBeforeEvents` | explicit ordered list on the job | plan's order (events, set apply, UTxO events, ...) is not the code's: the set apply registers first and UTxO events ride inside each event callback |
-| Publication | `ls.Lock`, `currentTip`, `publishSnapshotsLocked` (consensus, then tip pointer) after the writer returns; 16 sites | `Pub1`/`Pub2`, `PublishMonotone` | `tip.Store.Publish`, sole publisher, block number monotone except rollback | the post-condition holds in every config, but publication outside the writer allows a stale publish (F-W1) |
-| Readers | 74 `ls.RLock` sites; 118 snapshot loads with generation retry | `ReadStart`/`ReadEnd`, `FieldMatchesSnapshot` | atomic snapshot only | equivalent (P2) |
-| Peer rollback | gather lock; fetch + mutex around chain truncation and undo; then ledger read/truncate/publish without the mutex | `Peer*` | rollback runner via the writer | target narrows F-W4 (truncation under the writer) and keeps F-W3 |
+| Chunk transaction | tip check under the mutex, worker runs body + commit + AfterCommit, mutex released when the result returns (`state.go` 760-805) | `ApplyCheck` .. `ApplyResult`, `WorkCommit`, `WorkPost` | `writer.Write(chunk job)` | same |
+| Commit | `writeRetreatingTip`, blob (Badger) commit; `Sync` and metadata commit only with a metadata store (`txn.go` 1235-1415) | one step, `WorkCommit` | unchanged | plan lists blob commit, Sync, metadata commit: the last two do not run for the ledger |
+| Post-commit order | AfterCommit registration order: markers, Leios closures, live set, per-block events (`ledger.tx` then `ledger.utxo`) | `Steps`/`Canon`, `PostOrder`, `SetsBeforeEvents` | explicit ordered list on the job | P6: the list is a named table with `finish` first, `markers` (the deferred-header marker delete) second; plan's order (events, set apply, UTxO events, ...) is not the code's: the set apply registers first and UTxO events ride inside each event callback |
+| Publication | `ls.Lock`, `currentTip`, `publishSnapshotsLocked` (`fence.Publish` around consensus, then tip pointer) after the writer returns | `Pub1`/`Pub2`, `PublishMonotone` | `tip.Store.Publish`, sole publisher, block number monotone except rollback | the post-condition holds in every config, but publication outside the writer allows a stale publish (F-W1) |
+| Readers | `ls.RLock` sites; snapshot loads with generation retry | `ReadStart`/`ReadEnd`, `FieldMatchesSnapshot` | atomic snapshot only | equivalent (P2) |
+| Peer rollback | `rbm`, fence `Begin`, gather, `ins` + mutex around chain truncation and undo; then ledger read/truncate/publish without the mutex | `Peer*` (`PeerKind = "peer"`) | rollback runner via the writer | `single` narrows F-W4 (truncation under the writer) and keeps F-W3; P6 as decided keeps the truncation outside the writer (F-W4 stays) |
+| Replay-recovery rewind | `rbm`, `Begin`, `ins`, `gen.Advance`, mutex around the preflight undo and chain truncation (a pending intent first runs a ledger rollback: `ls`, fence write side), then as the peer's second half | `Peer*` with `PeerKind = "replay"`, `IntentPending` | rollback runner via the writer | at `9c3aae104` it held the fetch lock instead of `ins` and deadlocked with a pin holder (`CurrentFetchNotInsBug`) |
+| Chain insert | `ins` alone, pump lock and pin released (`fetch_deps.go` 266-290) | `ExtAdd`, `InsertExcluded` | not in the plan | `ins` sits before the writer mutex; the insert must stay outside the writer (`OwnerInsertUnderWriterBug`) |
 | Applied-state / reconciliation rollback | mutex across read, undo list from `currentTip`, truncation, undo, publish | `Recov*` | via the writer, re-entrant | keeps F-W2 |
-| Background writers | own goroutine, `Begin(ctx, true)`, `rewardPrecomputeWriteMu` held across (reward precompute, ratification) | `Sub*` (current: `s_open`) | writer jobs on the pool | moving direct writers onto the pool adds a goroutine hop the plan says the writer avoids; the fence lock must move inside the job |
-| Lock order | `chainsyncMutex` → `blockPipelineGatherMutex` → `chainsyncBlockfetchMutex` → `transactionEventMutex` → `rewardPrecomputeWriteMu`; `ls` → `txValidationCommitMutex` | `Rank`, `LockOrder` | intake → fetch → writer → sets → tip store → leaves | the plan's order has no place for the apply loop's gather lock, which sits between intake and fetch |
+| Background writers | own goroutine, `Begin(ctx, true)`, `rewardPrecomputeWriteMu` held across (reward precompute, ratification) | `Sub*` (current and `owner`: `s_open`) | writer jobs on the pool (`single`) | P6 as decided keeps them direct; moving them onto the pool adds a goroutine hop, and the fence lock must then move inside the job (`OwnerFenceOutsideWriterBug`) |
+| Lock order | `chainsyncMutex` → `rollbackMutex` → fence `Begin` → `blockPipelineGatherMutex` → pin → `blockInsertMutex` → (`chainsyncBlockfetchMutex`, off the write path) → `transactionEventMutex` → `rewardPrecomputeWriteMu`; `ls` → fence write side | `Rank`, `LockOrder`, `PinSafe` | intake → fetch → writer → sets → tip store → leaves | the plan's order has no place for the apply loop's gather lock, which sits between intake and fetch |
 | Events under a lock | ordered enqueues under the mutex (F-W5) | `NoLockAcrossBlockingPublish` | same; rule 4 says no lock across a publish | the plan's rule contradicts its own design: the mutex across the enqueue is what keeps Undo after Apply |
-| Waiting for the writer with a lock held | the peer rollback holds `chainsyncMutex` and the gather lock across its truncation's worker wait; chunks hold the mutex across theirs | `Wants = "db"` ranked inside the writer | rule 4: no lock across a wait for the writer | allowed in the model when the held locks are outside the writer in the order; the literal rule would forbid the writer's own design |
+| Waiting for the writer with a lock held | the peer rollback holds `chainsyncMutex`, `rollbackMutex` and the gather lock across its truncation's worker wait; chunks hold the mutex across theirs | `Wants = "db"` ranked inside the writer | rule 4: no lock across a wait for the writer | allowed in the model when the held locks are outside the writer in the order; the literal rule would forbid the writer's own design |
 
 
 ## Refinement
 
 Observable variables: `chain`, `dur` (durable ledger), `tsnap` (published
-tip), `evHist` (lane history), `applyLog`, `setHas` (live set). The target
-differs from the current code only by (a) writer-mutex acquisitions and
-releases that the current code does not make (`s_lockW`, `p_lockW2`, the
-release in `SubResult`/`PeerResult`), which change no observable variable,
-and (b) background jobs running on a pool worker rather than their own
-goroutine, which changes no observable variable either (a background job
-writes no modelled state). Every other target step is the current step with
-the same effect. So each target step is a current step or a stutter on the
-observables, under the identity map; added lock acquisitions can only
-remove interleavings, so the target's observable behaviours are a subset of
-the current code's. That argument is by inspection of the spec; TLC checks
-its consequences: every observable invariant the current configs pass, the
-target configs pass with the same constants (`CurrentPeer` vs `Target`,
-`Current` vs `TargetReaders`, which share the rollback path but not every constant), and every current defect the refactor must
-keep (F-W1, F-W2, F-W3, F-W5) fails the same way in the target. The one
-current behaviour the target removes is F-W4's interleaving: putting the
-peer rollback's truncation through the writer serializes it against chunks.
-That is a narrowing, not a new behaviour, but it is not strictly "no
-behaviour change"; P6 should record it or keep that truncation outside the
-writer mutex.
+tip), `evHist` (lane history), `applyLog`, `setHas` (live set).
+
+`Plan = "owner"` against `Mode = "current"`: the lock programs are the same
+and the writer's contract (named list, re-entry, fence after the mutex) adds
+no step that changes an observable variable. TLC shows it by state count: the
+owner configs have exactly the distinct states of their current twins
+(`Owner`/`CurrentPeer` 3,481,416; `OwnerReplay`/`CurrentReplay` 5,514,900;
+`OwnerPin`/`CurrentPin` 13,884,012; `OwnerLive`/`CurrentReplayLive`
+1,546,210), and every current defect fails the same way in the owner plan.
+
+`Plan = "single"` differs from the current code only by (a) writer-mutex
+acquisitions and releases the current code does not make (`s_lockW`,
+`p_lockW2`, the release in `SubResult`/`PeerResult`), which change no
+observable variable, and (b) background jobs on a pool worker rather than
+their own goroutine, which changes none either (a background job writes no
+modelled state). Added lock acquisitions can only remove interleavings, so
+its observable behaviours are a subset of the current code's. That argument
+is by inspection of the spec; TLC checks its consequences: every observable
+invariant the current configs pass, the single-writer configs pass with the
+same constants, and every current defect the refactor must keep (F-W1,
+F-W2, F-W3, F-W5) fails the same way. The one current behaviour `single`
+removes is F-W4's interleaving: putting the peer rollback's truncation
+through the writer serializes it against chunks. That is a narrowing, not a
+new behaviour, but it is not strictly "no behaviour change"; the user's P6
+decision keeps that truncation outside the writer, which is `owner`.
 
 
 ## Not modelled
 
 The epoch rollover as its own path (it is a chunk-like writer job of the
 apply goroutine without the tip check), Leios closures, deferred header
-markers, the live set's own store and its failure latch, Badger write
-conflicts and `ErrConflict`, the pool's queue-full error, the rollback
-intent outbox and crash recovery, `txValidationCommitMutex` sessions,
+markers' own semantics (only their position in the step list), the live
+set's own store and its failure latch, Badger write conflicts and
+`ErrConflict`, the pool's queue-full error and panic recovery, a callback
+registered during the `AfterCommit` drain, the rollback intent outbox and
+crash recovery, the fence's transition-open state and validation sessions,
+the rollback generation, the windowed recovery loop, the not-rewound
+`rollbackAppliedStateWithUndo` branch of replay recovery (its shape is
+`Recov*`), wait and hold metrics,
 `PublishBlocking` block events, the tip event and several subscribers.
 Whether `ledger.tx` subscribers tolerate a duplicate Undo (F-W3) or wait on
 ledger locks (F-W5) was not traced.

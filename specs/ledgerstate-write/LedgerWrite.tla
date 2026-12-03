@@ -2,9 +2,14 @@
 (***************************************************************************)
 (* The ledger write path of Dingo: how block-apply chunks, rollbacks and   *)
 (* background jobs reach the database, in what order their post-commit     *)
-(* steps and events run, and what tip readers see. One spec, two shapes:   *)
-(* Mode = "current" is the code at 9c3aae104; Mode = "target" is the       *)
-(* refactor plan's single writer.                                          *)
+(* steps and events run, and what tip readers see. One spec, three shapes: *)
+(* Mode = "current" is the code at ad15becff (the refactor tip, P4 done);  *)
+(* Mode = "target" with Plan = "owner" is P6 as the user decided it (the   *)
+(* writer owns the mutex, the pool and the post-commit list; other        *)
+(* writers keep their own transactions); Plan = "single" is the plan's     *)
+(* single writer (every background job and the peer's ledger truncation    *)
+(* also go through the writer). Base 9c3aae104 of the first version of     *)
+(* this model: see DRIFT.md (W1..W7) for what moved.                       *)
 (*                                                                         *)
 (* Dingo (base 9c3aae104):                                                 *)
 (*   [D1] ledger/state.go submitBlockApplyDBTxn 729-767: under             *)
@@ -63,6 +68,28 @@
 (*        gathered before a rollback takes its write side are applied      *)
 (*        afterwards (the documented window at 5395-5410).                 *)
 (*                                                                         *)
+(*   [D9] (ad15becff) ledger/state.go 1776-1780, 4402-4410, 5386:          *)
+(*        rollbackMutex ("rbm") serializes every rollback path (peer,      *)
+(*        iterator, reconciliation, recovery); it existed at 9c3aae104 but *)
+(*        the first version of this model left it out.                     *)
+(*   [D10] (ad15becff) ledger/state.go 2076-2086, 5504-5508;               *)
+(*        replay_recovery.go 1118-1133, 1290-1305; fetch_deps.go 266-310:  *)
+(*        blockInsertMutex ("ins") replaces chainsyncBlockfetchMutex in the*)
+(*        peer rollback and both recovery rewinds: rbm -> fence Begin ->   *)
+(*        [gather] -> ins -> transactionEventMutex. Every chain insert     *)
+(*        takes ins alone, with the pump's lock released and no pin held.  *)
+(*   [D11] (ad15becff) the generation fence (ledger/internal/tip/fence.go; *)
+(*        state.go 15219, 2564): Begin is the fence's write side, taken    *)
+(*        and dropped, before every durable transition; Publish holds it   *)
+(*        exclusively around the two snapshot stores; both wait for every  *)
+(*        shared holder (a header pin). A pin holder (header admission:    *)
+(*        intake -> pin -> fetch) must never wait for a lock a Begin or    *)
+(*        Publish waiter holds. Modelled as the lock "pin" (read side) and *)
+(*        the guard Free("pin") (write side, rank "gf").                   *)
+(*   [D12] (ad15becff) database/txn.go 1235-1275, 930-1100: Commit        *)
+(*        drains OnFinish callbacks ("finish") first, then the AfterCommit *)
+(*        callbacks in registration order, on the committing goroutine.    *)
+(*                                                                         *)
 (* Plan (target): ~/Write path.md "After" and ~/Code rules.md "Locks":     *)
 (* one writer owns the serialization mutex and is the only submitter       *)
 (* path; post-commit steps are an ordered list on the job; tip.Store       *)
@@ -75,8 +102,9 @@
 (* and Close ("closer"). Locks: chainsyncMutex ("intake"),                 *)
 (* blockPipelineGatherMutex ("gather"), chainsyncBlockfetchMutex           *)
 (* ("fetch"), transactionEventMutex / the writer mutex ("tem"), the        *)
-(* embedded RWMutex ("ls", RLock readers in rlocks) and                    *)
-(* rewardPrecomputeWriteMu ("fence").                                      *)
+(* embedded RWMutex ("ls", RLock readers in rlocks), rewardPrecomputeWriteMu*)
+(* ("fence"), rollbackMutex ("rbm"), blockInsertMutex ("ins") and the      *)
+(* generation pin ("pin", held by header admission "hdr").                 *)
 (*                                                                         *)
 (* Abstracted: one block per chunk; a block's slot is its height; the      *)
 (* epoch rollover, Leios closures, deferred header markers and the live    *)
@@ -90,7 +118,11 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
-    Mode,             \* "current" (9c3aae104) or "target" (the plan)
+    Mode,             \* "current" (ad15becff) or "target" (P6)
+    Plan,             \* target only: "owner" (ownership only) or "single"
+    PeerKind,         \* "peer" (chain-sync rollback) or "replay" (recovery)
+    Pin,              \* TRUE: a header admission holds the generation pin
+    IntentPending,    \* TRUE: the rollback's preflight finishes an intent
     Mut,              \* set of mutation names, see ASSUME below
     PeerRollback,     \* TRUE: the peer-driven rollback [D4] may run once
     AppliedRollback,  \* TRUE: the applied-state rollback [D5] may run once
@@ -104,15 +136,20 @@ CONSTANTS
     LaneCap           \* ordered-lane capacity
 
 ASSUME Mode \in {"current", "target"}
+ASSUME Plan \in {"owner", "single"}
+ASSUME PeerKind \in {"peer", "replay"}
 ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "EventsBeforeCommit", "PostAfterRelease",
                       "BypassWriter", "FenceOutsideWriter",
-                      "PublishInWriter"}
+                      "PublishInWriter", "NoReentry", "ReentryUnlocks",
+                      "StepSkipped", "MarkersLast", "FetchNotIns",
+                      "InsertNoLock", "InsertUnderWriter",
+                      "InsInsideWriter", "PinTakesIns"}
 ASSUME ReaderMode \in {"rlock", "atomic"}
 
 \* In English: "The goroutines with a fixed name."
 \* Literally: "Named is the set of these six strings."
-Named == {"apply", "peer", "recov", "ext", "sub", "closer"}
+Named == {"apply", "peer", "recov", "ext", "sub", "closer", "hdr"}
 
 \* In English: "Every goroutine of the model."
 \* Literally: "Procs is the union of Named, Submitters, Workers, Readers."
@@ -123,12 +160,14 @@ Procs == Named \cup Submitters \cup Workers \cup Readers
 \* inside the writer mutex."
 \* Literally: "Locks is the set of six names; Rank maps each lock name,
 \* and db, to a number."
-Locks == {"intake", "gather", "fetch", "tem", "ls", "fence"}
+Locks == {"intake", "rbm", "gather", "pin", "ins", "fetch", "tem", "ls",
+          "fence"}
 \* In English: "The rank of each lock in the plan's order; "db" is waiting
 \*   for a pool worker, just inside the writer."
 \* Literally: "a record from lock names, and db, to numbers."
-Rank == [intake |-> 10, gather |-> 15, fetch |-> 20, tem |-> 30, db |-> 35,
-         ls |-> 50, fence |-> 60]
+Rank == [intake |-> 10, rbm |-> 12, gather |-> 15, pin |-> 17, ins |-> 18,
+         fetch |-> 20, tem |-> 30, db |-> 35, ls |-> 50, gf |-> 55,
+         fence |-> 60]
 
 \* In English: "A worker with no job."
 \* Literally: "the record with kind none."
@@ -221,6 +260,16 @@ UndoAbove(s, p) ==
 \* Literally: "Mode is target."
 Target == Mode = "target"
 
+\* In English: "The plan's single writer: background jobs and the peer's
+\* ledger truncation also go through the writer."
+\* Literally: "Mode is target and Plan is single."
+Single == Target /\ Plan = "single"
+
+\* In English: "The user's P6 decision: the writer owns the mutex, the pool
+\* and the post-commit list; other writers keep their own transactions."
+\* Literally: "Mode is target and Plan is owner."
+Owner == Target /\ Plan = "owner"
+
 \* In English: "The fix (not the refactor): publication happens inside the
 \* writer mutex, and the peer rollback keeps the mutex from its chain
 \* truncation through its tip read, truncation and publish."
@@ -233,16 +282,22 @@ Fix == "PublishInWriter" \in Mut
 \* queues compaction."
 \* Literally: "Canon(k) is <<sets, txEvents>> for a chunk, <<sets>> for a
 \*   truncation, <<settle, compaction>> otherwise."
-Canon(k) == CASE k = "chunk" -> <<"sets", "txEvents">>
-              [] k = "trunc" -> <<"sets">>
-              [] OTHER       -> <<"settle", "compaction">>
+Canon(k) == CASE k = "chunk" -> <<"finish", "markers", "sets", "txEvents">>
+              [] k = "trunc" -> <<"finish", "sets">>
+              [] OTHER       -> <<"finish", "settle", "compaction">>
 
 \* In English: "The list a job actually carries: the canonical one, except
 \* for the order mutation."
 \* Literally: "if k is chunk and PostOrderSwapped is a mutation then
 \*   <<txEvents, sets>> else Canon(k)."
-Steps(k) == IF k = "chunk" /\ "PostOrderSwapped" \in Mut
-            THEN <<"txEvents", "sets">> ELSE Canon(k)
+Steps(k) ==
+    CASE k = "chunk" /\ "PostOrderSwapped" \in Mut
+           -> <<"finish", "markers", "txEvents", "sets">>
+      [] k = "chunk" /\ "MarkersLast" \in Mut
+           -> <<"finish", "sets", "txEvents", "markers">>
+      [] k = "chunk" /\ "StepSkipped" \in Mut
+           -> SubSeq(Canon(k), 1, Len(Canon(k)) - 1)
+      [] OTHER -> Canon(k)
 
 \* In English: "The locks a goroutine holds."
 \* Literally: "the set of locks l whose owner is p."
@@ -271,6 +326,22 @@ InFlight == {"a_submit", "a_wait"}
 \*   in InFlight."
 NoteRollbackAct == okExcl' = (okExcl /\ pc["apply"] \notin InFlight)
 
+\* In English: "The replay-recovery rewind runs on the apply goroutine, so
+\* the apply goroutine does nothing else while it runs."
+\* Literally: "PeerKind is replay and peer is neither idle nor done."
+ReplayBusy == PeerKind = "replay" /\ pc["peer"] \notin {"p_idle", "done"}
+
+\* In English: "Where the rollback goes once it holds its locks: to finish a
+\* pending rollback intent first, or straight to its undo events."
+\* Literally: "p_intent if IntentPending, else p_undo."
+AfterLocks == IF IntentPending THEN "p_intent" ELSE "p_undo"
+
+\* In English: "The first of the two locks the rollback takes before its
+\* chain truncation: blockInsertMutex, then the writer mutex; reversed under
+\* the InsInsideWriter mutation."
+\* Literally: "p_lockW under InsInsideWriter, else p_lockF."
+FirstLock == IF "InsInsideWriter" \in Mut THEN "p_lockW" ELSE "p_lockF"
+
 -----------------------------------------------------------------------------
 (* Publication [D3], tip.Store.Publish in the target *)
 
@@ -292,11 +363,13 @@ Pub1(p, t, c) ==
     /\ okDurable' = (okDurable /\ t = dur)
     /\ okMono' = (okMono /\ (Len(t) >= Len(tsnap.tip) \/ c = "rollback"))
 
-\* In English: "The second store: the tip snapshot of the same generation;
-\* then the publication is complete."
-\* Literally: "tsnap next is [gen |-> csnap, tip |-> cur]; pubSet next adds
-\*   cur."
+\* In English: "The second store: the tip snapshot of the same generation,
+\* under the generation fence's write side (so no header pin is held); then
+\* the publication is complete."
+\* Literally: "no pin is held; tsnap next is [gen |-> csnap, tip |-> cur];
+\*   pubSet next adds cur."
 Pub2 ==
+    /\ Free("pin")
     /\ tsnap' = [gen |-> csnap, tip |-> cur]
     /\ pubSet' = pubSet \cup {cur}
 
@@ -313,6 +386,7 @@ Init ==
                  [] p = "ext"    -> "x_idle"
                  [] p = "sub"    -> "u_idle"
                  [] p = "closer" -> "c_idle"
+                 [] p = "hdr"    -> IF Pin THEN "h_idle" ELSE "done"
                  [] p \in Submitters -> "s_idle"
                  [] p \in Workers    -> "w_idle"
                  [] OTHER            -> "rd_idle"]
@@ -369,9 +443,55 @@ Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 ExtAdd ==
     /\ pc["ext"] = "x_idle"
     /\ nextId <= MaxBlocks
+    /\ "InsertUnderWriter" \notin Mut
+    /\ "InsertNoLock" \in Mut \/ Free("ins")
     /\ chain' = Append(chain, nextId)
     /\ nextId' = nextId + 1
     /\ UNCHANGED <<pc, dur, cur, gen, csnap, tsnap, pubSet, owner, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                   okPostCom, okSets, okExcl>>
+
+\* In English: "Mutation: the chain insert is a writer job, so it takes the
+\* writer mutex first and blockInsertMutex under it (the order the transitional
+\* chainInserter would have if the writer owned the insert)."
+\* Literally: "ext is idle with blocks left and takes tem; it goes to
+\*   x_lockI."
+ExtLockW ==
+    /\ pc["ext"] = "x_idle"
+    /\ nextId <= MaxBlocks
+    /\ "InsertUnderWriter" \in Mut
+    /\ Take("ext", "tem")
+    /\ Goto("ext", "x_lockI")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                   okPostCom, okSets, okExcl>>
+
+\* In English: "Under that mutation: then blockInsertMutex."
+\* Literally: "ext is at x_lockI and takes ins; it goes to x_add."
+ExtLockI ==
+    /\ pc["ext"] = "x_lockI"
+    /\ Take("ext", "ins")
+    /\ Goto("ext", "x_add")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                   okPostCom, okSets, okExcl>>
+
+\* In English: "Under that mutation: add the block and release both."
+\* Literally: "ext is at x_add; chain next appends nextId; ext releases tem
+\*   and ins and goes idle."
+ExtAddU ==
+    /\ pc["ext"] = "x_add"
+    /\ chain' = Append(chain, nextId)
+    /\ nextId' = nextId + 1
+    /\ Release({"tem", "ins"} \cap Holds("ext"))
+    /\ Goto("ext", "x_idle")
+    /\ UNCHANGED <<dur, cur, gen, csnap, tsnap, pubSet, rlocks,
                    queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
                    applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
                    rres, rcg, closed, okDurable, okMono, okChunk, okPost,
@@ -420,7 +540,7 @@ ApplyGather ==
 \* In English: "Start a chunk with the next gathered block: copy the tip."
 \* Literally: "apply is idle with a non-empty batch and cur equal to dur;
 \*   snap next is cur, cand next is the batch head, batch next its tail;
-\*   apply goes to a_lockW."
+\*   apply goes to a_begin."
 ApplyStart ==
     /\ pc["apply"] = "a_idle"
     /\ batch # <<>>
@@ -428,12 +548,22 @@ ApplyStart ==
     /\ snap' = cur
     /\ cand' = Head(batch)
     /\ batch' = Tail(batch)
-    /\ Goto("apply", "a_lockW")
+    /\ Goto("apply", "a_begin")
     /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
                    rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane,
                    evHist, applyLog, setHas, rbP, rbTip, undoQ, sj, rres, rcg,
                    closed, okDurable, okMono, okChunk, okPost, okPostCom,
                    okSets, okExcl>>
+
+\* In English: "Begin the durable transition (fence.Begin, state.go 15219):
+\* the generation fence's write side is taken and dropped at once, which
+\* waits for a header pin to be released."
+\* Literally: "apply is at a_begin and no pin is held; apply goes to a_lockW."
+ApplyBegin ==
+    /\ pc["apply"] = "a_begin"
+    /\ Free("pin")
+    /\ Goto("apply", "a_lockW")
+    /\ UNCHANGED <<cur, batch, snap, cand, res, owner>> /\ UNCHANGED ApplyVars
 
 \* In English: "Take transactionEventMutex (the writer mutex)."
 \* Literally: "apply is at a_lockW and takes tem; it goes to a_check."
@@ -538,7 +668,7 @@ ApplyPub1 ==
 ApplyPub2 ==
     /\ pc["apply"] = "a_pub2"
     /\ Pub2
-    /\ Release({"ls", "tem"} \cap Holds("apply"))
+    /\ Release({"ls", "tem", "rbm"} \cap Holds("apply"))
     /\ Goto("apply", "a_idle")
     /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, rlocks, queue, res,
                    out, wjob, wi, wcom, wset, open, lane, evHist, applyLog,
@@ -560,7 +690,8 @@ ApplyHeal ==
     /\ pc["apply"] = "a_idle"
     /\ cur # dur \/ ~IsPrefix(dur, chain)
     /\ Free("gather")
-    /\ Take("apply", "tem")
+    /\ Free("rbm") /\ Free("tem")
+    /\ owner' = [owner EXCEPT !["rbm"] = "apply", !["tem"] = "apply"]
     /\ batch' = <<>>
     /\ Goto("apply", "a_heal")
     /\ UNCHANGED <<cur, snap, cand, res>> /\ UNCHANGED ApplyVars
@@ -627,10 +758,11 @@ ApplyDone ==
 
 \* In English: "Any step of the apply goroutine."
 \* Literally: "the disjunction of its actions."
-Apply == ApplyGather \/ ApplyStart \/ ApplyLockW \/ ApplyCheck \/ ApplyPrePub
-         \/ ApplySubmit \/ ApplyResult \/ ApplyPub1 \/ ApplyPub2
-         \/ ApplyHeal \/ ApplyHealTrunc \/ ApplyHealUndo \/ ApplyHeal1
-         \/ ApplyDone
+Apply == ~ReplayBusy /\
+         (ApplyGather \/ ApplyStart \/ ApplyBegin \/ ApplyLockW \/ ApplyCheck
+          \/ ApplyPrePub \/ ApplySubmit \/ ApplyResult \/ ApplyPub1
+          \/ ApplyPub2 \/ ApplyHeal \/ ApplyHealTrunc \/ ApplyHealUndo
+          \/ ApplyHeal1 \/ ApplyDone)
 
 -----------------------------------------------------------------------------
 (* The peer-driven rollback [D4] *)
@@ -642,30 +774,66 @@ PeerVars == <<nextId, dur, gen, csnap, tsnap, pubSet, rlocks, out, wjob, wi,
               rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom,
               okSets>>
 
-\* In English: "A chain-sync rollback to height p below the chain tip,
-\* reached with chainsyncMutex held; it takes the gather lock's write side
-\* for the rest of the rollback. Or no rollback happens."
+\* In English: "A rollback to height p below the chain tip. A chain-sync
+\* rollback (PeerKind peer) is reached with chainsyncMutex held; it takes
+\* rollbackMutex. A replay-recovery rewind (PeerKind replay) runs on the
+\* apply goroutine, which must be idle, and takes rollbackMutex only. Or no
+\* rollback happens."
 \* Literally: "peer is idle; either the chain is not empty, some p below
-\*   its length becomes rbP of peer, intake and gather become peer's and it
-\*   goes to p_lockF; or it goes to done."
+\*   its length becomes rbP of peer, rbm is free and becomes peer's, and
+\*   for a chain-sync rollback intake is free and becomes peer's too, for a
+\*   recovery the apply goroutine is idle; peer goes to p_begin; or it goes
+\*   to done."
 PeerStart ==
     /\ pc["peer"] = "p_idle"
     /\ \/ /\ Len(chain) >= 1
           /\ \E p \in 0..(Len(chain) - 1) :
                 rbP' = [rbP EXCEPT !["peer"] = p]
-          /\ Free("intake") /\ Free("gather")
-          /\ owner' = [owner EXCEPT !["intake"] = "peer", !["gather"] = "peer"]
-          /\ Goto("peer", "p_lockF")
+          /\ Free("rbm")
+          /\ IF PeerKind = "peer"
+             THEN /\ Free("intake")
+                  /\ owner' = [owner EXCEPT !["intake"] = "peer",
+                                            !["rbm"] = "peer"]
+             ELSE /\ pc["apply"] = "a_idle"
+                  /\ owner' = [owner EXCEPT !["rbm"] = "peer"]
+          /\ Goto("peer", "p_begin")
        \/ /\ Goto("peer", "done") /\ UNCHANGED <<owner, rbP>>
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbTip, undoQ, okExcl>>
     /\ UNCHANGED PeerVars
 
-\* In English: "Take chainsyncBlockfetchMutex."
-\* Literally: "peer is at p_lockF and takes fetch; it goes to p_lockW."
+\* In English: "Begin the durable transition (the generation fence's write
+\* side, taken and dropped: it waits for a header pin to be released)."
+\* Literally: "peer is at p_begin and no pin is held; a chain-sync rollback
+\*   goes to p_gather, a recovery to its first lock."
+PeerBegin ==
+    /\ pc["peer"] = "p_begin"
+    /\ Free("pin")
+    /\ Goto("peer", IF PeerKind = "peer" THEN "p_gather" ELSE FirstLock)
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
+                   okExcl, owner>>
+    /\ UNCHANGED PeerVars
+
+\* In English: "Take blockPipelineGatherMutex's write side for the rest of
+\* the rollback (a chain-sync rollback only)."
+\* Literally: "peer is at p_gather and takes gather; it goes to its first
+\*   lock."
+PeerGather ==
+    /\ pc["peer"] = "p_gather"
+    /\ Take("peer", "gather")
+    /\ Goto("peer", FirstLock)
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
+                   okExcl>>
+    /\ UNCHANGED PeerVars
+
+\* In English: "Take blockInsertMutex (state.go 5504, replay_recovery.go 1118
+\* and 1290), which excludes every chain insert; under FetchNotIns,
+\* chainsyncBlockfetchMutex instead, as at 9c3aae104."
+\* Literally: "peer is at p_lockF and takes ins (fetch under the mutation);
+\*   it goes to p_lockW, or to AfterLocks under InsInsideWriter."
 PeerLockF ==
     /\ pc["peer"] = "p_lockF"
-    /\ Take("peer", "fetch")
-    /\ Goto("peer", "p_lockW")
+    /\ Take("peer", IF "FetchNotIns" \in Mut THEN "fetch" ELSE "ins")
+    /\ Goto("peer", IF "InsInsideWriter" \in Mut THEN AfterLocks ELSE "p_lockW")
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl>>
     /\ UNCHANGED PeerVars
@@ -673,13 +841,28 @@ PeerLockF ==
 \* In English: "Take transactionEventMutex; the preflight reads the
 \* committed blocks above the point to undo."
 \* Literally: "peer is at p_lockW and takes tem; its undo queue becomes the
-\*   undo events of dur above rbP; it goes to p_undo."
+\*   undo events of dur above rbP; it goes to AfterLocks, or to p_lockF
+\*   under InsInsideWriter."
 PeerLockW ==
     /\ pc["peer"] = "p_lockW"
     /\ Take("peer", "tem")
     /\ undoQ' = [undoQ EXCEPT !["peer"] = UndoAbove(dur, rbP["peer"])]
-    /\ Goto("peer", "p_undo")
+    /\ Goto("peer", IF "InsInsideWriter" \in Mut THEN "p_lockF" ELSE AfterLocks)
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, okExcl>>
+    /\ UNCHANGED PeerVars
+
+\* In English: "The preflight finishes a pending rollback intent first
+\* (recoverRollbackIntentLocked, rollback_intent.go 475-552), which runs a
+\* ledger rollback of its own: it waits for ls and the fence's write side
+\* while holding what the caller holds. Only the wait is modelled."
+\* Literally: "peer is at p_intent; ls is free with no read holder and no
+\*   pin is held; peer goes to p_undo."
+PeerIntent ==
+    /\ pc["peer"] = "p_intent"
+    /\ Free("ls") /\ rlocks = {} /\ Free("pin")
+    /\ Goto("peer", "p_undo")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
+                   okExcl, owner>>
     /\ UNCHANGED PeerVars
 
 \* In English: "Emit each undo event on the ordered lane (blocking while it
@@ -700,7 +883,9 @@ PeerUndo ==
             /\ UNCHANGED <<chain, rbTip, owner, pc>>
        ELSE /\ chain' = SubSeq(chain, 1, rbP["peer"])
             /\ rbTip' = SubSeq(chain, 1, rbP["peer"])
-            /\ Release(IF Fix THEN {"fetch"} ELSE {"fetch", "tem"})
+            /\ Release((IF Fix THEN {"ins", "fetch"}
+                                 ELSE {"ins", "fetch", "tem"})
+                       \cap Holds("peer"))
             /\ NoteRollbackAct
             /\ Goto("peer", "p_read")
             /\ UNCHANGED <<lane, evHist, undoQ>>
@@ -717,7 +902,7 @@ PeerRead ==
     /\ IF cur = rbTip
        THEN /\ Release(Holds("peer")) /\ Goto("peer", "done")
        ELSE /\ Free("fence")
-            /\ Goto("peer", IF Target /\ ~Fix THEN "p_lockW2" ELSE "p_sub")
+            /\ Goto("peer", IF Single /\ ~Fix THEN "p_lockW2" ELSE "p_sub")
             /\ UNCHANGED owner
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl>>
@@ -788,7 +973,8 @@ PeerPub2 ==
 
 \* In English: "Any step of the peer rollback."
 \* Literally: "the disjunction of its actions."
-Peer == PeerStart \/ PeerLockF \/ PeerLockW \/ PeerUndo \/ PeerRead
+Peer == PeerStart \/ PeerBegin \/ PeerGather \/ PeerLockF \/ PeerLockW
+        \/ PeerIntent \/ PeerUndo \/ PeerRead
         \/ PeerLockW2 \/ PeerSub \/ PeerResult \/ PeerPub1 \/ PeerPub2
 
 -----------------------------------------------------------------------------
@@ -801,21 +987,41 @@ RecovVars == <<nextId, dur, gen, csnap, tsnap, pubSet, rlocks, out,
                rbTip, sj, rres, rcg, closed, okDurable, okMono, okChunk,
                okPost, okPostCom, okSets>>
 
-\* In English: "Reconciliation picks an ancestor at height p and takes the
-\* gather lock and then transactionEventMutex [D5]."
+\* In English: "Reconciliation picks an ancestor at height p and takes
+\* rollbackMutex (withRollbackBoundary, state.go 12332)."
 \* Literally: "either dur is not empty, some p below its length becomes
-\*   rbP of recov, gather and tem are free and become recov's, and recov
-\*   goes to q_view; or recov does not run."
+\*   rbP of recov, rbm is free and becomes recov's, and recov goes to
+\*   q_begin; or recov does not run."
 RecovStart ==
     /\ pc["recov"] = "q_idle"
     /\ \/ /\ Len(dur) >= 1
           /\ \E p \in 0..(Len(dur) - 1) : rbP' = [rbP EXCEPT !["recov"] = p]
-          /\ Free("gather") /\ Free("tem")
-          /\ owner' = [owner EXCEPT !["gather"] = "recov", !["tem"] = "recov"]
-          /\ Goto("recov", "q_view")
+          /\ Take("recov", "rbm")
+          /\ Goto("recov", "q_begin")
        \/ /\ Goto("recov", "done") /\ UNCHANGED <<owner, rbP>>
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, undoQ, okExcl>>
     /\ UNCHANGED RecovVars
+
+\* In English: "Begin the durable transition: wait for a header pin."
+\* Literally: "recov is at q_begin and no pin is held; recov goes to
+\*   q_lock."
+RecovBegin ==
+    /\ pc["recov"] = "q_begin"
+    /\ Free("pin")
+    /\ Goto("recov", "q_lock")
+    /\ UNCHANGED <<cur, owner, queue, res, lane, evHist, rbP, undoQ, okExcl>>
+    /\ UNCHANGED <<chain, RecovVars>>
+
+\* In English: "Take the gather lock and then transactionEventMutex [D5]."
+\* Literally: "recov is at q_lock; gather and tem are free and become
+\*   recov's; recov goes to q_view."
+RecovLock ==
+    /\ pc["recov"] = "q_lock"
+    /\ Free("gather") /\ Free("tem")
+    /\ owner' = [owner EXCEPT !["gather"] = "recov", !["tem"] = "recov"]
+    /\ Goto("recov", "q_view")
+    /\ UNCHANGED <<cur, queue, res, lane, evHist, rbP, undoQ, okExcl>>
+    /\ UNCHANGED <<chain, RecovVars>>
 
 \* In English: "Under the mutex, read currentTip and build the undo list
 \* from the applied blocks above the ancestor up to that tip's height
@@ -849,9 +1055,11 @@ RecovFence ==
 \* current code marks the context; the target writer must run a job for a
 \* holder without taking its mutex again)."
 \* Literally: "recov is at q_sub; queue next appends a truncation job to
-\*   rbP of recov; recov goes to q_wait."
+\*   rbP of recov; recov goes to q_wait. Under NoReentry the writer takes
+\*   its mutex again, which recov already holds."
 RecovSub ==
     /\ pc["recov"] = "q_sub"
+    /\ "NoReentry" \in Mut => Free("tem")
     /\ queue' = Append(queue, [kind |-> "trunc", own |-> "recov",
                                tgt |-> rbP["recov"], fence |-> FALSE])
     /\ Goto("recov", "q_wait")
@@ -866,7 +1074,9 @@ RecovResult ==
     /\ res["recov"] # "none"
     /\ res' = [res EXCEPT !["recov"] = "none"]
     /\ Goto("recov", "q_undo")
-    /\ UNCHANGED <<cur, owner, queue, lane, evHist, rbP, undoQ, okExcl>>
+    /\ IF "ReentryUnlocks" \in Mut THEN Release({"tem"})
+                                     ELSE UNCHANGED owner
+    /\ UNCHANGED <<cur, queue, lane, evHist, rbP, undoQ, okExcl>>
     /\ UNCHANGED <<chain, RecovVars>>
 
 \* In English: "Emit the undo events after the commit, mutex held."
@@ -915,7 +1125,8 @@ RecovPub2 ==
 
 \* In English: "Any step of the reconciliation rollback."
 \* Literally: "the disjunction of its actions."
-Recov == RecovStart \/ RecovView \/ RecovFence \/ RecovSub \/ RecovResult
+Recov == RecovStart \/ RecovBegin \/ RecovLock \/ RecovView \/ RecovFence
+         \/ RecovSub \/ RecovResult
          \/ RecovUndo
          \/ RecovPub1 \/ RecovPub2
 
@@ -931,8 +1142,12 @@ SubVars == <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks, out,
 
 \* In English: "Does submitter s open its transaction itself (the current
 \* code, or the bypass mutation)?"
-\* Literally: "Mode is not target, or BypassWriter is a mutation."
-Direct == ~Target \/ "BypassWriter" \in Mut
+\* Literally: "Mode is not the single writer and FenceOutsideWriter is not a
+\*   mutation, or BypassWriter is a mutation." In the owner plan a
+\*   background job keeps its own transaction; FenceOutsideWriter models
+\*   routing it through the writer while it holds the fence lock.
+Direct == (~Single /\ "FenceOutsideWriter" \notin Mut)
+          \/ "BypassWriter" \in Mut
 
 \* In English: "A background submitter starts its next job, or ends after
 \*   MaxJobs."
@@ -1196,6 +1411,56 @@ Work(w) == WorkTake(w) \/ WorkOpen(w) \/ WorkFence(w) \/ WorkCommit(w)
            \/ WorkPost(w) \/ WorkResult(w) \/ WorkExit(w)
 
 -----------------------------------------------------------------------------
+(* Header admission: chainsyncMutex, the generation pin, then the inner lock *)
+
+\* In English: "The variables header-admission steps leave alone."
+\* Literally: "a tuple of variables."
+HdrVars == <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks, queue,
+             res, out, wjob, wi, wcom, wset, open, lane, evHist, applyLog,
+             setHas, batch, snap, cand, rbP, rbTip, undoQ, sj, rres, rcg,
+             closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
+             okExcl>>
+
+\* In English: "Header admission takes chainsyncMutex."
+\* Literally: "hdr is idle and takes intake; it goes to h_pin."
+HdrStart ==
+    /\ pc["hdr"] = "h_idle"
+    /\ Take("hdr", "intake")
+    /\ Goto("hdr", "h_pin")
+    /\ UNCHANGED HdrVars
+
+\* In English: "Take the generation pin (the fence's shared side,
+\* chainsync.go: a header crypto-verification pin)."
+\* Literally: "hdr is at h_pin and takes pin; it goes to h_inner."
+HdrPin ==
+    /\ pc["hdr"] = "h_pin"
+    /\ Take("hdr", "pin")
+    /\ Goto("hdr", "h_inner")
+    /\ UNCHANGED HdrVars
+
+\* In English: "Under the pin, take chainsyncBlockfetchMutex (or, under
+\* PinTakesIns, blockInsertMutex)."
+\* Literally: "hdr is at h_inner and takes fetch (ins under the mutation);
+\*   it goes to h_end."
+HdrInner ==
+    /\ pc["hdr"] = "h_inner"
+    /\ Take("hdr", IF "PinTakesIns" \in Mut THEN "ins" ELSE "fetch")
+    /\ Goto("hdr", "h_end")
+    /\ UNCHANGED HdrVars
+
+\* In English: "Admit the header and release everything."
+\* Literally: "hdr is at h_end; it releases every lock it holds and ends."
+HdrEnd ==
+    /\ pc["hdr"] = "h_end"
+    /\ Release(Holds("hdr"))
+    /\ Goto("hdr", "done")
+    /\ UNCHANGED HdrVars
+
+\* In English: "Any step of header admission."
+\* Literally: "the disjunction of its actions."
+Hdr == HdrStart \/ HdrPin \/ HdrInner \/ HdrEnd
+
+-----------------------------------------------------------------------------
 (* Tip readers, the ordered-lane subscriber and Close *)
 
 \* In English: "The variables reader, subscriber and Close steps leave
@@ -1301,7 +1566,8 @@ Terminated ==
 \* Literally: "the disjunction of every action, and Terminated with vars
 \*   unchanged."
 Next ==
-    \/ ExtAdd \/ ExtDone \/ Apply \/ Peer \/ Recov
+    \/ ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU \/ ExtDone \/ Apply \/ Peer
+    \/ Recov \/ Hdr
     \/ \E s \in Submitters : Sub(s)
     \/ \E w \in Workers : Work(w)
     \/ \E r \in Readers : ReadStart(r) \/ ReadEnd(r)
@@ -1317,7 +1583,9 @@ Spec == Init /\ [][Next]_vars
 \* step (weak fairness); readers are not required to run."
 \* Literally: "Spec, and weak fairness for the chain, apply, peer, recov,
 \*   each submitter, each worker, the subscriber and Close."
-FairSpec == Spec /\ WF_vars(ExtAdd \/ ExtDone) /\ WF_vars(Apply)
+FairSpec == Spec /\ WF_vars(ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU
+                           \/ ExtDone)
+            /\ WF_vars(Hdr) /\ WF_vars(Apply)
             /\ WF_vars(Peer) /\ WF_vars(Recov)
             /\ \A s \in Submitters : WF_vars(Sub(s))
             /\ \A w \in Workers : WF_vars(Work(w))
@@ -1433,12 +1701,23 @@ ReadersSeePublished == \A r \in Readers : rres[r] \in pubSet
 \*   publish steps, fetch at p_lockF, fence at the fence steps, none
 \*   otherwise."
 Wants(p) ==
-    CASE pc[p] \in {"a_lockW", "p_lockW", "p_lockW2", "s_lockW"} -> "tem"
+    CASE pc[p] \in {"a_lockW", "p_lockW", "p_lockW2", "s_lockW", "q_lock",
+                    "x_lockW"} -> "tem"
       [] pc[p] = "a_idle" /\ (cur # dur \/ ~IsPrefix(dur, chain)) -> "tem"
+      [] pc[p] = "q_sub" /\ "NoReentry" \in Mut              -> "tem"
       [] pc[p] \in {"a_wait", "p_wait", "q_wait", "s_wait"}    -> "db"
       [] pc[p] \in {"a_pub1", "a_prepub", "a_heal1", "p_pub1",
-                    "q_pub1"}                                  -> "ls"
-      [] pc[p] = "p_lockF"                                     -> "fetch"
+                    "q_pub1", "p_intent"}                      -> "ls"
+      [] pc[p] \in {"a_begin", "p_begin", "q_begin", "a_pub2", "p_pub2",
+                    "q_pub2"}                                  -> "gf"
+      [] pc[p] = "p_lockF" /\ "FetchNotIns" \in Mut           -> "fetch"
+      [] pc[p] = "x_lockI"
+         \/ (pc[p] = "p_lockF" /\ "FetchNotIns" \notin Mut)    -> "ins"
+      [] pc[p] = "p_gather"                                    -> "gather"
+      [] pc[p] = "h_idle"                                      -> "intake"
+      [] pc[p] = "h_pin"                                       -> "pin"
+      [] pc[p] = "h_inner" /\ "PinTakesIns" \in Mut           -> "ins"
+      [] pc[p] = "h_inner"                                     -> "fetch"
       [] pc[p] \in {"p_read", "q_fence", "s_fence", "w_fence"} -> "fence"
       [] OTHER                                                 -> "none"
 \* In English: "A goroutine waiting for a lock, or for a pool worker, holds
@@ -1469,6 +1748,55 @@ NoLockAcrossBlockingPublish ==
         /\ Holds(p) = {}
         /\ p \in Workers => Holds(wjob[p].own) = {}
 
+\* In English: "The locks a header-admission goroutine holding the generation
+\* pin may wait for: chainsyncBlockfetchMutex, and blockInsertMutex under the
+\* PinTakesIns mutation."
+\* Literally: "{fetch}, plus ins under PinTakesIns."
+PinWants == IF "PinTakesIns" \in Mut THEN {"fetch", "ins"} ELSE {"fetch"}
+
+\* In English: "Nobody waits for ls or the fence's write side (a durable
+\* transition's begin, a publication) while holding a lock that a pin holder
+\* may wait for: the pin holder would never release the pin."
+\* Literally: "for every goroutine p waiting for ls or gf, p holds none of
+\*   PinWants."
+PinSafe ==
+    \A p \in Procs : Wants(p) \in {"ls", "gf"} => Holds(p) \cap PinWants = {}
+
+\* In English: "The writer never waits for its own mutex: a caller that
+\* already holds it runs its job re-entrantly."
+\* Literally: "no goroutine wants tem while owning it."
+NoSelfWait == \A p \in Procs : ~(Wants(p) = "tem" /\ owner["tem"] = p)
+
+\* In English: "A re-entrant job's return does not release the mutex its
+\* caller still holds: the applied-state rollback holds the writer mutex
+\* from its read to its publish."
+\* Literally: "while recov is past its truncation job and before its
+\*   publish ends, recov holds tem."
+ReentryKeepsLock ==
+    pc["recov"] \in {"q_undo", "q_pub1", "q_pub2"} => owner["tem"] = "recov"
+
+\* In English: "Every post-commit step list ran to its end before the job
+\* reported its result."
+\* Literally: "a worker about to deliver its result has run every step of
+\*   the canonical list."
+StepsComplete ==
+    \A w \in Workers :
+        pc[w] = "w_res" => wi[w] = Len(Canon(wjob[w].kind))
+
+\* In English: "No transaction's Apply event reached the lane before the
+\* transaction committed."
+\* Literally: "every Apply event in evHist names a block in applyLog."
+EventsAfterCommit ==
+    \A i \in 1..Len(evHist) :
+        evHist[i].k = "apply" => evHist[i].b \in Range(applyLog)
+
+\* In English: "No chain insert ran while a rollback held blockInsertMutex
+\* (an action property: every step that adds a block finds ins free)."
+\* Literally: "always, a step that changes nextId starts with ins free or
+\*   held by the insert itself (the InsertUnderWriter mutation)."
+InsertExcluded ==
+    [][nextId' # nextId => owner["ins"] \in {"none", "ext"}]_vars
+
 \* In English: "Once everything has run, the published tip is the durable
 \* tip."
 \* Literally: "Terminated implies tsnap's tip is dur."
@@ -1489,6 +1817,10 @@ ConvergedEvents ==
 \* Literally: "eventually always: the queue is empty and every worker has
 \*   no job."
 JobsComplete == <>[](queue = <<>> /\ \A w \in Workers : wjob[w] = NoJob)
+\* In English: "The header admission completes: it is not deadlocked with a
+\* rollback over the pin and the locks beneath it."
+\* Literally: "eventually hdr is at done."
+HdrAdmits == <>(pc["hdr"] = "done")
 \* In English: "Close returns."
 \* Literally: "eventually closer is at done."
 CloseJoins == <>(pc["closer"] = "done")
