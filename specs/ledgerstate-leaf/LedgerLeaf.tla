@@ -47,13 +47,26 @@
 (* chain add under the pin, the epoch tick. A writer is any goroutine that *)
 (* runs Begin -> commit -> publish -> finish. Go's RWMutex: a blocked      *)
 (* Lock call stops new RLock calls.                                        *)
+(*                                                                         *)
+(* Fold (added at 9963ede29, ledger/internal/tip/fence.go and              *)
+(* generations.go; DESIGN-tip-machine.md decision 8, section 2 M3):        *)
+(*   "fence"  the spec above, unchanged.                                   *)
+(*   "refuse" tip.Fence becomes a reader machine: pins are a count, every  *)
+(*            machine input is one action, a writer that meets pins is     *)
+(*            parked and counted in before its wake, a queued writer holds *)
+(*            back new pins, and a pin request that is held back fails at  *)
+(*            once.                                                        *)
+(*   "park"   the same, but a held-back request waits and re-checks its   *)
+(*            generation on wake, as Fence.Hold does (RLock, then current).*)
+(* Fold actions are the F* definitions below; each cites its Go source.    *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets, TLC
+EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 CONSTANTS
     Owner,          \* "ledger" (9c3aae104) | "gate" (plan)
     Order,          \* "LsFirst": publisher takes ls then fence; "FenceFirst": fence then ls
     Mut,            \* set of mutations, each backing a *Bug.cfg, and the Await variant
+    Fold,           \* "fence" (today: RWMutex fence) | "refuse" | "park" (pin counter in a machine)
     Writers, Sessions, Pinners,
     BareWriters,    \* writers that publish with no Begin/finish bracket and no commit
     Rounds          \* transitions per writer
@@ -71,10 +84,17 @@ VARIABLES
     pseq,               \* seq a pinner saw before its attempt
     snapGen, snapDur,   \* each session's snapshot
     pinGen,             \* generation a pinner pinned
-    rounds              \* rounds left per writer
+    rounds,             \* rounds left per writer
+    pins,               \* Fold only: pins held (the machine's count)
+    pub,                \* Fold only: the writer whose publish is admitted, or NONE
+    queue,              \* Fold only: writers parked on a Park effect, in order
+    want                \* Fold only: the generation a pinner asked to pin
+
+\* The machine's variables; constant when Fold = "fence".
+fv == <<pins, pub, queue, want>>
 
 vars == <<wpc, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
-          pseq, snapGen, snapDur, pinGen, rounds>>
+          pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
 
 Has(m) == m \in Mut
 
@@ -100,23 +120,24 @@ WStart(w) ==
     /\ wpc[w] = "Idle" /\ rounds[w] > 0
     /\ wpc' = [wpc EXCEPT ![w] = IF w \in BareWriters THEN "P1" ELSE "Begin"]
     /\ rounds' = [rounds EXCEPT ![w] = @ - 1]
-    /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen>>
 
 \* Lock, add, unlock: nothing intervenes, so one action
 WBegin(w) ==
+    /\ Fold = "fence"
     /\ wpc[w] = "Begin"
     /\ Has("BeginWithoutFence") \/ FenceFree
     /\ trans' = trans + 1
     /\ wpc' = [wpc EXCEPT ![w] = "Commit"]
-    /\ UNCHANGED <<spc, ppc, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, spc, ppc, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 WCommit(w) ==
     /\ wpc[w] = "Commit"
     /\ durable' = durable + 1
     /\ wpc' = [wpc EXCEPT ![w] = AfterCommit]
-    /\ UNCHANGED <<spc, ppc, trans, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, spc, ppc, trans, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the first publish lock: ls (LsFirst) or the fence (FenceFirst)
@@ -126,11 +147,12 @@ WP1(w) ==
          THEN /\ LsFree /\ lw' = w /\ UNCHANGED fw
          ELSE /\ FenceFree /\ fw' = w /\ UNCHANGED lw
     /\ wpc' = [wpc EXCEPT ![w] = "P2"]
-    /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fr, lr, seq,
+    /\ UNCHANGED <<fv, spc, ppc, trans, durable, gen, pubDur, fr, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the second lock, then publish both snapshots, notify, release both
 WP2(w) ==
+    /\ Fold = "fence"
     /\ wpc[w] = "P2"
     /\ IF Order = "LsFirst"
          THEN (Has("PublishWithoutFence") \/ FenceFree)
@@ -142,7 +164,7 @@ WP2(w) ==
     /\ wpc' = [wpc EXCEPT ![w] =
                   IF w \in BareWriters \/ Has("EndBeforePublish") THEN "Notify"
                   ELSE IF Has("NotifyEarly") THEN "Notify" ELSE "Finish"]
-    /\ UNCHANGED <<spc, ppc, trans, durable, fr, lr, pseq, snapGen, snapDur,
+    /\ UNCHANGED <<fv, spc, ppc, trans, durable, fr, lr, pseq, snapGen, snapDur,
                    pinGen, rounds>>
 
 \* finish: lock, add -1, unlock
@@ -153,7 +175,7 @@ WFinish(w) ==
     /\ wpc' = [wpc EXCEPT ![w] =
                   IF wpc[w] = "Finish0" THEN "P1"
                   ELSE IF Has("NotifyEarly") THEN Idle(w) ELSE "Notify"]
-    /\ UNCHANGED <<spc, ppc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
+    /\ UNCHANGED <<fv, spc, ppc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
                    snapGen, snapDur, pinGen, rounds>>
 
 \* notifyTxValidationSettled. Correct: after the change it reports.
@@ -164,7 +186,7 @@ WNotify(w) ==
     /\ wpc' = [wpc EXCEPT ![w] =
                   IF Has("NotifyEarly") /\ ~Has("EndBeforePublish")
                     THEN "Finish" ELSE Idle(w)]
-    /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr,
+    /\ UNCHANGED <<fv, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* ---- validation sessions ----
@@ -174,16 +196,17 @@ SSnap(s) ==
     /\ snapGen' = [snapGen EXCEPT ![s] = gen]
     /\ snapDur' = [snapDur EXCEPT ![s] = pubDur]
     /\ spc' = [spc EXCEPT ![s] = IF Has("NoFence") THEN "Check" ELSE "Lock"]
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, pinGen, rounds>>
 
 SLock(s) ==
+    /\ Fold = "fence"
     /\ spc[s] = "Lock"
     /\ CanRLock
     /\ fr' = fr \cup {s}
     /\ spc' = [spc EXCEPT ![s] = IF Has("SessionTakesLs") THEN "LockLs" ELSE "Check"]
     /\ UNCHANGED lr
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* bug: the session also takes the ls read lock while holding the fence
@@ -192,7 +215,7 @@ SLockLs(s) ==
     /\ CanLsRLock
     /\ lr' = lr \cup {s}
     /\ spc' = [spc EXCEPT ![s] = "Check"]
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, seq,
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 SCheck(s) ==
@@ -201,16 +224,17 @@ SCheck(s) ==
        IN IF Has("NoCheck") \/ current
             THEN spc' = [spc EXCEPT ![s] = "Mut"]
             ELSE spc' = [spc EXCEPT ![s] = "Stale"]
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the mutation, then release (commit() runs under the R lock)
 SMut(s) ==
+    /\ Fold = "fence"
     /\ spc[s] = "Mut"
     /\ spc' = [spc EXCEPT ![s] = "Done"]
     /\ fr' = fr \ {s}
     /\ lr' = lr \ {s}
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 SStale(s) ==
@@ -218,7 +242,7 @@ SStale(s) ==
     /\ spc' = [spc EXCEPT ![s] = "Done"]
     /\ fr' = fr \ {s}
     /\ lr' = lr \ {s}
-    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
+    /\ UNCHANGED <<fv, wpc, ppc, trans, durable, gen, pubDur, fw, lw, seq, 
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* In English: Repin waits through Generations.AwaitSettled(ctx) (the P5
@@ -236,6 +260,7 @@ Awaits == Has("Await") \/ Has("AwaitNoRecheck")
 \* tries to pin it; on failure it waits for the settled channel it obtained
 \* before the attempt.
 PTry(p) ==
+    /\ Fold = "fence"
     /\ ppc[p] = "Try"
     /\ IF trans = 0
          THEN \* a current generation exists: R-lock, re-check, hold
@@ -243,14 +268,14 @@ PTry(p) ==
               /\ pinGen' = [pinGen EXCEPT ![p] = gen]
               /\ fr' = fr \cup {p}
               /\ ppc' = [ppc EXCEPT ![p] = "Held"]
-              /\ UNCHANGED <<pseq>>
+              /\ UNCHANGED <<fv, pseq>>
          ELSE IF Awaits
            THEN /\ ppc' = [ppc EXCEPT ![p] = "Await"]
-                /\ UNCHANGED <<pseq, pinGen, fr>>
+                /\ UNCHANGED <<fv, pseq, pinGen, fr>>
            ELSE /\ pseq' = [pseq EXCEPT ![p] = seq]
                 /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
-                /\ UNCHANGED <<pinGen, fr>>
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
+                /\ UNCHANGED <<fv, pinGen, fr>>
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
                    snapGen, snapDur, rounds>>
 
 \* In English: AwaitSettled takes the current settled channel.
@@ -260,7 +285,7 @@ PAwait(p) ==
     /\ ppc[p] = "Await"
     /\ pseq' = [pseq EXCEPT ![p] = seq]
     /\ ppc' = [ppc EXCEPT ![p] = IF Has("AwaitNoRecheck") THEN "Wait" ELSE "Check"]
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    snapGen, snapDur, pinGen, rounds>>
 
 \* In English: AwaitSettled returns at once if a generation is current now
@@ -270,7 +295,7 @@ PAwait(p) ==
 PCheck(p) ==
     /\ ppc[p] = "Check"
     /\ ppc' = [ppc EXCEPT ![p] = IF trans = 0 THEN "Try" ELSE "Wait"]
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the settled channel closes: a new generation of seq
@@ -278,28 +303,236 @@ PWake(p) ==
     /\ ppc[p] = "Wait"
     /\ seq # pseq[p]
     /\ ppc' = [ppc EXCEPT ![p] = "Try"]
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 \* the queue mutation under the pin, then either release or (bug) a later
 \* ledger read while the pin is still held
 PHeld(p) ==
+    /\ Fold = "fence"
     /\ ppc[p] = "Held"
     /\ IF Has("PinnerReadsLs")
          THEN /\ ppc' = [ppc EXCEPT ![p] = "Later"]
               /\ UNCHANGED fr
          ELSE /\ ppc' = [ppc EXCEPT ![p] = "Done"]
               /\ fr' = fr \ {p}
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
 
 PLater(p) ==
+    /\ Fold = "fence"
     /\ ppc[p] = "Later"
     /\ CanLsRLock
     /\ ppc' = [ppc EXCEPT ![p] = "Done"]
     /\ fr' = fr \ {p}
-    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
+    /\ UNCHANGED <<fv, wpc, spc, trans, durable, gen, pubDur, fw, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds>>
+
+\* ======================================================================
+\* The fold (Fold = "refuse" | "park"): tip.Fence becomes a reader machine.
+\* Dingo 9963ede29 (ledger/internal/tip): fence.go and generations.go are the
+\* "fence" side; the machine is DESIGN-tip-machine.md section 2 (M3) with
+\* decision 8 (option b). The shell's mutex is held for one apply, so every
+\* machine input is ONE action here; the lock is not modelled. State:
+\* pins (a count), pub (an admitted publish), queue (parked writers). Effects:
+\* Park (the shell blocks the caller on a channel after unlocking) and Wake
+\* (a separate step: the machine has already counted the waiter in).
+\* Writers: Begin and Publish wait for no pins; Finish waits for nothing (no
+\* pin can be held while a transition is open). Writer preference: a queued
+\* writer holds back new pins. Only Order = "LsFirst" is modelled.
+\* ======================================================================
+
+\* In English: a pin request is held back by a queued writer (writer
+\* preference) or an admitted publish; NoWriterPref drops the queue test,
+\* ParkOnPins (park only) holds a reader back for any held pin.
+\* Literally: HeldBack is the machine's answer to Pin before it looks at the
+\* generation.
+HeldBack ==
+    \/ (queue # <<>> /\ ~Has("NoWriterPref"))
+    \/ pub # NONE
+    \/ (Has("ParkOnPins") /\ pins > 0)
+
+\* In English: Pin(generation) only succeeds while the generation stands.
+\* Literally: no transition open and the published generation is g.
+Stands(g) == trans = 0 /\ gen = g
+
+\* In English: when the last pin leaves (or a publish ends) the machine
+\* counts the waiting writers in before waking them: a Begin adds its
+\* transition, a Publish is admitted. Adm is the last-pin case. HeadOnly (the
+\* mutation) counts in only the head, which strands a second parked Begin.
+\* Literally: LeadB is how many writers at the head of the queue wait for
+\* Begin (a count of the prefixes that are all ParkB). Begins are admitted
+\* together, since a counted-in Begin takes nothing exclusive; the first
+\* waiting Publish after them is admitted too, and the drain stops there
+\* (an admitted publish is exclusive). Taken(a) is how many leave the queue.
+LeadB == IF Has("HeadOnly")
+           THEN (IF queue # <<>> /\ wpc[queue[1]] = "ParkB" THEN 1 ELSE 0)
+           ELSE Cardinality({i \in 1..Len(queue) :
+                               \A j \in 1..i : wpc[queue[j]] = "ParkB"})
+PubNext == /\ LeadB < Len(queue) /\ wpc[queue[LeadB + 1]] = "ParkP"
+           /\ (~Has("HeadOnly") \/ LeadB = 0)
+Adm == pins = 1 /\ queue # <<>> /\ ~Has("UnpinNoAdmit")
+Taken(a) == IF a THEN LeadB + (IF PubNext THEN 1 ELSE 0) ELSE 0
+TransAfter(a) == IF a THEN trans + LeadB ELSE trans
+PubAfter(a) == IF a /\ PubNext THEN queue[LeadB + 1] ELSE pub
+QueueAfter(a) == SubSeq(queue, Taken(a) + 1, Len(queue))
+WpcAfter(a, base) ==
+    [w \in Writers |->
+        IF \E i \in 1..Taken(a) : queue[i] = w
+          THEN (IF wpc[w] = "ParkB" THEN "WokenB" ELSE "WokenP")
+          ELSE base[w]]
+
+\* Unpin: one apply. NotifyUnderLock: the wake needs the write side, so an
+\* unpin with a writer queued waits until it is the only pin.
+UnpinOK == ~Has("NotifyUnderLock") \/ queue = <<>> \/ pins = 1
+UnpinFx ==
+    /\ UnpinOK
+    /\ pins' = IF Has("LeakPin") THEN pins ELSE pins - 1
+    /\ queue' = QueueAfter(Adm)
+    /\ trans' = TransAfter(Adm)
+    /\ pub' = PubAfter(Adm)
+    /\ wpc' = WpcAfter(Adm, wpc)
+
+\* ---- writers (fence.go Begin 75, Publish 98) ----
+\* Begin: admitted at once when no pin, no admitted publish and nobody queued
+\* (FIFO); otherwise Park. BeginUnderPin: ignores pins.
+FBegin(w) ==
+    /\ Fold # "fence" /\ wpc[w] = "Begin"
+    /\ IF (pins = 0 \/ Has("BeginUnderPin")) /\ pub = NONE /\ queue = <<>>
+         THEN /\ trans' = trans + 1
+              /\ wpc' = [wpc EXCEPT ![w] = "Commit"]
+              /\ UNCHANGED queue
+         ELSE /\ queue' = Append(queue, w)
+              /\ wpc' = [wpc EXCEPT ![w] = "ParkB"]
+              /\ UNCHANGED trans
+    /\ UNCHANGED <<spc, ppc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
+                   snapGen, snapDur, pinGen, rounds, pins, pub, want>>
+
+\* Publish input: admitted (pub set) or Park. PubUnderPin: ignores pins.
+FPub(w) ==
+    /\ Fold # "fence" /\ wpc[w] = "P2"
+    /\ IF (pins = 0 \/ Has("PubUnderPin")) /\ pub = NONE /\ queue = <<>>
+         THEN /\ pub' = w
+              /\ wpc' = [wpc EXCEPT ![w] = "PubStore"]
+              /\ UNCHANGED queue
+         ELSE /\ queue' = Append(queue, w)
+              /\ wpc' = [wpc EXCEPT ![w] = "ParkP"]
+              /\ UNCHANGED pub
+    /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, pinGen, rounds, pins, want>>
+
+\* The shell stores both snapshots and feeds Published; the publish ends, the
+\* ls lock is released, the settle channel is swapped, the next writer is
+\* counted in.
+FPubStore(w) ==
+    /\ Fold # "fence" /\ wpc[w] = "PubStore"
+    /\ LET a == pins = 0 /\ queue # <<>>
+       IN /\ queue' = QueueAfter(a)
+          /\ trans' = TransAfter(a)
+          /\ pub' = IF a /\ PubNext THEN queue[LeadB + 1] ELSE NONE
+          /\ wpc' = WpcAfter(a, [wpc EXCEPT ![w] =
+                IF w \in BareWriters \/ Has("EndBeforePublish")
+                  THEN "Notify" ELSE "Finish"])
+    /\ gen' = gen + 1
+    /\ pubDur' = durable
+    /\ seq' = seq + 1
+    /\ lw' = NONE
+    /\ UNCHANGED <<spc, ppc, durable, fw, fr, lr, pseq, snapGen, snapDur,
+                   pinGen, rounds, pins, want>>
+
+\* Wake: the shell unblocks a writer the machine already counted in.
+FWake(w) ==
+    /\ Fold # "fence" /\ wpc[w] \in {"WokenB", "WokenP"}
+    /\ wpc' = [wpc EXCEPT ![w] = IF @ = "WokenB" THEN "Commit" ELSE "PubStore"]
+    /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
+
+\* ---- validation sessions: IfCurrent as Pin, mutate, Unpin ----
+\* Refuse: a held-back request is stale at once. Park: it waits for the
+\* machine to open, then re-checks.
+FSPin(s) ==
+    /\ Fold # "fence" /\ spc[s] = "Lock"
+    /\ IF HeldBack
+         THEN /\ spc' = [spc EXCEPT ![s] = IF Fold = "park" THEN "Parked" ELSE "Stale"]
+              /\ UNCHANGED pins
+         ELSE IF Stands(snapGen[s])
+                THEN /\ spc' = [spc EXCEPT ![s] = "Mut"] /\ pins' = pins + 1
+                ELSE /\ spc' = [spc EXCEPT ![s] = "Stale"] /\ UNCHANGED pins
+    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, pinGen, rounds, pub, queue, want>>
+
+\* Wake of a parked session: re-check the generation. NoRecheck admits it.
+FSWake(s) ==
+    /\ Fold = "park" /\ spc[s] = "Parked" /\ ~HeldBack
+    /\ IF Has("NoRecheck") \/ Stands(snapGen[s])
+         THEN /\ spc' = [spc EXCEPT ![s] = "Mut"] /\ pins' = pins + 1
+         ELSE /\ spc' = [spc EXCEPT ![s] = "Stale"] /\ UNCHANGED pins
+    /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, pinGen, rounds, pub, queue, want>>
+
+\* the mutation, then Unpin (the commit runs under the pin)
+FSMut(s) ==
+    /\ Fold # "fence" /\ spc[s] = "Mut"
+    /\ spc' = [spc EXCEPT ![s] = "Done"]
+    /\ UnpinFx
+    /\ UNCHANGED <<ppc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
+                   snapGen, snapDur, pinGen, rounds, want>>
+
+\* ---- header pinners (generations.go Pin 86, AwaitSettled 133) ----
+\* Try: read the standing generation (want) and the settle sequence; with no
+\* generation, wait for a settle. Req: the Pin(want) input.
+FPTry(p) ==
+    /\ Fold # "fence" /\ ppc[p] = "Try"
+    /\ pseq' = [pseq EXCEPT ![p] = seq]
+    /\ IF trans = 0
+         THEN /\ want' = [want EXCEPT ![p] = gen]
+              /\ ppc' = [ppc EXCEPT ![p] = "Req"]
+         ELSE /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
+              /\ UNCHANGED want
+    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   snapGen, snapDur, pinGen, rounds, pins, pub, queue>>
+
+FPReq(p) ==
+    /\ Fold # "fence" /\ ppc[p] = "Req"
+    /\ IF HeldBack
+         THEN /\ ppc' = [ppc EXCEPT ![p] = IF Fold = "park" THEN "Parked" ELSE "Wait"]
+              /\ UNCHANGED <<pins, pinGen>>
+         ELSE IF Stands(want[p])
+                THEN /\ ppc' = [ppc EXCEPT ![p] = "Held"] /\ pins' = pins + 1
+                     /\ pinGen' = [pinGen EXCEPT ![p] = want[p]]
+                ELSE /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
+                     /\ UNCHANGED <<pins, pinGen>>
+    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, rounds, pub, queue, want>>
+
+FPWake(p) ==
+    /\ Fold = "park" /\ ppc[p] = "Parked" /\ ~HeldBack
+    /\ IF Has("NoRecheck") \/ Stands(want[p])
+         THEN /\ ppc' = [ppc EXCEPT ![p] = "Held"] /\ pins' = pins + 1
+              /\ pinGen' = [pinGen EXCEPT ![p] = want[p]]
+         ELSE /\ ppc' = [ppc EXCEPT ![p] = "Wait"]
+              /\ UNCHANGED <<pins, pinGen>>
+    /\ UNCHANGED <<wpc, spc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+                   pseq, snapGen, snapDur, rounds, pub, queue, want>>
+
+\* the queue mutation under the pin, then Unpin (PinnerReadsLs: a ledger read
+\* first; PinLoop: the pinner pins again, for the starvation config)
+FPHeld(p) ==
+    /\ Fold # "fence" /\ ppc[p] = "Held"
+    /\ IF Has("PinnerReadsLs")
+         THEN /\ ppc' = [ppc EXCEPT ![p] = "Later"]
+              /\ UNCHANGED <<pins, queue, trans, pub, wpc>>
+         ELSE /\ ppc' = [ppc EXCEPT ![p] = IF Has("PinLoop") THEN "Try" ELSE "Done"]
+              /\ UnpinFx
+    /\ UNCHANGED <<spc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
+                   snapGen, snapDur, pinGen, rounds, want>>
+
+FPLater(p) ==
+    /\ Fold # "fence" /\ ppc[p] = "Later" /\ CanLsRLock
+    /\ ppc' = [ppc EXCEPT ![p] = "Done"]
+    /\ UnpinFx
+    /\ UNCHANGED <<spc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
+                   snapGen, snapDur, pinGen, rounds, want>>
 
 Terminated ==
     /\ \A w \in Writers : wpc[w] = "Done"
@@ -318,24 +551,43 @@ Init ==
     /\ snapGen = [s \in Sessions |-> 0] /\ snapDur = [s \in Sessions |-> 0]
     /\ pinGen = [p \in Pinners |-> 0]
     /\ rounds = [w \in Writers |-> Rounds]
+    /\ pins = 0 /\ pub = NONE /\ queue = <<>>
+    /\ want = [p \in Pinners |-> 0]
+
+\* In English: every step one process can take. Fairness is per process.
+WAny(w) == WStart(w) \/ WBegin(w) \/ WCommit(w) \/ WP1(w) \/ WP2(w)
+           \/ WFinish(w) \/ WNotify(w)
+           \/ FBegin(w) \/ FPub(w) \/ FPubStore(w) \/ FWake(w)
+SAny(s) == SSnap(s) \/ SLock(s) \/ SLockLs(s) \/ SCheck(s) \/ SMut(s)
+           \/ SStale(s) \/ FSPin(s) \/ FSWake(s) \/ FSMut(s)
+PAny(p) == PTry(p) \/ PAwait(p) \/ PCheck(p) \/ PWake(p) \/ PHeld(p)
+           \/ PLater(p) \/ FPTry(p) \/ FPReq(p) \/ FPWake(p) \/ FPHeld(p)
+           \/ FPLater(p)
 
 Next ==
-    \/ \E w \in Writers : WStart(w) \/ WBegin(w) \/ WCommit(w) \/ WP1(w)
-                          \/ WP2(w) \/ WFinish(w) \/ WNotify(w)
-    \/ \E s \in Sessions : SSnap(s) \/ SLock(s) \/ SLockLs(s) \/ SCheck(s) \/ SMut(s)
-                           \/ SStale(s)
-    \/ \E p \in Pinners : PTry(p) \/ PAwait(p) \/ PCheck(p) \/ PWake(p) \/ PHeld(p)
-                          \/ PLater(p)
+    \/ \E w \in Writers : WAny(w)
+    \/ \E s \in Sessions : SAny(s)
+    \/ \E p \in Pinners : PAny(p)
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Next)
+
+\* In English: weak fairness for each process separately, so a process that
+\* is continuously able to move eventually does (a writer's park request,
+\* a pinner's retry). WF on all of Next lets pinners loop and starve a writer
+\* by never scheduling it, which is not a finding.
+FoldFair == Spec
+    /\ \A w \in Writers : WF_vars(WAny(w))
+    /\ \A s \in Sessions : WF_vars(SAny(s))
+    /\ \A p \in Pinners : WF_vars(PAny(p))
 
 \* ---------------------------- properties ----------------------------
 
 TypeOK ==
     /\ trans \in Nat /\ durable \in Nat /\ gen \in Nat /\ pubDur \in Nat
     /\ fr \subseteq (Sessions \cup Pinners)
+    /\ pins \in Nat /\ queue \in Seq(Writers)
 
 \* In English: when a session mutates, the state it validated against is still
 \* the published, durable one and no transition is in flight.
@@ -364,9 +616,64 @@ IdleConsistent ==
 \* Literally: when no writer is mid-transition (all Idle/Done, or about to
 \* notify), every waiting pinner has seen an older seq than the current one.
 NoStrandedWaiter ==
-    ((\A w \in Writers : wpc[w] \in {"Idle", "Done"})
-       /\ trans = 0) =>
-        \A p \in Pinners : ppc[p] = "Wait" => seq # pseq[p]
+    /\ ((\A w \in Writers : wpc[w] \in {"Idle", "Done"})
+           /\ trans = 0) =>
+            \A p \in Pinners : ppc[p] = "Wait" => seq # pseq[p]
+    \* Fold: a writer parked on a Park effect has a pin ahead of it or an
+    \* admitted publish; once the last pin leaves, the machine has counted it
+    \* in (the head of the queue is never left behind an empty machine).
+    /\ queue # <<>> => (pins > 0 \/ pub # NONE)
+
+\* In English: Fold only. The machine's pin count is the number of readers
+\* that hold a pin.
+\* Literally: pins equals the sessions at Mut plus the pinners at Held or
+\* Later.
+PinCount ==
+    Fold # "fence" =>
+        pins = Cardinality({s \in Sessions : spc[s] = "Mut"})
+             + Cardinality({p \in Pinners : ppc[p] \in {"Held", "Later"}})
+
+\* In English: Fold = "park" only. A parked reader, woken, always finds its
+\* generation gone: the writer it waited for retires every generation
+\* (Begin opens a transition, Publish stores a new one). Parking never turns
+\* a refusal into a pin; it only delays the same failure until the pins
+\* drain. Holds for park; ParkOnPins (park behind a pin with no writer) is
+\* the mutation that breaks it.
+\* Literally: every parked reader whose wake is enabled has a generation
+\* that no longer stands.
+ParkWakeStale ==
+    /\ \A s \in Sessions : (spc[s] = "Parked" /\ ~HeldBack) => ~Stands(snapGen[s])
+    /\ \A p \in Pinners : (ppc[p] = "Parked" /\ ~HeldBack) => ~Stands(want[p])
+
+\* In English: probe, not a rule. Fails (reachability) when a pinner was
+\* refused although its generation still stands: the refusals the refuse
+\* variant makes where the fence variant would have blocked.
+\* Literally: a pinner at Wait with a standing generation it asked for, while
+\* a writer is queued or publishing.
+NoRefusedStanding ==
+    \A p \in Pinners :
+        ~(ppc[p] = "Wait" /\ want[p] # 0 /\ Stands(want[p])
+          /\ (queue # <<>> \/ pub # NONE))
+
+\* In English: probe. Fails when a pinner parks although its generation
+\* stands.
+NoParkedStanding ==
+    \A p \in Pinners : ~(ppc[p] = "Parked" /\ Stands(want[p]))
+
+\* In English (liveness): every parked waiter is eventually woken: writers
+\* parked on Begin or Publish, and parked readers.
+WaiterWoken ==
+    /\ \A w \in Writers :
+         wpc[w] \in {"ParkB", "ParkP"} ~> wpc[w] \notin {"ParkB", "ParkP"}
+    /\ \A s \in Sessions : spc[s] = "Parked" ~> spc[s] # "Parked"
+    /\ \A p \in Pinners : ppc[p] = "Parked" ~> ppc[p] # "Parked"
+
+\* In English (liveness): a writer that wants to begin or publish is
+\* eventually admitted (writer preference holds new pins back).
+WriterNotStarved ==
+    \A w \in Writers :
+        wpc[w] \in {"Begin", "ParkB", "P2", "ParkP"}
+          ~> wpc[w] \notin {"Begin", "ParkB", "P2", "ParkP"}
 
 \* In English: a lock is taken only while its holders agree.
 FenceExclusive == fw # NONE => fr = {}

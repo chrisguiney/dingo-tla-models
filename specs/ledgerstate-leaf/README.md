@@ -32,6 +32,7 @@ stops new `RLock` calls.
 | `Owner` | `"ledger"` (9c3aae104) or `"gate"` (plan); the protocol is identical, the file records both |
 | `Order` | `"LsFirst"` (publisher takes `ls`, then the fence; today) or `"FenceFirst"` |
 | `Mut` | mutations, one per `*Bug.cfg`, and the `Await` variant (`TargetAwait`, `TargetAwaitLive`) |
+| `Fold` | `"fence"` (the spec above, unchanged: every `Current*` and `Target*` config) or `"refuse"` / `"park"` (the reader machine, below) |
 | `BareWriters` | writers that publish with no transition bracket (publish sites that are not between Begin and finish) |
 
 | Property | Meaning |
@@ -68,3 +69,90 @@ Findings from the model, stated as rules the move must keep:
 
 Abstracted: `leiosSelectionMu`, `transactionEventMutex` (see
 `ledgerstate-write`), validation, the header chain add, the epoch tick.
+
+## The fold: `tip.Fence` as a reader machine (`Fold = "refuse" | "park"`)
+
+Dingo `9963ede29`, `ledger/internal/tip/fence.go` (`Begin` 75, `Publish` 98,
+`Hold` 122, `IfCurrent` 143, `Settled`/`Notify` 159/173) and `generations.go`
+(`Pin` 86, `AwaitSettled` 133). The design is `DESIGN-tip-machine.md`
+decision 8 (option b) and section 2 (M3): pins are a count in the machine, the
+shell's mutex is held for one apply, and a writer that meets pins gets a `Park`
+effect; the shell blocks it on a channel after unlocking, and `Wake` admits it.
+The machine counts the waiter in before the wake. A queued writer holds back
+new pins (writer preference).
+
+How the model reads it. Every machine input is one action; there is no lock.
+
+| Machine input | Action | Rule |
+| --- | --- | --- |
+| `Begin` | `FBegin`, `FWake` | admitted at once if `pins = 0`, no admitted publish and nobody queued; else queued (`ParkB`) |
+| `Publish` | `FPub`, `FPubStore`, `FWake` | same test; admitted sets `pub`; `FPubStore` stores both snapshots, ends the publish, swaps the settle channel |
+| `Finish` | `WFinish` (unchanged) | never waits: no pin can be held while a transition is open |
+| `Pin(g)` | `FSPin`, `FPReq` | held back by a queued writer or an admitted publish, else `pins+1` only if `g` stands |
+| `Unpin` | `FSMut`, `FPHeld`, `FPLater` | `pins-1`; the last pin counts in the queue head |
+| held-back pin | refuse: stale or `Wait` for the settle channel at once. park: `Parked`; `FSWake`/`FPWake` re-check the generation |
+
+Sessions (`IfCurrent`) are pins too: pin, mutate, unpin. A pinner reads the
+generation (`want`), then asks for it. `Order` must be `"LsFirst"`.
+
+| Property | Meaning |
+| --- | --- |
+| `PinCount` | the machine's count equals the readers that hold a pin |
+| `NoStrandedWaiter` (extended) | a queued writer has a pin or an admitted publish ahead of it; the last unpin counted it in |
+| `ParkWakeStale` | park only: a woken parked reader always finds its generation gone |
+| `WaiterWoken` | liveness: every parked writer and reader is woken (`FoldFair`: per-process weak fairness) |
+| `WriterNotStarved` | liveness: a writer that wants `Begin` or `Publish` is admitted while pinners keep pinning (`PinLoop`) |
+| `NoRefusedStanding`, `NoParkedStanding` | probes (the `*ProbeBug` configs): reach a refusal or a park while the generation still stands |
+
+Configs (`-workers 8`; `Sessions = {s1}` keeps the safety runs under 20M
+states: two sessions give 15.6M for refuse and 29M for park, 19.3M and 36M with
+a bare publisher). Distinct states, depth, wall time on this host:
+refuse 1,925,636 / 46 / 9 s; park 2,918,132 / 46 / 11 s; refuse bare 2,253,178
+/ 40 / 9 s; park bare 3,410,414 / 40 / 10 s; refuse live 370,710 / 36 / 78 s;
+park live 574,659 / 36 / 104 s. The `Current*` and `Target*` configs keep their
+verdicts and their distinct-state counts (for example `Current` 3,383,747 /
+45, `TargetAwait` 8,954,293 / 47); a Bug config stops at the first violation,
+so its count varies between runs.
+
+| Config | Expected | Checks |
+| --- | --- | --- |
+| `LeafFoldRefuse`, `LeafFoldPark` | pass | `TypeOK FenceExclusive SessionCommitsCurrent PinStable IdleConsistent NoStrandedWaiter PinCount` (park adds `ParkWakeStale`) |
+| `LeafFoldRefuseBare`, `LeafFoldParkBare` | pass | the same with a bare publisher |
+| `LeafFoldRefuseLive`, `LeafFoldParkLive` | pass | `WaiterWoken`, `WriterNotStarved`, pinners looping |
+| `LeafFoldNoRecheckBug`, `LeafFoldNoRecheckPinBug` | fail | park without the re-check on wake: `SessionCommitsCurrent`, `PinStable` |
+| `LeafFoldNotifyUnderLockBug` | fail | the wake needs the write side: an unpin with a writer parked waits for every other pin; `WaiterWoken` (deadlock check off, the property covers it) |
+| `LeafFoldNoWriterPrefBug` | fail | no writer preference: `WriterNotStarved` |
+| `LeafFoldBeginUnderPinBug`, `LeafFoldPublishUnderPinBug` | fail | `PinStable` (the second needs a bare publisher) |
+| `LeafFoldEndBeforePublishBug` | fail | `IdleConsistent` |
+| `LeafFoldNoAdmitBug`, `LeafFoldWakeHeadOnlyBug` | fail | `NoStrandedWaiter`: the last unpin counts in no one, or only the head |
+| `LeafFoldLeakPinBug` | fail | `PinCount` |
+| `LeafFoldParkOnPinsBug` | fail | `ParkWakeStale` |
+| `LeafFoldPinnerReadsLsBug` | deadlock | the ls rule survives the fold: a parked publisher holds `ls` |
+| `LeafFoldRefuseRefusedProbeBug`, `LeafFoldParkParkedProbeBug` | fail (probes) | a refusal or park with a standing generation is reachable |
+
+Findings:
+
+- Both variants keep `SessionCommitsCurrent`, `PinStable`, `IdleConsistent`
+  and `NoStrandedWaiter`, and both wake every waiter under fairness, with and
+  without a bare publisher.
+- A writer that is queued or publishing retires every generation when it is
+  admitted (Begin opens a transition, Publish stores a new generation). So a
+  pin request held back by a writer can never succeed, in the fence too.
+  Refuse fails it at once; the fence and park make it wait for the pins to
+  drain and then fail it. `ParkWakeStale` is that fact checked.
+- Wake must count in every consecutive queued Begin, not one per wake
+  (`LeafFoldWakeHeadOnlyBug`): Begins take nothing exclusive.
+- The wake must not need the write side (`LeafFoldNotifyUnderLockBug`); the
+  settle swap and the wake of a parked writer run on the unpin that frees it.
+- Writer preference is load-bearing for liveness (`LeafFoldNoWriterPrefBug`).
+- Runtime checks: `SessionCommitsCurrent`, `PinStable`: in `Machine.Pin`,
+  `check.Post(open == 0 && generation == want, ...)`, and in `Begin` and
+  `Published`, `check.Pre(pins == 0, ...)` where the writer is counted in.
+  `PinCount`: `check.Post(pins >= 0)` in `Unpin`, plus the shell's own count of
+  live `Pin` values against `View.Pins` in a debug build. `NoStrandedWaiter`:
+  after every apply, `check.Post(!(queued > 0 && pins == 0 && !publishing))`.
+  `IdleConsistent`: in `Finish`, `check.Post(open > 0 || published >= committed)`.
+  `WaiterWoken`, `WriterNotStarved`: a test (a parked writer returns within a
+  timeout once the pins are released; a writer admitted while readers keep
+  pinning), and `check.Pre(queued == 0, ...)` where a pin is admitted.
+  `ParkWakeStale`: none, it is a statement about a variant not built.
