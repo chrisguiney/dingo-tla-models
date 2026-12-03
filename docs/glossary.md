@@ -337,3 +337,30 @@ Plain-language definitions, with a Go comparison where one helps.
 : A writer job run by a caller that already holds the writer mutex: the
   writer runs it without taking the mutex again, and the job's return leaves
   the mutex with its caller. A writer that locked again would wait on itself.
+
+**Reachability probe** (`Probe` constant, `ProbeUnreached` invariant)
+: A config that asks whether a named state can occur instead of whether a rule
+  holds. The invariant says the state never holds, so TLC finding a violation
+  means the state is reachable and its counterexample is the sequence of
+  inputs that reaches it. A probe that passes shows the state is not reachable.
+  The `*Bug.cfg` suffix marks the first kind.
+
+**Nested bracket** (Dingo)
+: The reward guard's rollback bracket (active count and generation raised on
+  entry, lowered on exit) opened a second time by the same goroutine inside
+  its own, when the tip-floor check after the first truncation rolls back
+  again. Nothing else makes two brackets overlap, since one mutex serializes
+  every rollback. The count then reaches two and the generation is even while
+  a rollback is active.
+
+**Enqueue on the owner** (Go design term)
+: A commit callback or rollback hands work to a goroutine that its owner
+  started and will join, by setting a flag or putting a task in a slot, and
+  never starts a goroutine of its own. The send must not block while the caller
+  holds a lock the owner's job needs, or the two wait for each other.
+
+**Conflict abort** (`ConflictAbort`, Dingo)
+: Badger fails one of two overlapping write transactions on the same rows at
+  commit. The jobs model stands for it by letting a rollback's truncation
+  commit while the epoch boundary's transaction is open; the boundary's
+  transaction then fails and the block goroutine redoes the boundary.

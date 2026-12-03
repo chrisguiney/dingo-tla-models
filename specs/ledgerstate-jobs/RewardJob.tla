@@ -3,16 +3,18 @@
 (* The reward precompute worker and reward credit compaction of Dingo's   *)
 (* LedgerState, against the epoch boundary that consumes a round and the  *)
 (* rollbacks that invalidate one. Mode = "current" is the code at         *)
-(* 9c3aae104; Mode = "target" is the refactor plan's rewardjob.Runner.    *)
+(* fb10c7e19 (first modelled at 9c3aae104); Mode = "target" is the        *)
+(* refactor plan's rewardjob.Runner (P7).                                 *)
 (*                                                                         *)
-(* Dingo (base 9c3aae104, ledger/):                                        *)
+(* Dingo (fb10c7e19, ledger/; the job files are unchanged since           *)
+(* 9c3aae104, only state.go's line numbers moved):                        *)
 (*   [R1] reward_precompute_schedule.go queueRewardPrecompute 117-147:     *)
 (*        under rewardPrecomputeMu the newest transition replaces the     *)
 (*        pending one; a worker is started (go runRewardPrecompute, 125)  *)
 (*        only when none is running, after rewardPrecomputeWG.Add(1).     *)
 (*        Callers: the EpochTransition subscriber (93-109), start-up      *)
-(*        (state.go 3238), the rollback bracket's end (state.go 4890,     *)
-(*        4920-4924) and the pre-Babbage retry (205-212).                 *)
+(*        (state.go 3081), the rollback bracket's exit (state.go 4758,    *)
+(*        4791) and the retry release (schedule 205-212).                 *)
 (*   [R2] runRewardPrecompute 216-241: take pending under the mutex until *)
 (*        none is left or the ledger is closed, then clear running.       *)
 (*   [R3] reward_precompute_chunked.go 438-520: a round resolves in a     *)
@@ -33,36 +35,50 @@
 (*        not already applied, StakeRewardPrecomputeSnapshotGuardOK       *)
 (*        (reward_calculation.go 2624-2663: no rollback active,           *)
 (*        generation unchanged, mark snapshot unchanged). No fence check. *)
-(*   [R5] reward_precompute_chunked.go fenceRewardPrecompute 428-432:     *)
-(*        the boundary bumps rewardPrecomputeFence under                  *)
+(*   [R5] reward_precompute_chunked.go fenceRewardPrecompute 25-32: the   *)
+(*        boundary bumps rewardPrecomputeFence under                      *)
 (*        rewardPrecomputeWriteMu before its transaction opens            *)
-(*        (state.go 8707; mid_epoch_era.go 194). The boundary uses a      *)
+(*        (state.go 8541; mid_epoch_era.go 197). The boundary uses a      *)
 (*        complete precompute or computes the round inline in its own     *)
 (*        transaction (epochengine ApplyStakeRewards).                    *)
-(*   [R6] state.go rollbackWithBlocksAndIntentOptions 4848-4931: under    *)
+(*   [R6] state.go rollbackWithBlocksAndIntentOptions 4716-4799: under    *)
 (*        rewardPrecomputeWriteMu then rewardPrecomputeMu: active+1,      *)
-(*        generation+1, pending and retry cleared; truncation (4942);     *)
-(*        on exit under rewardPrecomputeMu generation+1, active-1, and    *)
-(*        the last overlapping rollback queues the start-up precompute    *)
-(*        and compaction (committed path, 4886-4893).                     *)
+(*        generation+1, pending and retry cleared (a snapshot of both is  *)
+(*        kept for a failed truncation); truncation (4745-4756); on exit  *)
+(*        under rewardPrecomputeMu generation+1, active-1, and the last   *)
+(*        rollback out queues the start-up precompute and compaction      *)
+(*        (committed path, 4757-4760). The caller holds rollbackMutex     *)
+(*        (withRollbackBoundary 4399, peer 5383, reconciliation 12329,    *)
+(*        recoveries): rollbacks never overlap, but enforceDurableTipFloor*)
+(*        (5191, inside the outer bracket, after its commit) can start a  *)
+(*        nested rollbackWithBlocks (13019) on the same goroutine.        *)
 (*   [R7] reward_credit_compaction.go 46-110: queueRewardCreditCompaction *)
 (*        coalesces under rewardPrecomputeMu and starts its job with      *)
 (*        rewardCreditCompactionWG.Go (59); called from the boundary's    *)
-(*        AfterCommit (epochengine reward_calculation.go 1291), start-up  *)
-(*        (state.go 3239) and the rollback exit. compactRewardCreditChunk *)
-(*        133-185 holds rewardPrecomputeWriteMu and skips while a         *)
-(*        rollback is active.                                             *)
-(*   [R8] state.go Close: closed = true (3604), block processing joined   *)
-(*        (3700-3717), subscribers joined (3784-3810), then (3850-3856)   *)
-(*        rewardPrecomputeMu taken once, pending cleared, then            *)
+(*        AfterCommit (epoch_engine.go 81, the engine host), start-up     *)
+(*        (state.go 3082) and the rollback exit (4760, 4799).             *)
+(*        compactRewardCreditChunk 133-185 holds rewardPrecomputeWriteMu  *)
+(*        and skips while a rollback is active.                           *)
+(*   [R8] state.go Close 3402: markClosed (4393) stores closed under      *)
+(*        rollbackMutex, so a rollback in progress finishes first; block  *)
+(*        processing joined (3540), subscribers joined (3610-3650), then  *)
+(*        (3678-3684) rewardPrecomputeMu taken once, pending cleared, then*)
 (*        rewardPrecomputeWG.Wait and rewardCreditCompactionWG.Wait.      *)
+(*   [R9] the pre-Babbage retry: deferStakeRewardPrecompute              *)
+(*        (schedule 160-184) records a retry (generation captured at the  *)
+(*        round's resolve) under rewardPrecomputeMu unless a rollback is  *)
+(*        active or the generation moved; maybeQueueStakeRewardPrecompute-*)
+(*        Retry (188-212, from state.go 9984 after a chunk's publish)     *)
+(*        releases it once the tip reaches the cutoff, again unless a     *)
+(*        rollback is active or the generation moved.                     *)
 (*                                                                         *)
 (* Plan (target): ~/Write path.md "Epoch boundary", ~/Code rules.md       *)
 (* "Goroutines": the fences are fields of rewardjob.Runner and each write *)
 (* checks them as a pre-condition; the runner starts its goroutines in    *)
 (* Start and joins them in Close with one context and one wait group;     *)
-(* callers and commit callbacks only enqueue. With BgWriter a job takes   *)
-(* the writer mutex before rewardPrecomputeWriteMu (M-WRITE's target).    *)
+(* callers and commit callbacks only enqueue (a flag the goroutine        *)
+(* clears, never a blocking send). With BgWriter a job takes the writer   *)
+(* mutex before rewardPrecomputeWriteMu (the plan, user decision).        *)
 (*                                                                         *)
 (* Abstracted: a rollback changes the reward inputs (ver), deletes the    *)
 (* precompute rows of every uncredited round, and may or may not change   *)
@@ -72,8 +88,9 @@
 (* callback; with DropRollback it may also remove the latest committed    *)
 (* boundary, once. The EpochTransition subscriber                         *)
 (* is folded into the boundary's after-commit step. Compaction does one   *)
-(* chunk per run and never fails (no retry timer). The pre-Babbage retry  *)
-(* and the rollback's restore-on-failure path are left out.               *)
+(* chunk per run and never fails (no retry timer). The rollback's         *)
+(* restore-on-failure path is left out (it restores the retry with the    *)
+(* new generation, state.go 4779, so a restored retry is never stale).    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -91,14 +108,24 @@ CONSTANTS
     RecovHoldsWriter,  \* TRUE: rollbacks hold the writer mutex across
                        \* their bracket (the reconciliation rollback)
     Compaction,        \* TRUE: model credit compaction [R7]
-    DropRollback       \* TRUE: one rollback may remove the latest boundary
+    DropRollback,      \* TRUE: one rollback may remove the latest boundary
+    RbSerial,          \* TRUE: every rollback holds rollbackMutex, and
+                       \* Close stores closed under it (the code);
+                       \* FALSE: rollbacks overlap and closed is stored
+                       \* at any time (the earlier model, a control)
+    Nested,            \* TRUE: a rollback may start a nested rollback
+                       \* inside its bracket (enforceDurableTipFloor)
+    Retry,             \* TRUE: model the pre-Babbage retry slot [R9]
+    Probe              \* "": none; else the name of a state predicate
+                       \* whose reachability the config asks about
 
 ASSUME Mode \in {"current", "target"}
 ASSUME Mut \subseteq {"UniformFence", "NoFenceCheck", "FenceOutsideWriter",
-                      "SpawnFromCallback"}
+                      "SpawnFromCallback", "NoJoin", "RetryNoGenCheck"}
 ASSUME Single \subseteq 1..R
 ASSUME GenRead \in {"after", "before"}
 ASSUME DropRollback \in BOOLEAN
+ASSUME RbSerial \in BOOLEAN /\ Nested \in BOOLEAN /\ Retry \in BOOLEAN
 
 \* In English: "The goroutines with a fixed name: the block goroutine that
 \*   runs boundaries, the precompute worker, the compaction job, Close."
@@ -109,15 +136,18 @@ Named == {"bnd", "rp", "cp", "cl"}
 \* Literally: "Procs is the union of Named and RB."
 Procs == Named \cup RB
 
-\* In English: "The locks: the writer mutex (transactionEventMutex),
-\*   rewardPrecomputeWriteMu and rewardPrecomputeMu."
-\* Literally: "Locks is the set of the three strings."
-Locks == {"tem", "wmu", "pmu"}
+\* In English: "The locks: rollbackMutex, the writer mutex
+\*   (transactionEventMutex), rewardPrecomputeWriteMu and
+\*   rewardPrecomputeMu."
+\* Literally: "Locks is the set of the four strings."
+Locks == {"rbm", "tem", "wmu", "pmu"}
 
-\* In English: "Each lock's place in the plan's order, outermost first,
-\*   numbered like the ledgerstate-write model."
+\* In English: "Each lock's place in the order, outermost first, numbered
+\*   as in the ledgerstate-write model (rollbackMutex 12, the writer
+\*   mutex 30, rewardPrecomputeWriteMu 60); rewardPrecomputeMu is a leaf
+\*   taken inside the others."
 \* Literally: "Rank is a record mapping each lock name to a number."
-Rank == [tem |-> 30, wmu |-> 60, pmu |-> 62]
+Rank == [rbm |-> 12, tem |-> 30, wmu |-> 60, pmu |-> 62]
 
 \* In English: "The locks a background write takes, in order: the fence
 \*   lock alone today; the writer mutex then the fence lock in M-WRITE's
@@ -171,21 +201,26 @@ Init ==
              fresh |-> [r \in 1..R |-> TRUE],
              credited |-> [r \in 1..R |-> FALSE],
              consumed |-> [r \in 1..R |-> ""]]
-    /\ fz = [gen |-> 0, active |-> 0, fence |-> 0]
+    \* nest: per rollback, 1 while it runs its nested bracket
+    /\ fz = [gen |-> 0, active |-> 0, fence |-> 0,
+             nest |-> [p \in RB |-> 0]]
     \* start-up queues the in-progress round and starts the worker
     /\ q = [pending |-> 1, running |-> TRUE,
             cpBusy |-> FALSE, cpAgain |-> FALSE,
             rpWG |-> IF Mode = "current" THEN 1 ELSE 0, cpWG |-> 0,
             rjWG |-> IF Mode = "current" THEN 0
                      ELSE IF CpOwned THEN 2 ELSE 1,
-            sig |-> FALSE, csig |-> FALSE]
+            sig |-> FALSE, csig |-> FALSE,
+            \* the pre-Babbage retry slot: set, the generation and the
+            \* round it captured
+            rtSet |-> FALSE, rtGen |-> 0, rtRound |-> 0]
     /\ life = [closed |-> FALSE, ctxDone |-> FALSE, dbClosed |-> FALSE,
              dropUsed |-> FALSE]
     /\ b = [k |-> 1, fenced |-> 0, cons |-> "", rm |-> FALSE]
     /\ w = [round |-> 0, ver |-> 0, mark |-> 0, gen |-> 0, fence |-> 0]
     /\ gh = [stale |-> FALSE, staleUse |-> FALSE, inBnd |-> FALSE,
              fenceMoved |-> FALSE, inRb |-> FALSE, late |-> FALSE,
-             mismatch |-> FALSE]
+             mismatch |-> FALSE, spawn |-> FALSE, staleRel |-> FALSE]
 
 -----------------------------------------------------------------------------
 (* Queueing: pure functions of the state, applied by whoever holds         *)
@@ -235,6 +270,16 @@ PcCp(pc0) == IF Compaction /\ ~life.closed /\ ~q.cpBusy /\ ~CpOwned
 \* In English: "Goroutine p releases every lock it holds."
 \* Literally: "own maps each lock p owns to none; the rest unchanged."
 Released(p) == [l \in Locks |-> IF own[l] = p THEN "none" ELSE own[l]]
+
+\* In English: "Does the queueing step that produced pc1 have to start a job
+\*   goroutine itself? Records that one was started by a callback or a
+\*   bracket rather than by the runner's Start: a goroutine that was off
+\*   is now running."
+\* Literally: "gh with spawn or-ed with: rp or cp went from off to a
+\*   running label."
+SpawnGh(pc1) ==
+    [gh EXCEPT !.spawn = @ \/ (pc["rp"] = "off" /\ pc1["rp"] = "rp_loop")
+                          \/ (pc["cp"] = "off" /\ pc1["cp"] = "cp_run")]
 
 \* In English: "Goroutine p takes the next lock of JobLocks once it is free
 \*   and moves to next after the last one."
@@ -314,8 +359,29 @@ BAfter ==
     /\ Free("pmu")
     /\ q' = QCp(QRp(q, b.k + 1))
     /\ pc' = PcCp(PcRp([pc EXCEPT !["bnd"] = "b_fence"], b.k + 1))
+    /\ gh' = SpawnGh(pc')
     /\ b' = [b EXCEPT !.k = IF b.rm THEN b.k ELSE b.k + 1, !.rm = FALSE]
-    /\ UNCHANGED <<own, lk, db, fz, life, w, gh>>
+    /\ UNCHANGED <<own, lk, db, fz, life, w>>
+
+\* In English: "Between boundaries the block goroutine, after a chunk's
+\*   publish, releases a deferred pre-Babbage retry once the tip has
+\*   reached its cutoff (any time, in the model). It queues the retry's
+\*   round only if no rollback is active and the generation is the one the
+\*   retry captured [R9]."
+\* Literally: "Retry, bnd at b_fence, a retry is set, pmu free, not closed;
+\*   the retry is cleared; when the checks pass (or the mutation skips
+\*   them) its round is queued (QRp); staleRel records a queue that
+\*   happened although a rollback is active or the generation moved."
+RtRel ==
+    /\ Retry /\ pc["bnd"] = "b_fence" /\ q.rtSet /\ Free("pmu")
+    /\ ~life.closed
+    /\ LET fresh == fz.active = 0 /\ q.rtGen = fz.gen
+           ok == "RetryNoGenCheck" \in Mut \/ fresh IN
+       /\ q' = IF ok THEN QRp([q EXCEPT !.rtSet = FALSE], q.rtRound)
+                ELSE [q EXCEPT !.rtSet = FALSE]
+       /\ pc' = IF ok THEN PcRp(pc, q.rtRound) ELSE pc
+       /\ gh' = [SpawnGh(pc') EXCEPT !.staleRel = @ \/ (ok /\ ~fresh)]
+    /\ UNCHANGED <<own, lk, db, fz, life, b, w>>
 
 -----------------------------------------------------------------------------
 (* The precompute worker [R2]-[R4]. Today it is started by whoever queues *)
@@ -393,9 +459,28 @@ RpGen ==
 \*   rp_lock."
 RpChunk ==
     /\ pc["rp"] = "rp_chunk"
-    /\ pc' = [pc EXCEPT !["rp"] = IF life.closed /\ w.round \notin Single
-                                  THEN "rp_loop" ELSE "rp_lock"]
+    /\ \/ pc' = [pc EXCEPT !["rp"] = IF life.closed /\ w.round \notin Single
+                                    THEN "rp_loop" ELSE "rp_lock"]
+       \/ /\ Retry /\ db.done[w.round] = 0
+          /\ pc' = [pc EXCEPT !["rp"] = "rp_defer"]
     /\ UNCHANGED <<own, lk, db, fz, q, life, b, w, gh>>
+
+\* In English: "The round's resolve found the reward prefilter slot not
+\*   reached: it records a retry under rewardPrecomputeMu, unless a
+\*   rollback is active or the generation it captured has moved, and
+\*   writes nothing [R9]."
+\* Literally: "pc of rp is rp_defer and pmu free; rtSet with the captured
+\*   generation and the round when no rollback is active and the
+\*   generation is unchanged (always under RetryNoGenCheck); pc rp_loop."
+RpDefer ==
+    /\ pc["rp"] = "rp_defer" /\ Free("pmu")
+    /\ q' = IF "RetryNoGenCheck" \in Mut
+                \/ (fz.active = 0 /\ fz.gen = w.gen)
+            THEN [q EXCEPT !.rtSet = TRUE, !.rtGen = w.gen,
+                            !.rtRound = w.round]
+            ELSE q
+    /\ pc' = [pc EXCEPT !["rp"] = "rp_loop"]
+    /\ UNCHANGED <<own, lk, db, fz, life, b, w, gh>>
 
 \* In English: "Take the write locks of the chunk."
 \* Literally: "TakeJobLock of rp, then rp_check."
@@ -522,15 +607,20 @@ CpWait ==
 -----------------------------------------------------------------------------
 (* Rollbacks [R6]; each RB goroutine runs one.                             *)
 
-\* In English: "A rollback starts unless closed; the reconciliation
-\*   rollback first takes the writer mutex."
-\* Literally: "pc of p is r_start; closed -> r_done; else r_lockT or r_bump."
+\* In English: "A rollback starts unless closed: it takes rollbackMutex
+\*   (every rollback path does), and the reconciliation rollback then
+\*   takes the writer mutex."
+\* Literally: "pc of p is r_start; closed -> r_done; else rbm is taken
+\*   (RbSerial) and pc is r_lockT or r_bump."
 RStart(p) ==
     /\ pc[p] = "r_start"
+    /\ IF RbSerial /\ ~life.closed
+       THEN Free("rbm") /\ own' = [own EXCEPT !["rbm"] = p]
+       ELSE UNCHANGED own
     /\ pc' = [pc EXCEPT ![p] = IF life.closed THEN "r_done"
                                ELSE IF RecovHoldsWriter THEN "r_lockT"
                                ELSE "r_bump"]
-    /\ UNCHANGED <<own, lk, db, fz, q, life, b, w, gh>>
+    /\ UNCHANGED <<lk, db, fz, q, life, b, w, gh>>
 
 \* In English: "Take the writer mutex."
 \* Literally: "pc of p is r_lockT, tem free; p owns tem; pc r_bump."
@@ -547,7 +637,7 @@ RLockT(p) ==
 RBump(p) ==
     /\ pc[p] = "r_bump" /\ Free("wmu") /\ Free("pmu")
     /\ fz' = [fz EXCEPT !.active = @ + 1, !.gen = @ + 1]
-    /\ q' = [q EXCEPT !.pending = 0]
+    /\ q' = [q EXCEPT !.pending = 0, !.rtSet = FALSE]
     /\ pc' = [pc EXCEPT ![p] = "r_trunc"]
     /\ UNCHANGED <<own, lk, db, life, b, w, gh>>
 
@@ -601,8 +691,23 @@ RTrunc(p) ==
              /\ b' = IF pc["bnd"] = "b_after" THEN [b EXCEPT !.rm = TRUE]
                      ELSE [b EXCEPT !.k = L]
           /\ life' = [life EXCEPT !.dropUsed = TRUE]
-    /\ pc' = [pc EXCEPT ![p] = "r_end"]
+    /\ pc' = [pc EXCEPT ![p] = IF Nested /\ fz.nest[p] = 0 THEN "r_floor"
+                               ELSE "r_end"]
     /\ UNCHANGED <<own, lk, fz, q, w, gh>>
+
+\* In English: "After the commit the outer rollback's enforceDurableTipFloor
+\*   may find the tip above the applied floor and run a nested rollback
+\*   (its own bracket, on the same goroutine, while the outer bracket is
+\*   still open) [R6], or not."
+\* Literally: "pc of p is r_floor; either pc r_end, or (Nested) nest of p is
+\*   1 and pc r_bump."
+RFloor(p) ==
+    /\ pc[p] = "r_floor"
+    /\ \/ pc' = [pc EXCEPT ![p] = "r_end"]
+          /\ UNCHANGED fz
+       \/ pc' = [pc EXCEPT ![p] = "r_bump"]
+          /\ fz' = [fz EXCEPT !.nest[p] = 1]
+    /\ UNCHANGED <<own, lk, db, q, life, b, w, gh>>
 
 \* In English: "On exit, under rewardPrecomputeMu: bump the generation
 \*   again and end the bracket; the last rollback out queues the start-up
@@ -613,22 +718,32 @@ RTrunc(p) ==
 \*   p releases its locks; pc r_done."
 REnd(p) ==
     /\ pc[p] = "r_end" /\ Free("pmu")
-    /\ fz' = [fz EXCEPT !.gen = @ + 1, !.active = @ - 1]
-    /\ IF fz.active = 1
-       THEN /\ q' = QCp(QRp(q, b.k))
-            /\ pc' = PcCp(PcRp([pc EXCEPT ![p] = "r_done"], b.k))
-       ELSE /\ pc' = [pc EXCEPT ![p] = "r_done"]
-            /\ UNCHANGED q
-    /\ own' = Released(p)
-    /\ UNCHANGED <<lk, db, life, b, w, gh>>
+    /\ fz' = [fz EXCEPT !.gen = @ + 1, !.active = @ - 1, !.nest[p] = 0]
+    /\ IF fz.nest[p] = 1
+       THEN \* the nested bracket ends; the outer one is still open
+            /\ pc' = [pc EXCEPT ![p] = "r_end"]
+            /\ own' = own
+            /\ UNCHANGED <<q, gh>>
+       ELSE /\ own' = Released(p)
+            /\ IF fz.active = 1
+               THEN /\ q' = QCp(QRp(q, b.k))
+                    /\ pc' = PcCp(PcRp([pc EXCEPT ![p] = "r_done"], b.k))
+                    /\ gh' = SpawnGh(pc')
+               ELSE /\ pc' = [pc EXCEPT ![p] = "r_done"]
+                    /\ UNCHANGED <<q, gh>>
+    /\ UNCHANGED <<lk, db, life, b, w>>
 
 -----------------------------------------------------------------------------
 (* Close [R8]; in the target, rewardjob.Runner.Close.                      *)
 
-\* In English: "Close marks the ledger closed."
-\* Literally: "pc of cl is c_start; closed true; pc c_wait."
+\* In English: "Close marks the ledger closed (markClosed, under
+\*   rollbackMutex: a rollback in progress finishes first)."
+\* Literally: "pc of cl is c_start; rbm free (RbSerial); closed true; pc
+\*   c_wait."
 CStart ==
     /\ pc["cl"] = "c_start"
+    /\ \/ ~RbSerial
+       \/ Free("rbm")
     /\ life' = [life EXCEPT !.closed = TRUE]
     /\ pc' = [pc EXCEPT !["cl"] = "c_wait"]
     /\ UNCHANGED <<own, lk, db, fz, q, b, w, gh>>
@@ -642,7 +757,7 @@ CWait ==
     /\ pc["cl"] = "c_wait"
     /\ pc["bnd"] = "b_done" /\ \A p \in RB : pc[p] = "r_done"
     /\ Free("pmu")
-    /\ q' = [q EXCEPT !.pending = 0]
+    /\ q' = [q EXCEPT !.pending = 0, !.rtSet = FALSE]
     /\ pc' = [pc EXCEPT !["cl"] = "c_join"]
     /\ UNCHANGED <<own, lk, db, fz, life, b, w, gh>>
 
@@ -662,9 +777,10 @@ CJoin ==
     /\ UNCHANGED <<own, lk, db, fz, q, b, w, gh>>
 
 \* In English: "The runner's Close waits on its one wait group."
-\* Literally: "pc of cl is c_join2 and rjWG is 0; dbClosed; c_done."
+\* Literally: "pc of cl is c_join2 and rjWG is 0 (not waited for under the
+\*   NoJoin mutation); dbClosed; c_done."
 CJoin2 ==
-    /\ pc["cl"] = "c_join2" /\ q.rjWG = 0
+    /\ pc["cl"] = "c_join2" /\ (q.rjWG = 0 \/ "NoJoin" \in Mut)
     /\ life' = [life EXCEPT !.dbClosed = TRUE]
     /\ pc' = [pc EXCEPT !["cl"] = "c_done"]
     /\ UNCHANGED <<own, lk, db, fz, q, b, w, gh>>
@@ -684,12 +800,12 @@ Terminated ==
 \* Literally: "the disjunction of every action, or Terminated with vars
 \*   unchanged."
 Next ==
-    \/ BFence \/ BOpen \/ BCommit \/ BAfter
+    \/ BFence \/ BOpen \/ BCommit \/ BAfter \/ RtRel
     \/ RpLoop \/ RpWait \/ RpGen0 \/ RpSnap \/ RpGen \/ RpChunk \/ RpLock
-    \/ RpCheck \/ RpCommit
+    \/ RpCheck \/ RpCommit \/ RpDefer
     \/ CpRun \/ CpLock \/ CpCheck \/ CpFin \/ CpWait
     \/ \E p \in RB : RStart(p) \/ RLockT(p) \/ RBump(p) \/ RTrunc(p)
-                     \/ REnd(p)
+                     \/ RFloor(p) \/ REnd(p)
     \/ CStart \/ CWait \/ CJoin \/ CJoin2
     \/ (Terminated /\ UNCHANGED vars)
 
@@ -701,10 +817,10 @@ FairSpec ==
     /\ Spec
     /\ WF_vars(BFence \/ BOpen \/ BCommit \/ BAfter)
     /\ WF_vars(RpLoop \/ RpWait \/ RpGen0 \/ RpSnap \/ RpGen \/ RpChunk
-               \/ RpLock \/ RpCheck \/ RpCommit)
+               \/ RpLock \/ RpCheck \/ RpCommit \/ RpDefer)
     /\ WF_vars(CpRun \/ CpLock \/ CpCheck \/ CpFin \/ CpWait)
     /\ \A p \in RB : WF_vars(RStart(p) \/ RLockT(p) \/ RBump(p)
-                             \/ RTrunc(p) \/ REnd(p))
+                             \/ RTrunc(p) \/ RFloor(p) \/ REnd(p))
     /\ WF_vars(CStart \/ CWait \/ CJoin \/ CJoin2)
 
 \* In English: "Rollback goroutines are interchangeable."
@@ -721,17 +837,20 @@ TypeOK ==
     /\ pc \in [Procs -> STRING]
     /\ own \in [Locks -> Procs \cup {"none"}]
     /\ fz.active \in Nat /\ q.rpWG \in 0..1 /\ q.cpWG \in 0..1
-    /\ q.pending \in 0..R
+    /\ q.pending \in 0..R /\ q.rtRound \in 0..R
 
 \* In English: "The lock goroutine p is waiting for, if any."
 \* Literally: "the next JobLocks element at rp_lock/cp_lock, tem at
 \*   r_lockT, wmu at r_bump, pmu at the steps that take it, else none."
 Wants(p) ==
     CASE pc[p] \in {"rp_lock", "cp_lock"} -> JobLocks[lk[p] + 1]
+      [] pc[p] = "r_start" /\ RbSerial -> "rbm"
+      [] pc[p] = "c_start" /\ RbSerial -> "rbm"
       [] pc[p] = "r_lockT" -> "tem"
       [] pc[p] = "r_bump"  -> "wmu"
       [] pc[p] = "b_fence" -> "wmu"
-      [] pc[p] \in {"b_after", "rp_loop", "cp_fin", "r_end", "c_wait"}
+      [] pc[p] \in {"b_after", "rp_loop", "cp_fin", "r_end", "c_wait",
+                    "rp_defer"}
                            -> "pmu"
       [] OTHER             -> "none"
 
@@ -799,4 +918,63 @@ Terminates == <>[]Terminated
 \*   the ledger closes."
 \* Literally: "always, pending non-zero leads to pending zero."
 PendingServed == [](q.pending # 0 => <>(q.pending = 0))
+
+\* In English: "In the target no job goroutine is ever started by a commit
+\*   callback or a rollback bracket: they only enqueue on the runner's
+\*   goroutines, which exist from Start."
+\* Literally: "in target mode the spawn flag is false."
+EnqueueNotRun == Mode = "target" => ~gh.spawn
+
+\* In English: "A deferred retry is queued only while no rollback is active
+\*   and the generation is the one the round captured (an abandoned
+\*   generation never reinstalls work)."
+\* Literally: "the staleRel flag is false."
+RetryFresh == ~gh.staleRel
+
+\* In English: "The state predicates a Probe config can ask about. Each is a
+\*   state of the job a test may want to put the code in."
+\* Literally: "a set of names."
+ProbeNames ==
+    {"", "RunPend", "RunPendRetry", "RunNoPendRetry", "RetryIdle", "MidRound",
+     "RunIdleWorker", "ActiveMidTrunc", "ActiveIdle", "GenEvenActive",
+     "GenOddIdle", "GenAdvanced", "RetryStale", "CompactBusyNoWorker",
+     "CompactAgain", "PendingOnly", "ClosedWhileActive"}
+
+ASSUME Probe \in ProbeNames
+
+\* In English: "The state predicate named by Probe."
+\* Literally: "a CASE over the probe name."
+ProbePred ==
+    CASE Probe = "RunPend" -> q.running /\ q.pending # 0
+      [] Probe = "RunPendRetry" -> q.running /\ q.pending # 0 /\ q.rtSet
+      [] Probe = "RunNoPendRetry" -> q.running /\ q.pending = 0 /\ q.rtSet
+      [] Probe = "RetryIdle" -> q.rtSet /\ ~q.running
+      [] Probe = "MidRound" ->
+            q.running /\ q.pending = 0
+            /\ pc["rp"] \in {"rp_snap", "rp_gen", "rp_gen0", "rp_chunk",
+                             "rp_lock", "rp_check", "rp_commit"}
+      [] Probe = "RunIdleWorker" ->
+            q.running /\ pc["rp"] \in {"off", "rp_wait"} /\ ~q.sig
+      [] Probe = "ActiveMidTrunc" ->
+            fz.active > 0 /\ \E p \in RB : pc[p] = "r_trunc"
+      [] Probe = "ActiveIdle" ->
+            fz.active > 0
+            /\ \A p \in RB : pc[p] \in {"r_start", "r_done", "r_lockT"}
+      [] Probe = "GenEvenActive" -> fz.gen % 2 = 0 /\ fz.active > 0
+      [] Probe = "GenOddIdle" -> fz.gen % 2 = 1 /\ fz.active = 0
+      [] Probe = "GenAdvanced" -> fz.gen >= 2 /\ fz.active = 0
+      [] Probe = "RetryStale" ->
+            q.rtSet /\ (q.rtGen # fz.gen \/ fz.active > 0)
+      [] Probe = "CompactBusyNoWorker" ->
+            q.cpBusy /\ pc["cp"] = "off"
+      [] Probe = "CompactAgain" -> q.cpBusy /\ q.cpAgain
+      [] Probe = "PendingOnly" -> q.pending # 0 /\ ~q.running
+      [] Probe = "ClosedWhileActive" -> life.closed /\ fz.active > 0
+      [] OTHER -> FALSE
+
+\* In English: "Reachability probe: the predicate named by Probe never
+\*   holds. A *Bug config that fails it shows the state is reachable (the
+\*   trace is how); a pass config shows it is not."
+\* Literally: "not ProbePred."
+ProbeUnreached == ~ProbePred
 =============================================================================
