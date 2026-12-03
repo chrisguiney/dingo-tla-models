@@ -364,3 +364,19 @@ Plain-language definitions, with a Go comparison where one helps.
   commit. The jobs model stands for it by letting a rollback's truncation
   commit while the epoch boundary's transaction is open; the boundary's
   transaction then fails and the block goroutine redoes the boundary.
+
+**Published snapshot, `Publish(snapshot)`** (Dingo design term, `tip.Store`)
+: The immutable record readers load: the tip, the tip's nonce, the epoch, era,
+  protocol parameters, epoch cache and hard-fork transition as of one writer
+  step. The single writer builds it whole and replaces the pointer in one
+  call. A *partial snapshot* has some of those fields from another step (a
+  test that sets only the tip, an apply published in two calls, a reader that
+  takes the tip and the epoch from two loads). See `specs/ledgerstate-hdr`
+  (`HdrStore`: `PubConsistent`, `PubNonceSound`, `ReaderConsistent`).
+
+**Stale copy** (Dingo, block fetch)
+: A fetched block whose request is no longer the batch's by the time its
+  header verification returns. Its verification may already have written a
+  deferred-header marker, so settling it must not discard a marker that
+  another copy of the same block holds. See `specs/ledgerstate-hdr`
+  (`HdrMarkers`, `Mut = {"Stale"}`).
