@@ -126,12 +126,14 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `DispatchWaits` | `TRUE` as in Dingo; `FALSE` is a mutation |
 | `TwoWorkers` | `TRUE`: a second continuation worker can take the lock while the first still dispatches, as Dingo allows; `FALSE` keeps one |
 | `UseLatch` | `TRUE` as in Dingo; `FALSE` never arms the discard latch (a probe) |
+| `PerConnLatch` | `FALSE` as in Dingo: the latch holds one connection, and a mark on another replaces it; `TRUE` keeps a count per connection |
 | `MaxReq`, `MaxRestarts`, `MaxAbandons` | requests sent, fork restarts, timeouts |
 
 | Property | Meaning |
 | --- | --- |
 | `EventsAttributed` | every accepted block or BatchDone serves the batch it is accepted into; a prefetched request serves one only once promoted, so its range is never taken ahead of the current one |
 | `LatchOnlyAbandoned` | the discard latch never drops the running batch's own request |
+| `AbandonedLatched` | every abandoned request still tracked on a connection is counted by that connection's latch (the coordinator's OneLiveRequest); not part of the seven, run by the three `LatchTwoConns`/`LatchPerConn`/`LatchSingle` configs |
 | `NoBatchOverwrite` | a dispatch never starts a batch while another runs (no second request for the queued range) |
 | `ReleasesAttributed` | a terminal event releases its own request's entry, bound or not |
 | `RequestsDrain`, `BatchEnds`, `WaitEnds` | every tracked request is released, every batch ends, every dispatch wait ends |
@@ -147,6 +149,9 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `BlockfetchPipelineTwoWorkersReachBug.cfg` | **fails** `OneWorkerBusy`, 1,144 distinct states: a second continuation worker does run while the first still dispatches |
 | `BlockfetchPipelineFixedTwoWorkers.cfg` | passes all seven with `TwoWorkers`, two connections, `MaxReq = 4`, one restart, one timeout, 969,681 distinct states: the recheck after the wait also keeps a second worker from replacing the first one's batch, and from leaving the queue with no dispatcher |
 | `BlockfetchPipelineFixedNoLatch.cfg` | passes all seven with `UseLatch = FALSE`, `Fixed` bounds, 1,342,651 distinct states |
+| `BlockfetchPipelineLatchTwoConnsBug.cfg` | **fails** `AbandonedLatched`, 1,314 distinct states at depth 12 (safety only, 8 workers): a promotion refused on `a` leaves its request tracked and latched, a worker dispatches on `c`, a fork restart on `c` marks the latch, and the mark replaces `a`'s count; `a`'s request is outstanding and counted by nothing |
+| `BlockfetchPipelineLatchSingleFixed.cfg` | passes `TypeOK` and the four attribution invariants, Dingo's single latch, two connections, `Fixed` bounds, 1,382,243 distinct states: the replaced latch misattributes nothing, since the uncounted request is still tracked and a batch on its connection waits for it |
+| `BlockfetchPipelineLatchPerConnFixed.cfg` | passes `AbandonedLatched` and the four attribution invariants with `PerConnLatch = TRUE`, `Fixed` bounds, 1,342,651 distinct states, 24 s: a count per connection keeps every abandoned request counted |
 
 With `DispatchWaits` the latch is redundant for attribution in this model,
 which `BlockfetchPipelineFixedNoLatch.cfg` checks: every request it covers is

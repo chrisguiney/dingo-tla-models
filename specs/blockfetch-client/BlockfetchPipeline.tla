@@ -75,8 +75,11 @@ CONSTANTS
     DispatchWaits,    \* TRUE as in Dingo [D1]; FALSE is a mutation
     TwoWorkers,       \* TRUE: a second continuation worker can start while
                       \* the first waits [D7]; FALSE keeps one
-    UseLatch          \* TRUE as in Dingo; FALSE never arms the discard
+    UseLatch,         \* TRUE as in Dingo; FALSE never arms the discard
                       \* latch (a probe of whether attribution needs it)
+    PerConnLatch      \* TRUE with the fix: the latch counts abandoned
+                      \* requests per connection; FALSE is Dingo, whose
+                      \* latch holds one connection and replaces it
 
 \* In English: "The continuation workers: one, or two when TwoWorkers."
 \* Literally: "Workers is {"w", "w2"} if TwoWorkers, else {"w"}."
@@ -138,8 +141,9 @@ Answer(r) == << [kind |-> "blk", req |-> r], [kind |-> "done", req |-> r] >>
 \* tracks (blockfetchRequestsInFlight); bnd, the requests whose ID is
 \* bound; rel, the requests each connection released by ID; rlat, those
 \* released with the latch armed; unb, for a request removed before its ID
-\* was bound, whether its terminal event was "seen"; lc and ln, the latch's
-\* connection and count."
+\* was bound, whether its terminal event was "seen"; ln, the latch's count
+\* of abandoned requests on each connection (Dingo's latch names one
+\* connection, so at most one count is non-zero)."
 \* Literally: "BkType is defined as the set of records with those fields
 \*   drawn from those sets."
 \* ([f : S, g : T] is the set of all records whose field f is in S and g
@@ -147,7 +151,7 @@ Answer(r) == << [kind |-> "blk", req |-> r], [kind |-> "done", req |-> r] >>
 BkType == [trk : [Conns -> SUBSET Reqs], bnd : SUBSET Reqs,
            rel : [Conns -> SUBSET Reqs], rlat : SUBSET Reqs,
            unb : [Reqs -> {"none", "seen", "unseen"}],
-           lc : Conns \cup {None}, ln : 0..MaxReq]
+           ln : [Conns -> 0..MaxReq]]
 
 \* In English: "Every variable holds a value of the expected kind."
 \* Literally: "TypeOK is defined as: each variable is in its set."
@@ -178,7 +182,7 @@ Init ==
     /\ evq = [c \in Conns |-> << >>]
     /\ bk = [trk |-> [c \in Conns |-> {}], bnd |-> {},
              rel |-> [c \in Conns |-> {}], rlat |-> {},
-             unb |-> [r \in Reqs |-> "none"], lc |-> None, ln |-> 0]
+             unb |-> [r \in Reqs |-> "none"], ln |-> [c \in Conns |-> 0]]
     /\ nreq = 0 /\ nb = 0 /\ batch = 0
     /\ active = None /\ activeReq = 0 /\ next = 0 /\ nextConn = None
     /\ reqBatch = [r \in Reqs |-> 0]
@@ -215,24 +219,26 @@ Bind(s, c, r) ==
     ELSE [s EXCEPT !.unb[r] = "none"]
 
 \* In English: "Arm the latch for one more abandoned request on c
-\* (markBlockfetchRequestForDiscardLocked): counts up on the same
-\* connection, and replaces a latch on another one. Without UseLatch it
-\* does nothing."
+\* (markBlockfetchRequestForDiscardLocked, ledger/chainsync_blockfetch_pipeline.go
+\* at 9c3aae104; batches/internal/batch/latch.go MarkDiscard at 410c53ce3):
+\* counts up on the same connection. Dingo's latch holds one connection, so
+\* a mark on another connection replaces it and forgets the requests it
+\* counted; with PerConnLatch each connection keeps its own count. Without
+\* UseLatch it does nothing."
 \* Literally: "Mark(s, c) is defined as: if UseLatch is FALSE then s; if
-\*   s.lc is c and s.ln is positive then s with ln one larger, else s with
-\*   lc set to c and ln to 1."
+\*   PerConnLatch or s.ln[c] is positive then s with ln[c] one larger; else
+\*   s with ln[c] set to 1 and every other count set to 0."
 Mark(s, c) ==
     IF ~UseLatch THEN s
-    ELSE IF s.lc = c /\ s.ln > 0 THEN [s EXCEPT !.ln = @ + 1]
-    ELSE [s EXCEPT !.lc = c, !.ln = 1]
+    ELSE IF PerConnLatch \/ s.ln[c] > 0 THEN [s EXCEPT !.ln[c] = @ + 1]
+    ELSE [s EXCEPT !.ln = [x \in Conns |-> IF x = c THEN 1 ELSE 0]]
 
-\* In English: "The latch absorbed one request: count down, and clear it
-\* at zero."
-\* Literally: "Unmark(s) is defined as: if s.ln is at most 1 then s with
-\*   no latch, else s with ln one smaller."
-Unmark(s) ==
-    IF s.ln <= 1 THEN [s EXCEPT !.lc = None, !.ln = 0]
-    ELSE [s EXCEPT !.ln = @ - 1]
+\* In English: "The latch absorbed one request on c: count down, to zero
+\* at the least."
+\* Literally: "Unmark(s, c) is defined as: s with ln[c] one smaller, or 0
+\* when it was at most 1."
+Unmark(s, c) ==
+    [s EXCEPT !.ln[c] = IF @ <= 1 THEN 0 ELSE @ - 1]
 
 \* In English: "Release request r on c ahead of its terminal event
 \* (releaseBlockfetchRequestLocked) [D3]: nothing if c no longer tracks it;
@@ -461,7 +467,7 @@ HandleBlock(c) ==
     /\ sub = "free"
     /\ evq[c] # << >> /\ Head(evq[c]).kind = "blk"
     /\ LET r == Head(evq[c]).req
-           latchHere == bk.ln > 0 /\ bk.lc = c
+           latchHere == bk.ln[c] > 0
            current == batch # 0 /\ ~latchHere /\ r \notin bk.rel[c]
                       /\ c = active
        IN
@@ -505,7 +511,7 @@ HandleDone(c) ==
            s1 == res[1]
            stale == res[2]
            latched == res[3]
-           latchHere == bk.ln > 0 /\ bk.lc = c
+           latchHere == bk.ln[c] > 0
            rest == [evq EXCEPT ![c] = Tail(@)]
        IN
        /\ wrongRelease' = (wrongRelease \/ res[4])
@@ -515,7 +521,7 @@ HandleDone(c) ==
                               nextConn, reqBatch, pending, wconn, sub, sreq,
                               sconn, sbatch, accepted, latchAteLive>>
           ELSE IF stale \/ latchHere
-          THEN /\ bk' = IF latchHere THEN Unmark(s1) ELSE s1
+          THEN /\ bk' = IF latchHere THEN Unmark(s1, c) ELSE s1
                /\ evq' = rest
                /\ latchAteLive' = (latchAteLive \/
                      (~stale /\ latchHere /\ batch # 0 /\ c = active
@@ -629,6 +635,32 @@ LatchOnlyAbandoned == ~latchAteLive
 \* In English: "A dispatch never starts a batch while another runs."
 \* Literally: "NoBatchOverwrite is defined as: overwrote is FALSE."
 NoBatchOverwrite == ~overwrote
+
+\* In English: "A request is in flight when the dispatcher or the
+\* subscriber that sent it has not yet bound its ID."
+\* Literally: "InFlight(r) is defined as: some dispatcher is sending r as
+\*   its primary or prefetch request, or the subscriber is sending r as a
+\*   top-up."
+InFlight(r) ==
+    \/ \E p \in Procs : pc[p] \in {"primary", "prefetch"} /\ preq[p] = r
+    \/ sub = "topup" /\ sreq = r
+
+\* In English: "The requests c tracks that belong to no batch: neither the
+\* active request, nor "next", nor one still being sent. Each is still
+\* outstanding with its peer, so its late answer must be recognised."
+\* Literally: "Abandoned(c) is defined as: the requests in bk.trk[c] that
+\*   are not activeReq, not next and not in flight."
+Abandoned(c) ==
+    {r \in bk.trk[c] : r # activeReq /\ r # next /\ ~InFlight(r)}
+
+\* In English: "Every abandoned request still outstanding is counted by the
+\* discard latch of its connection: no mark on one connection forgets an
+\* abandoned request on another (OneLiveRequest of the coordinator, which
+\* asks that every outstanding request has an owner)."
+\* Literally: "AbandonedLatched is defined as: for every connection c, the
+\*   number of abandoned requests c tracks is at most bk.ln[c]."
+AbandonedLatched ==
+    \A c \in Conns : Cardinality(Abandoned(c)) <= bk.ln[c]
 
 \* In English: "A terminal event releases its own request's entry."
 \* Literally: "ReleasesAttributed is defined as: wrongRelease is FALSE."
