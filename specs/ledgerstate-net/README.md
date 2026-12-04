@@ -2696,7 +2696,7 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped.
 
-`corpus/blockfetch/` (85 files, about 8 MB) holds, all at seed 1 and depth
+`corpus/blockfetch/` (94 files, about 8 MB) holds, all at seed 1 and depth
 80:
 
 - 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
@@ -2704,7 +2704,7 @@ variable. Stutter steps are dropped.
   fork goroutine); `--num 16` is the smallest that reaches the waiter's
   `Await` and `Cancel`;
 - 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
-- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (39).
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (48).
 
 A seed reproduced the same simulations with 8 and 12 workers;
 counterexamples keep their violated property but can take another

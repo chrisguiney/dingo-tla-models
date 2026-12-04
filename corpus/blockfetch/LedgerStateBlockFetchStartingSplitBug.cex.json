@@ -1,0 +1,253 @@
+{
+ "config": "LedgerStateBlockFetchStartingSplitBug.cfg",
+ "divergeAt": 7,
+ "kind": "counterexample",
+ "spec": "LedgerStateBlockFetchStarting",
+ "specHash": "fc2fe82a90d14314bb7173afd09880f06ac83bb41d0a2270c9ee41c785eba24c",
+ "steps": [
+  {
+   "action": null,
+   "i": 0,
+   "state": {
+    "ask": [],
+    "m": {
+     "atk": 0,
+     "gen": 0,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 0,
+     "pre": 0,
+     "rq": [],
+     "run": false,
+     "st": {
+      "gen": 0,
+      "kind": "none"
+     },
+     "tk": 0
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 1,
+   "state": {
+    "ask": [
+     {
+      "gen": 1,
+      "kind": "primary"
+     }
+    ],
+    "m": {
+     "atk": 0,
+     "gen": 1,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 0,
+     "pre": 0,
+     "rq": [],
+     "run": true,
+     "st": {
+      "gen": 1,
+      "kind": "primary"
+     },
+     "tk": 0
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 2,
+   "state": {
+    "ask": [],
+    "m": {
+     "atk": 0,
+     "gen": 1,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 1,
+     "pre": 0,
+     "rq": [
+      1
+     ],
+     "run": true,
+     "st": {
+      "gen": 0,
+      "kind": "none"
+     },
+     "tk": 1
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 3,
+   "state": {
+    "ask": [
+     {
+      "gen": 1,
+      "kind": "prefetch"
+     }
+    ],
+    "m": {
+     "atk": 0,
+     "gen": 1,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 1,
+     "pre": 0,
+     "rq": [
+      1
+     ],
+     "run": true,
+     "st": {
+      "gen": 1,
+      "kind": "prefetch"
+     },
+     "tk": 1
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 4,
+   "state": {
+    "ask": [],
+    "m": {
+     "atk": 0,
+     "gen": 1,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 2,
+     "pre": 2,
+     "rq": [
+      1,
+      2
+     ],
+     "run": true,
+     "st": {
+      "gen": 0,
+      "kind": "none"
+     },
+     "tk": 1
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 5,
+   "state": {
+    "ask": [
+     {
+      "gen": 1,
+      "kind": "alternative"
+     }
+    ],
+    "m": {
+     "atk": 0,
+     "gen": 1,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": false,
+      "stale": false
+     },
+     "nx": 2,
+     "pre": 2,
+     "rq": [
+      1,
+      2
+     ],
+     "run": true,
+     "st": {
+      "gen": 1,
+      "kind": "alternative"
+     },
+     "tk": 1
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 6,
+   "state": {
+    "ask": [
+     {
+      "gen": 1,
+      "kind": "alternative"
+     }
+    ],
+    "m": {
+     "atk": 0,
+     "gen": 2,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": true,
+      "stale": false
+     },
+     "nx": 2,
+     "pre": 0,
+     "rq": [
+      2
+     ],
+     "run": true,
+     "st": {
+      "gen": 1,
+      "kind": "alternative"
+     },
+     "tk": 2
+    }
+   }
+  },
+  {
+   "action": null,
+   "i": 7,
+   "state": {
+    "ask": [],
+    "m": {
+     "atk": 3,
+     "gen": 2,
+     "hist": {
+      "panic": false,
+      "promAlt": false,
+      "promoted": true,
+      "stale": true
+     },
+     "nx": 3,
+     "pre": 0,
+     "rq": [
+      2,
+      3
+     ],
+     "run": true,
+     "st": {
+      "gen": 0,
+      "kind": "none"
+     },
+     "tk": 2
+    }
+   }
+  }
+ ],
+ "violated": "AnswerCurrent"
+}

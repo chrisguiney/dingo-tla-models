@@ -1900,20 +1900,18 @@
   },
   {
    "action": {
-    "by": "sub",
-    "conn": "c1",
-    "h": 0,
+    "alt": "none",
+    "by": "in",
     "id": 2,
-    "input": "Received"
+    "input": "Bound"
    },
    "i": 8,
    "state": {
     "act": {
-     "by": "sub",
-     "conn": "c1",
-     "h": 0,
+     "alt": "none",
+     "by": "in",
      "id": 2,
-     "input": "Received"
+     "input": "Bound"
     },
     "arg": {
      "fk": {
@@ -1981,10 +1979,10 @@
      "closed": false,
      "fe": 0,
      "rq": {
-      "bd": false,
+      "bd": true,
       "c": "c1",
       "dl": "on",
-      "got": true,
+      "got": false,
       "ph": "bg",
       "tk": 2
      }
@@ -2084,7 +2082,7 @@
      "nx": 2,
      "out": [
       {
-       "bd": false,
+       "bd": true,
        "c": "c1",
        "id": 2,
        "o": "C",
@@ -2102,6 +2100,12 @@
     },
     "srv": {
      "c1": [
+      {
+       "h": 0,
+       "id": 2,
+       "k": "b",
+       "s": "C"
+      },
       {
        "h": 0,
        "id": 2,
@@ -2127,17 +2131,7 @@
     "todo": {
      "fk": [],
      "fw": [],
-     "in": [
-      {
-       "er": false,
-       "g": 0,
-       "h": 0,
-       "k": "Bound",
-       "s": "C",
-       "sq": 0,
-       "tk": 2
-      }
-     ],
+     "in": [],
      "sub": [],
      "tm": []
     },
@@ -2149,18 +2143,20 @@
   },
   {
    "action": {
-    "alt": "none",
-    "by": "in",
+    "by": "sub",
+    "conn": "c1",
+    "h": 0,
     "id": 2,
-    "input": "Bound"
+    "input": "Received"
    },
    "i": 9,
    "state": {
     "act": {
-     "alt": "none",
-     "by": "in",
+     "by": "sub",
+     "conn": "c1",
+     "h": 0,
      "id": 2,
-     "input": "Bound"
+     "input": "Received"
     },
     "arg": {
      "fk": {
@@ -3109,28 +3105,14 @@
   },
   {
    "action": {
-    "by": "sub",
-    "conn": "c2",
-    "ends": 0,
-    "h": 1,
-    "id": 1,
-    "idle": true,
-    "perform": "Verify",
-    "seq": 0,
-    "stamp": 0
+    "by": "fk",
+    "input": "Take"
    },
    "i": 13,
    "state": {
     "act": {
-     "by": "sub",
-     "conn": "c2",
-     "ends": 0,
-     "h": 1,
-     "id": 1,
-     "idle": true,
-     "perform": "Verify",
-     "seq": 0,
-     "stamp": 0
+     "by": "fk",
+     "input": "Take"
     },
     "arg": {
      "fk": {
@@ -3202,7 +3184,7 @@
     },
     "cd": {
      "closed": false,
-     "fe": 1,
+     "fe": 0,
      "rq": {
       "bd": false,
       "c": "none",
@@ -3243,7 +3225,27 @@
      "fk": [],
      "fw": [],
      "in": [],
-     "sub": [],
+     "sub": [
+      {
+       "bl": [],
+       "c": "c2",
+       "g": 0,
+       "gd": {
+        "n": 0,
+        "s": "none"
+       },
+       "gv": 0,
+       "h": 1,
+       "k": "Verify",
+       "rd": {
+        "e": 0,
+        "i": true
+       },
+       "s": "",
+       "sq": 0,
+       "tk": 1
+      }
+     ],
      "tm": []
     },
     "gg": {
@@ -3287,7 +3289,7 @@
      "vlost": false
     },
     "pc": {
-     "fk": "loop",
+     "fk": "ia",
      "fw": "loop",
      "in": "idle",
      "sub": "idle",
@@ -3331,17 +3333,7 @@
      "fk": [],
      "fw": [],
      "in": [],
-     "sub": [
-      {
-       "er": false,
-       "g": 0,
-       "h": 1,
-       "k": "Verified",
-       "s": "",
-       "sq": 0,
-       "tk": 1
-      }
-     ],
+     "sub": [],
      "tm": []
     },
     "up": {
@@ -3352,14 +3344,28 @@
   },
   {
    "action": {
-    "by": "fk",
-    "input": "Take"
+    "by": "sub",
+    "conn": "c2",
+    "ends": 0,
+    "h": 1,
+    "id": 1,
+    "idle": true,
+    "perform": "Verify",
+    "seq": 0,
+    "stamp": 0
    },
    "i": 14,
    "state": {
     "act": {
-     "by": "fk",
-     "input": "Take"
+     "by": "sub",
+     "conn": "c2",
+     "ends": 0,
+     "h": 1,
+     "id": 1,
+     "idle": true,
+     "perform": "Verify",
+     "seq": 0,
+     "stamp": 0
     },
     "arg": {
      "fk": {
