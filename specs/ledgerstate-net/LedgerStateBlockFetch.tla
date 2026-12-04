@@ -52,6 +52,18 @@
 (* CandCloseRecycle), #7028 (SealRefuses), deadlines in the machines with  *)
 (* time as input (35.27, DESIGN-state-pattern.md 8.7 item 3).              *)
 (*                                                                         *)
+(* Code at c0aae9ab9 (dingo refactor/ledgerstate-q8; the machines exist    *)
+(* there under ledger/internal/blockfetch/{requests,batches,candidates,    *)
+(* internal/state} and shell.go, shell_ranges.go). Where the model         *)
+(* describes that code and not the design, DRIFT.md D68-D69 says so:       *)
+(*   EndEarly, AltOrph   a batch request ended before its dispatch         *)
+(*                       returns stays undrained (requests/machine.go      *)
+(*                       Settle 376, Bind 325); the promoted alternative   *)
+(*                       stays an orphan (batches/orphans.go release 54)   *)
+(*   TearBy, ShRetry     a teardown by an expiry or a failed send leaves   *)
+(*                       the retry to the shell, a later input of the      *)
+(*                       same caller (shell_ranges.go Continue 428)        *)
+(*                                                                         *)
 (* Abstractions as in LedgerStateBlocks: one range of headers at a time;   *)
 (* a request is answered by one block and its range end, queued by the     *)
 (* peer at the RequestRange, or by the range end alone (NoBlocks) when the *)
@@ -108,6 +120,11 @@ CONSTANTS
     ContSplit,      \* the batch loop reads a due continuation and begins it
                     \* in two steps, the begin not checking for a live batch
                     \* (FALSE: one step; TRUE: mutation)
+    RetryBy,        \* who makes the retry of a batch torn down by an expiry
+                    \* or a failed send due: "shell" (the caller that tore it
+                    \* down decides in a later input, as Dingo's shell does at
+                    \* c0aae9ab9); "tear" (the teardown itself: the design
+                    \* before the code, kept for comparison)
     AltPeers,       \* #7071: the alternative is chosen among peers that have
                     \* observed the range's "end" header ("start": mutation)
     VerifyGate,     \* Verified holds a block only while its ticket is current
@@ -201,7 +218,8 @@ Init ==
              cont |-> FALSE, hq |-> 0, rg |-> 0, sealed |-> FALSE,
              closed |-> FALSE, ends |-> 0, al |-> FALSE, g |-> 0, held |-> {},
              pdl |-> "off", orph |-> {}, ins |-> 0, rdy |-> <<>>, sq |-> 0,
-             vf |-> {}, gv |-> 0, nt |-> {}, cp |-> 0, fl |-> 0, pf |-> FALSE, lk |-> 0]
+             vf |-> {}, gv |-> 0, nt |-> {}, cp |-> 0, fl |-> 0, pf |-> FALSE, lk |-> 0,
+             rt |-> {}]
     /\ cd = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
     /\ ch = [gen |-> 0, n |-> 0, ap |-> {}, last |-> 0]
     /\ cap = [now |-> NoRd, bc |-> FALSE]
@@ -303,6 +321,19 @@ BoundT(t, id, o) ==
 
 Ended(t, id) == [t EXCEPT !.out = {r \in @ : r.id # id}, !.dr = {d \in @ : d.id # id},
                           !.du = {u \in @ : u.id # id}]
+
+\* In English: "A batch request ended by its terminal event: it leaves the
+\* connection's requests, but one whose dispatch has not returned stays
+\* undrained until it does (Settle, requests/machine.go:376: the request
+\* moves to the connection's ended set, which Bind removes)."
+\* Literally: "Ended, then (where the machine tracks draining) a du entry
+\* for the request if it was unbound, marked as ended by its own event."
+EndEarly(t, id) ==
+    LET U == {r \in t.out : r.id = id /\ ~r.bd}
+    IN [Ended(t, id) EXCEPT
+          !.du = @ \cup IF TrackDr /\ AltRule = "idle"
+                        THEN {[id |-> r.id, c |-> r.c, by |-> id] : r \in U} ELSE {}]
+
 Drained(t, id, k) == IF k = "e" THEN [t EXCEPT !.dr = {d \in @ : d.id # id}] ELSE t
 Undrained(t, y) == \E d \in t.dr \cup t.du : d.c = y
 Free(t, x, o) == IF x # None /\ t.cl[x] = o /\ Idle(t, x) THEN [t EXCEPT !.cl[x] = "N"] ELSE t
@@ -397,6 +428,21 @@ OnLapse(t, m) ==
       [] OTHER -> [t |-> t, m |-> m]
 AltTear(t, m) == Lapsed(t, m) /\ t.cl[m.c] = "B"
 
+\* In English: "Tear the batch down for an input of caller p whose shell
+\* decides the retry (an expiry, a failed send). With RetryBy "shell" the
+\* teardown makes no continuation due: Dingo's machine tears the batch down
+\* and the shell, in a later input of the same caller, asks for the retry
+\* (Ranges.Continue, shell_ranges.go:428) if headers are queued; p owes that
+\* decision until it makes it (bt.rt). With "tear" the teardown makes the
+\* continuation due itself."
+\* Literally: "Tear with the retry in it, or Tear without it and p added to
+\* the owed retries when headers are queued and the machine is not sealed."
+TearBy(p, t, m) ==
+    LET d == Tear(t, m, RetryBy = "tear")
+    IN [t |-> d.t,
+        m |-> IF RetryBy = "shell" /\ m.hq > 0 /\ ~m.sealed
+              THEN [d.m EXCEPT !.rt = @ \cup {p}] ELSE d.m]
+
 \* In English: "Take blocks bl for the chain at the batch's stamp: emitted
 \* now, or (InsertAck) queued while an insert is in flight."
 TakeIns(m, bl) ==
@@ -438,7 +484,7 @@ Track == VerifyErr # "off" \/ NoteScope = "batch"
 \* ends and the alternative becomes the batch's primary, its copies held
 \* for it."
 Handoff(t, m, id) ==
-    [t |-> Free(Ended(t, id), m.c, "B"),
+    [t |-> Free(EndEarly(t, id), m.c, "B"),
      m |-> [m EXCEPT !.c = m.sh, !.tk = m.shk, !.sh = None, !.shk = 0, !.pf = FALSE],
      e |-> <<>>, pe |-> FALSE, ae |-> FALSE, le |-> FALSE, lnr |-> FALSE]
 
@@ -451,12 +497,19 @@ Handoff(t, m, id) ==
 Done0(t, m, id, c) ==
     LET ins == {b \in m.held : b.tk \in {m.tk, m.shk}}
         prom == IF AltEndBy = "conn" THEN c = m.sh ELSE id = m.shk
-        t0 == Ended(t, id)
+        t0 == EndEarly(t, id)
+        \* the promoted alternative's own dispatch may still be out: its
+        \* release at the batch's end keeps its deadline, as a teardown keeps
+        \* an orphan's (batches/orphans.go release, with the batch's deadline
+        \* cleared by the range end)
+        altOrph == IF KeepUnbound /\ prom /\ \E r \in t.out : r.id = m.shk /\ ~r.bd
+                   THEN {[id |-> m.shk, c |-> m.sh, dl |-> "on"]} ELSE {}
         t1 == IF prom THEN Free(Free(Reserve(t0, m.tk), m.sh, "B"), m.c, "B")
               ELSE TearT(t0, m)
         applied == ins # {}
         hq == IF applied /\ HeldFetched THEN 0 ELSE m.hq
-        m0 == IF prom THEN TearM([t0 EXCEPT !.out = {}], m, FALSE) ELSE TearM(t0, m, FALSE)
+        m0 == IF prom THEN [TearM([t0 EXCEPT !.out = {}], m, FALSE) EXCEPT !.orph = @ \cup altOrph]
+              ELSE TearM(t0, m, FALSE)
         m1 == [m0 EXCEPT !.hq = hq, !.cont = hq > 0 /\ ~m.sealed]
         I == IF applied THEN TakeIns(m1, {[h |-> b.h, tk |-> b.tk, ag |-> b.ag] : b \in ins})
              ELSE [m |-> m1, e |-> <<>>]
@@ -548,8 +601,11 @@ CandEff(t, x, id, k, st) ==
 -----------------------------------------------------------------------------
 \* The shell
 
-\* In English: "p is between calls: nothing pending."
-Rest(p) == fx[p] = <<>> /\ todo[p] = <<>>
+\* In English: "p is between calls: nothing pending, and no retry decision
+\* owed (RetryBy "shell"): the shell's call has returned."
+Rest(p) == fx[p] = <<>> /\ todo[p] = <<>> /\ p \notin bt.rt
+\* In English: "p has nothing pending but perhaps a retry decision it owes."
+Settled(p) == fx[p] = <<>> /\ todo[p] = <<>>
 \* In English: "p may act: always, or with "locked" only while no other
 \* caller is in the middle of a run."
 Can(p) == Perform # "locked" \/ \A q \in Procs \ {p} : Rest(q)
@@ -729,7 +785,7 @@ StepFailed(p, r) ==
         m0 == [bt EXCEPT !.orph = {z \in @ : z.id # tk}]
         a == [input |-> "RequestFailed", by |-> p, id |-> tk]
     IN CASE bt.on /\ bt.tk = tk ->
-              LET d == Tear(t0, m0, TRUE) IN
+              LET d == TearBy(p, t0, m0) IN
               Out(p, d.t, d.m, cd, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
          [] bt.on /\ bt.shk = tk ->
               Out(p, Free(t0, bt.sh, "B"), [m0 EXCEPT !.sh = None, !.shk = 0], cd, <<>>, hist, a)
@@ -1037,6 +1093,24 @@ FwBegin ==
              [input |-> "Begin", by |-> "fw", conn |-> arg["fw"].c, alt |-> None])
     /\ GoHome("fw")
     /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up, env>>
+\* In English: "The shell's retry decision of p, in an input after the one
+\* that tore the batch down (RetryBy "shell"): if headers are still queued,
+\* the machine is not sealed and no continuation is due, one is made due and
+\* the loop woken (Ranges.Continue: not when one already is or the machine
+\* is sealed); otherwise nothing. p makes it once its effects and results
+\* are done."
+\* Literally: "p owes a retry, has nothing pending; the owed retry is
+\* cleared and, if hq > 0, not sealed and not due, cont is set and WakeLoop
+\* emitted."
+ShRetry(p) ==
+    /\ p \in bt.rt /\ Settled(p) /\ Can(p)
+    /\ LET m1 == [bt EXCEPT !.rt = @ \ {p}]
+           go == bt.hq > 0 /\ ~bt.sealed /\ ~bt.cont
+       IN Out(p, rq, IF go THEN [m1 EXCEPT !.cont = TRUE] ELSE m1, cd,
+              IF go THEN <<EWake>> ELSE <<>>, hist,
+              [input |-> "Continue", by |-> p, conn |-> None, alt |-> None])
+    /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up, env>>
+
 \* In English: "A loop exits at rest, or with CloseWait "effects" with its
 \* effects or results still pending."
 Exits(p) == Rest(p) \/ CloseWait = "effects"
@@ -1076,7 +1150,7 @@ ExpireK(k) ==
          [] k.w = "P" /\ bt.sealed ->
               Out("tm", rq, [bt EXCEPT !.pdl = "off"], cd, <<>>, hist, a)
          [] k.w = "P" ->
-              LET d == Tear(rq, bt, TRUE) IN
+              LET d == TearBy("tm", rq, bt) IN
               Out("tm", d.t, d.m, cd, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
          [] k.w = "O" ->
               Out("tm", rq, [bt EXCEPT !.orph = {IF z.id = k.id THEN [z EXCEPT !.dl = "off"] ELSE z : z \in @}],
@@ -1277,7 +1351,7 @@ FkStep == FkLoop \/ FkSleep \/ FkExit \/ FkCheck \/ FkRollback \/ FkReset \/ FkI
 WtStep == WtObs \/ WtAwait \/ WtWake \/ WtCancel
 
 Step(p) ==
-    \/ Perform1(p) \/ Resume(p)
+    \/ Perform1(p) \/ Resume(p) \/ ShRetry(p)
     \/ p = "in" /\ InStep
     \/ p = "sub" /\ \E x \in Conns : SubEvent(x)
     \/ p = "fw" /\ (FwWake \/ FwBegin \/ FwExit)

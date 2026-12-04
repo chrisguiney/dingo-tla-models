@@ -2685,6 +2685,37 @@ alternative's grant is bound to the promoted batch; clearing `starting` in
 failure, so it is not the remedy. The lead is not reachable through the
 coordinator.
 
+### Q8: the code at `c0aae9ab9` against the model
+
+The Go corpus replay (`ledger/internal/blockfetch/internal/state/
+model_replay_test.go`) passed over named differences between the code and
+the traces of this model. Each is below with its DRIFT.md row.
+
+**EndedBeforeBind (D68).** A terminal event handled before the request's
+dispatch returns (`Sent`) ends the request in `requests.Machine.Settle`, but
+the request stays in the connection's ended set until `Bind`: the connection
+is undrained for the length of the dispatch. `EndEarly` now leaves that
+entry (a `du` entry marked as ended by its own event, which `Bound`
+removes) at the places a batch request ends (`Done0`, `Handoff`,
+`SubPromote`), as `CandEff` already did for a candidate. The alternative the
+range end promotes keeps its deadline as an orphan while its `Send` is out
+(`altOrph` in `Done0`: the range end clears the primary's deadline, not the
+alternative's). The code's behaviour breaks no invariant: every pass config
+holds with it. TLC cannot tell the two models apart (the old one is the
+more permissive, and an alternative is already refused on a connection with
+a pending `SendRange`), so the Go replay is the check.
+
+**RetryByShell (D69, DC49).** An expiry or a failed send tears the batch
+down; the caller that stepped it then asks for the continuation in a later
+input. `RetryBy = "shell"`: `TearBy` records the owed decision in `bt.rt`,
+the caller's `Rest` is false until `ShRetry` has made the continuation due
+(if headers are queued, the machine is not sealed and none is due) and woken
+the loop. Other callers step in between: a start by intake, a `Seal`, a
+candidate's claim. `ContNotLost`, `NoStartOverLive` and the liveness
+properties hold. A closed connection's `Forget` and a range end's
+continuation stay in the step: Dingo's `Wake` effect is part of those
+steps. `RetryBy = "tear"` is the earlier atomic retry.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
