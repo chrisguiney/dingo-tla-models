@@ -75,6 +75,29 @@
 (* Install). PumpCloseWaits: "none" (the code: Pump.Close right after the  *)
 (* store), "cs" (35.21 #4's premise: Close waits for intake, the CS lock,  *)
 (* to be free before Pump.Close).                                          *)
+(*                                                                         *)
+(* The refactor head's Close (dingo ledgerstate-refactor b721cba87,        *)
+(* ledger/state.go:3471): markClosed stores closed under rollbackMutex     *)
+(* (4511), Seal (3507) drops the candidate and the untaken forks and       *)
+(* wakes the fork loop, and forkLoopWG.Wait (3654) runs on a goroutine     *)
+(* CONCURRENTLY with Client.Close (3665: blockfetch/client.go:458), which  *)
+(* stops the batch loop, quiesces the runs in progress and the deadline    *)
+(* driver, and last applies Machine.Close (state/machine.go:438); from     *)
+(* then on Machine.Install returns ErrClosed (247; client.go:394), so a    *)
+(* switch past its preflight that has not reached Install yet leaves the   *)
+(* chain at the ancestor (fork_candidate.go:83-160, outcome                *)
+(* install_failed). Seal alone does not refuse Install (a switch that      *)
+(* passed its preflight still installs), so NoInstallAfterPumpClose is     *)
+(* not a property of this shape. ClientClose says what Client.Close waits  *)
+(* for before Machine.Close: "none" (the model before the refactor head:   *)
+(* no Client.Close), "free" (the code: nothing), "loop" (fix A:            *)
+(* forkLoopWG joined first; covers the switches runForkLoop started),      *)
+(* "cs" (fix B: CS taken and released once after closed is stored; covers  *)
+(* every switch), "track" (fix C: the fork-validation tracker,             *)
+(* fork.Validations, drained; covers every switch, as switchFork Starts    *)
+(* it). Outside is the set of candidate ids whose switch runs outside the  *)
+(* fork loop (TestForkSwitchRacesClose, fork_close_test.go:70-115; no      *)
+(* production caller): the join of the loop does not cover them.           *)
 (* FetchedDiscard: a reset or the candidate's connection closing also      *)
 (* drops a fetched candidate nobody has taken (the refactor head and the   *)
 (* committed pull do); FALSE leaves it, as base leaves a spawned worker.   *)
@@ -114,7 +137,9 @@ CONSTANTS
     CandChecksLive,  \* fix (F-C8): the switch drops a closed connection's
     SwitchLock,      \* "cs" (the code) or "none" (mutation: no CS)
     Shutdown,        \* "none", "check" or "install" (header)
-    PumpCloseWaits   \* "none" or "cs" (header)
+    PumpCloseWaits,  \* "none" or "cs" (header)
+    ClientClose,     \* "none", "free", "loop", "cs" or "track" (header)
+    Outside          \* ids of candidates switched outside the fork loop
 
 None == "none"
 Tips == {"a", "a2", "b"}
@@ -154,7 +179,8 @@ NoFl == [staleSw |-> FALSE, actClosed |-> FALSE, dispDisc |-> FALSE,
          lostReq |-> FALSE, lostReset |-> FALSE, overwrite |-> FALSE,
          overtake |-> FALSE, replace |-> FALSE, tail |-> FALSE,
          rbIntl |-> FALSE, rbClose |-> FALSE, rbDrop |-> FALSE,
-         instLate |-> FALSE, instPump |-> FALSE]
+         instLate |-> FALSE, instPump |-> FALSE,
+         cc |-> FALSE, ccUnder |-> FALSE]
 
 Init ==
     /\ live = [x \in Conns |-> TRUE]
@@ -248,6 +274,12 @@ Take ==
 \* CS; "inst" rolled back, holding CS until its install ends; "late" the
 \* same, rolled back with closed already set and nothing refusing on it.
 
+\* In English: "Install is refused: with Shutdown "install" (mutation) once
+\* closed is set; with ClientClose once Machine.Close ran (state/machine.go
+\* 247, ErrClosed), and the refusal is an error, not a wait." Literally: the
+\* mutation's test, or fl.cc, which ShutClient sets.
+Refuses == (Shutdown = "install" /\ closed) \/ fl.cc
+
 \* In English: "c's switch leaves: CS released, c gone."
 Leave(c) ==
     /\ wk' = wk \ {c}
@@ -297,7 +329,7 @@ Rollback(c) ==
 Install(c) ==
     /\ at[c.id] \in {"inst", "late"}
     /\ Leave(c)
-    /\ IF Shutdown = "install" /\ closed
+    /\ IF Refuses
        THEN /\ fl' = [fl EXCEPT !.rbDrop = TRUE]
             /\ UNCHANGED <<tv, sw, rs>>
        ELSE /\ tv' = tv + 1
@@ -381,6 +413,28 @@ ShutPump ==
     /\ UNCHANGED <<live, held, hph, tv, gv, rq, fe, wk, at, cs, closed, k, sw,
                    rs, ran, fl>>
 
+\* In English: "Client.Close may reach Machine.Close: what it waits for
+\* before that is ClientClose (see the header)." Literally: a CASE on the
+\* constant; "loop" waits for every switch the fork loop started to return
+\* (wk holds the in-loop ones and those in Outside), "cs" for CS to be free
+\* and no switch to be past its tip check, "track" for wk to be empty.
+ClientIdle ==
+    CASE ClientClose = "free" -> TRUE
+      [] ClientClose = "loop" -> \A c \in wk : c.id \in Outside
+      [] ClientClose = "cs" -> CsFree /\ \A c \in wk : at[c.id] = "val"
+      [] ClientClose = "track" -> wk = {}
+      [] OTHER -> FALSE
+
+\* Client.Close's last step (client.go:458-476, Machine.Close), after Seal
+\* woke the loop (pcl) and closed was stored. ccUnder records a switch that
+\* is rolled back and has not installed yet: its Install is refused.
+ShutClient ==
+    /\ ClientClose # "none" /\ closed /\ pcl /\ ~fl.cc /\ ClientIdle
+    /\ fl' = [fl EXCEPT !.cc = TRUE,
+                        !.ccUnder = \E c \in wk : at[c.id] \in {"inst", "late"}]
+    /\ UNCHANGED <<live, held, hph, tv, gv, rq, fe, wk, at, cs, closed, pcl, k,
+                   sw, rs, ran>>
+
 -----------------------------------------------------------------------------
 \* In English: "Nothing is requested, fetched or being switched."
 Quiet == rq = NoCand /\ fe = <<>> /\ wk = {}
@@ -391,7 +445,7 @@ Next ==
     \/ \E c \in wk : Enter(c) \/ Rollback(c) \/ Install(c)
     \/ TipMove \/ GenMove \/ Reset \/ HoldFlag \/ HoldDiscard
     \/ \E x \in Conns : Close(x)
-    \/ ShutStore \/ ShutPump
+    \/ ShutStore \/ ShutPump \/ ShutClient
     \/ (Quiet /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars
@@ -446,12 +500,23 @@ NoInterleavedRollback == ~fl.rbIntl
 \* concurrent.
 \* In English: "No switch rolls the chain back once closed is set."
 NoRollbackAfterClosed == ~fl.rbClose
-\* In English: "No switch rolls back and then drops its fork."
+\* In English: "No switch rolls back and then drops its fork: the chain never
+\* rests at the ancestor for a switch that passed its preflight." Literally:
+\* no Install is refused after a Rollback, whoever refuses (the mutation's
+\* test at Install, or Client.Close, ClientClose).
 RollbackInstalls == ~fl.rbDrop
 \* In English: "No switch whose preflight ran once closed was set installs."
 NoInstallAfterClosedCheck == ~fl.instLate
 \* In English: "35.21 #4's premise: no install after Pump.Close."
 NoInstallAfterPumpClose == ~fl.instPump
+\* In English: "Client.Close does not reach Machine.Close while a switch
+\* sits between its rollback and its install."
+NoCloseUnderSwitch == ~fl.ccUnder
+\* Reachability probe (its Bug configs must fail it): "Machine.Close never
+\* follows a switch that installed." It holds nowhere a switch can finish
+\* before Client.Close; failing shows the passing configs do reach a switch
+\* that installs and then a Client.Close, so their invariants are not vacuous.
+ClientCloseAfterSwitch == ~(fl.cc /\ sw # <<>>)
 
 \* Behaviours of base that the one-Switcher pull removes. Each fails in
 \* base (a witness that base has it) and holds in the committed pull.

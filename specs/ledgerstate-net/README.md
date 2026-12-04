@@ -2083,6 +2083,101 @@ the chain-sync subscriber to be at rest. That is a constraint on how the
 commit that adds the shared Close deadline (35.20 #4) reads "intake
 idle", not a contradiction of 35.21 #1-#2.
 
+#### Finding (Q20): Client.Close refuses the install of a switch past its preflight
+
+At the refactor head (`b721cba87`) `LedgerState.Close` (`state.go:3471`)
+stores `closed` under `rollbackMutex` (`markClosed`, 4511), calls
+`blockfetch.Seal` (3507), and then (3640-3665) joins `forkLoopWG` on a
+goroutine of its own *while* calling `blockfetch.Close`. `Client.Close`
+(`client.go:458`) stops the batch loop, quiesces the runs in progress,
+stops the deadline driver and last applies `Machine.Close`
+(`machine.go:438`), after which `Machine.Install` returns `ErrClosed`
+(`machine.go:247`; `Seal` alone does not refuse it, the doc comment says a
+switch that passed its preflight still installs). A switch that rolled
+back before `markClosed` and has not yet called `Install` is not a run in
+progress, so nothing in `Client.Close` waits for it: `switchForkCandidate`
+(`fork_candidate.go:83`) takes `install_failed` and the chain rests at the
+ancestor, the failure `TestForkSwitchRacesClose` reported once.
+
+Vocabulary: `ClientClose` is what `Client.Close` waits for before
+`Machine.Close` (`ShutClient`, one step after `ShutStore` and
+`ShutPump`, which together are `Seal`): `"none"` (no Client.Close, every
+earlier config), `"free"` (the code), `"loop"` (join `forkLoopWG` first),
+`"cs"` (take and release `chainsyncMutex` once after `markClosed`),
+`"track"` (drain `forkValidations`, which `switchFork` starts). `Outside`
+is the set of candidate ids whose switch runs outside the fork loop, as
+the test's does (no production caller). The fl field `cc` is "Machine.Close
+ran"; `Install` refuses (counted by `RollbackInstalls`) once it is set.
+
+Answers, each a config:
+
+- Reachable in production: yes. `ClientFreeBug` (`Outside = {}`) fails
+  `RollbackInstalls` in 11 states: request, fetch, take, enter, preflight
+  and rollback, then `ShutStore`, `ShutPump`, `ShutClient`, and the install
+  is refused. `ClientFreeUnderBug` fails the cause-level
+  `NoCloseUnderSwitch` (Machine.Close while a switch sits between its
+  rollback and its install).
+- Reachable outside the loop (the test): yes, and the loop's join does not
+  help: `ClientLoopOutsideBug` (`"loop"`, `Outside = {1, 2}`) fails
+  `RollbackInstalls`.
+- Joining the fork loop first (`ClientLoop`, `Outside = {}`) passes every
+  invariant, but covers only the loop's switches. `ClientCs` and
+  `ClientTrack` pass with every switch outside the loop.
+- Deadlock: TLC's deadlock check is on in the three passing configs. The
+  waits cannot cycle: a switch needs `rollbackMutex` (Close released it
+  after the store), CS (Close takes it only in `"cs"`, after storing
+  `closed`, and holds nothing else), and `Client.Install`, which runs in the
+  switch's own goroutine and needs neither the batch loop, the driver nor
+  the closing flag (read from `client.go` `run`, 540-559: asserted, not
+  modelled). The switch's validation reads the chain and database, not the
+  block-fetch client (`fork_switch.go` `Validate`: asserted). A bound on
+  every wait is the existing `CloseBlockfetchDrainTimeout`.
+- `NoRollbackAfterClosed` and `NoInstallAfterClosedCheck` hold in every
+  passing config: the preflight still refuses once `closed` is stored.
+  `NoInstallAfterPumpClose` does not hold after `Seal` in any of them, by
+  design (`ClientLoopSealInstallBug` fails it): `Machine.Seal` leaves
+  `Install` open for a switch past its preflight, so 35.21 #4's premise
+  (no install after Pump.Close) is replaced by "no Install after
+  Machine.Close".
+- Non-vacuity: `ClientLoopProbeBug`, `ClientCsProbeBug`, `ClientTrackProbeBug`
+  fail the reachability probe `ClientCloseAfterSwitch`: the passing
+  configs reach a completed switch followed by Client.Close.
+
+Results (TLC 2.19 through `heavy-run`, 12 workers, every config including
+the Bug configs; a failing run's state count varies with the interleaving
+the workers find first). Every config that existed before gains only the
+constants `ClientClose = "none"` and `Outside = {}`: all 38 re-ran with
+the verdicts and distinct-state counts recorded above unchanged (the seven
+largest passing ones: `Base` 4,870,380, `BaseFixed` 2,738,676,
+`TakeInflight` 7,423,908, `TakeRefuse` 5,654,636, `TakeSlots` 8,486,536,
+`TakeSlotsFixed` 5,329,372, `TakeSlotsShutdown` 16,520,852).
+
+| Config | Expected | Result | Distinct / depth | Time |
+| --- | --- | --- | --- | --- |
+| `ForkCandidatesTakeSlotsClientFreeBug` | Bug | fails `RollbackInstalls` | 2,424 / 11 | 1 s |
+| `ForkCandidatesTakeSlotsClientFreeUnderBug` | Bug | fails `NoCloseUnderSwitch` | 1,665 / 10 | 1 s |
+| `ForkCandidatesTakeSlotsClientLoopOutsideBug` | Bug | fails `RollbackInstalls` | 2,609 / 11 | 1 s |
+| `ForkCandidatesTakeSlotsClientLoopSealInstallBug` | Bug | fails `NoInstallAfterPumpClose` | 1,796 / 10 | 1 s |
+| `ForkCandidatesTakeSlotsClientLoopProbeBug` | probe | fails `ClientCloseAfterSwitch` | 2,294 / 11 | 1 s |
+| `ForkCandidatesTakeSlotsClientCsProbeBug` | probe | fails `ClientCloseAfterSwitch` | 2,442 / 11 | 1 s |
+| `ForkCandidatesTakeSlotsClientTrackProbeBug` | probe | fails `ClientCloseAfterSwitch` | 2,170 / 11 | 1 s |
+| `ForkCandidatesTakeSlotsClientLoop` | pass | passes (`TypeOK`, `SwitchesSerial`, `NoInterleavedRollback`, `NoStaleSwitch`, `NoRollbackAfterClosed`, `RollbackInstalls`, `NoInstallAfterClosedCheck`, `NoCloseUnderSwitch`; deadlock check on) | 1,675,036 / 28 | 4 s |
+| `ForkCandidatesTakeSlotsClientCs` | pass | passes (same eight) | 2,034,436 / 28 | 4 s |
+| `ForkCandidatesTakeSlotsClientTrack` | pass | passes (same eight) | 1,675,036 / 28 | 3 s |
+
+The first trace (`ClientFreeBug`): candidate 2 is requested, fetched and
+taken; `Enter`, `Rollback` (tip moves to the ancestor); `ShutStore`;
+`ShutPump`; `ShutClient`; `Install` is refused. Mutation evidence: the
+guard `ClientIdle` dropped (`"free"`) is the mutation of every fix, and
+fails `RollbackInstalls` and `NoCloseUnderSwitch` each on its own config;
+`"loop"` with `Outside` non-empty is the mutation of fix A for the test.
+
+Recommendation: wait for the switches themselves before `Client.Close`
+(`"track"`: a wait on `forkValidations` after `markClosed`, which covers
+the loop and the test), or, with `chainsyncMutex` still present, take and
+release it once (`"cs"`). The loop's join alone is enough for production
+and not for the test, unless the test runs its switch inside `forkLoopWG`.
+
 ### Intake
 
 `Fork = "slots"` is the code: a request is always accepted into the
