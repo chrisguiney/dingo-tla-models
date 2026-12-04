@@ -92,9 +92,13 @@ CONSTANTS
                       \* "drop" removes it and records nothing (Dingo),
                       \* "record" removes it and remembers it by ID, "keep"
                       \* leaves a request whose ID is not yet bound tracked
-    ResyncBound       \* TRUE lets that teardown also act when the oldest
+    ResyncBound,      \* TRUE lets that teardown also act when the oldest
                       \* request's ID is bound (a gap kept open: Dingo drops
                       \* it unrecorded); FALSE limits it to an unbound one
+    BoundRelease      \* what that teardown does with a bound oldest request:
+                      \* "drop" removes it unrecorded (Dingo), "latched"
+                      \* removes it and remembers it by ID as latched; read
+                      \* only with ResyncBound
 
 \* In English: "The continuation workers: one, or two when TwoWorkers."
 \* Literally: "Workers is {"w", "w2"} if TwoWorkers, else {"w"}."
@@ -309,7 +313,9 @@ Cleanup(s) ==
 \* In English: "A teardown with no active request acts on the connection's
 \* oldest tracked request [D9] (releaseBlockfetchRequestLocked with a nil
 \* done). A request whose ID is bound is removed without a record, as in
-\* every mode (its late answers meet the discard latch). One whose ID is not
+\* "drop" mode and, with BoundRelease "latched", is remembered by ID as
+\* latched (every such request is an abandoned one the latch counts, so its
+\* BatchDone drains the count). One whose ID is not
 \* yet bound is the prefetch whose dispatch is still out: "drop" removes it
 \* and records nothing, "record" removes it and remembers it as released,
 \* "keep" leaves it tracked for its dispatch to bind and latch."
@@ -323,7 +329,8 @@ ReleaseOldest(s, c) ==
         t == [s EXCEPT !.rs = @ + 1]
     IN
     IF u \in s.bnd
-    THEN [t EXCEPT !.trk[c] = @ \ {u}, !.bnd = @ \ {u}]
+    THEN IF BoundRelease = "latched" THEN Release(t, c, u, TRUE)
+         ELSE [t EXCEPT !.trk[c] = @ \ {u}, !.bnd = @ \ {u}]
     ELSE IF NilRelease = "drop"
          THEN [t EXCEPT !.trk[c] = @ \ {u}, !.lost = TRUE]
          ELSE IF NilRelease = "record"

@@ -129,7 +129,8 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `PerConnLatch` | `FALSE` as in Dingo: the latch holds one connection, and a mark on another replaces it; `TRUE` keeps a count per connection |
 | `MaxReq`, `MaxRestarts`, `MaxAbandons` | requests sent, fork restarts, timeouts |
 | `MaxResyncs` | teardowns with no active request (a second cleanup after the batch ended, as a resync does) allowed; `0` in every config but the `NilRelease` ones |
-| `NilRelease` | what that teardown does with the connection's oldest request when its ID is not yet bound: `"drop"` removes it and records nothing (Dingo `f637f29b0`), `"record"` removes it and remembers it by ID, `"keep"` leaves it tracked (the fix); a bound oldest request is removed unrecorded in every mode |
+| `NilRelease` | what that teardown does with the connection's oldest request when its ID is not yet bound: `"drop"` removes it and records nothing (Dingo `f637f29b0`), `"record"` removes it and remembers it by ID, `"keep"` leaves it tracked (the fix); a bound oldest request follows `BoundRelease` |
+| `BoundRelease` | with `ResyncBound`: `"drop"` removes a bound oldest request unrecorded (Dingo `9cf17731c`), `"latched"` removes it and remembers its ID as released and latched (the fix) |
 | `ResyncBound` | `TRUE` also lets that teardown act on a bound oldest request (a gap kept open); `FALSE` limits it to an unbound one |
 
 | Property | Meaning |
@@ -153,7 +154,8 @@ Dingo source (origin/main `f4e9f6fb8`): `ledger/chainsync_blockfetch_pipeline.go
 | `BlockfetchPipelineNilReleaseBug.cfg` | **fails** `UnboundNotDropped`, 111 distinct states at depth 12 (safety only, 8 workers): the batch ends while the prefetch dispatch is out, a second teardown with no active request removes the unbound prefetch entry and records nothing |
 | `BlockfetchPipelineNilReleaseAttributionBug.cfg` | **fails** `EventsAttributed`, 187 distinct states at depth 13: the consequence, the connection looks free, the next batch starts, and the prefetch's late block is accepted into it |
 | `BlockfetchPipelineNilReleaseRecordBug.cfg` | **fails** `EventsAttributed`, 196 distinct states at depth 14: the same teardown that records the release by ID is not enough, the entry still leaves the connection free and the prefetch's block can arrive before its ID is bound |
-| `BlockfetchPipelineNilReleaseBoundBug.cfg` | **fails** `ReleasesAttributed`, 2,562 distinct states at depth 12: with the fix and `ResyncBound`, a bound request removed unrecorded releases the next batch's unbound entry when its own BatchDone arrives (a gap kept open, D66) |
+| `BlockfetchPipelineNilReleaseBoundBug.cfg` | **fails** `ReleasesAttributed`, 2,873 distinct states at depth 12: with `ResyncBound` and `BoundRelease = "drop"`, a bound request removed unrecorded releases the next batch's unbound entry when its own BatchDone arrives |
+| `BlockfetchPipelineNilReleaseBoundFixed.cfg` | passes all seven and `UnboundNotDropped` with `ResyncBound = TRUE`, `BoundRelease = "latched"`, `Fixed` bounds with `MaxResyncs = 1` 2,726,487 distinct states, depth 38, 6 min 18 s with 12 workers |
 | `BlockfetchPipelineNilReleaseFixed.cfg` | passes all seven and `UnboundNotDropped` (`ResyncBound = FALSE`, `NilRelease = "keep"`, `MaxResyncs = 1`, two connections, `MaxReq = 5`, one restart, one timeout), 2,224,899 distinct states at depth 38, 4 min 57 s with 12 workers |
 | `BlockfetchPipelineTwoWorkersReachBug.cfg` | **fails** `OneWorkerBusy`, 1,144 distinct states: a second continuation worker does run while the first still dispatches |
 | `BlockfetchPipelineFixedTwoWorkers.cfg` | passes all seven with `TwoWorkers`, two connections, `MaxReq = 4`, one restart, one timeout, 969,681 distinct states: the recheck after the wait also keeps a second worker from replacing the first one's batch, and from leaving the queue with no dispatcher |
@@ -224,6 +226,8 @@ dispatch returns the ID, and the freed connection has by then a new batch.
 The model's fix leaves the entry tracked (`NilReleaseFixed`). Fixed on Dingo
 `fix/blockfetch-prefetch-latch-7101` (`9cf17731c`):
 `TestBlockfetchSecondTeardownLeavesUnboundPrefetchHoldingConnection` binds
-`UnboundNotDropped`. Kept open: the same fallback removes a request whose ID
-is bound just as unrecorded, and its BatchDone then releases another batch's
-unbound entry (`NilReleaseBoundBug`).
+`UnboundNotDropped`. The same fallback removed a request whose ID is bound
+just as unrecorded, and its BatchDone then released another batch's unbound
+entry (`NilReleaseBoundBug`); fixed by releasing it as latched
+(`NilReleaseBoundFixed`, Dingo `45f76facf`,
+`TestBlockfetchSecondTeardownRecordsBoundAbandonedRequest`).
