@@ -193,7 +193,9 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "SealNoBoundary", "FlatOrder",
                       "FuseTurn", "HdrFuse",
                       "Broadcast", "WakeTakeLate", "WakeBeforeGrant",
-                      "WakeDropped"}
+                      "WakeDropped",
+                      "ParentRule", "KindMatch", "StaleParent",
+                      "LeaveWithChild"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -208,6 +210,14 @@ ASSUME ReaderMode \in {"rlock", "atomic"}
 \* The shell's broadcast wake (Wake below) is a feature of the machine plan.
 ASSUME Mut \cap {"Broadcast", "WakeTakeLate", "WakeBeforeGrant", "WakeDropped"}
           # {} => (Plan = "machine" /\ Mode = "target" /\ "Broadcast" \in Mut)
+
+\* The write-turn parent rule (ParentRule) and its three mutations exist in the
+\* machine plan only, and a mutation needs the rule it changes.
+ASSUME Mut \cap {"ParentRule", "KindMatch", "StaleParent", "LeaveWithChild"}
+          # {} => (Plan = "machine" /\ Mode = "target")
+ASSUME Mut \cap {"KindMatch", "StaleParent", "LeaveWithChild"} # {}
+          => "ParentRule" \in Mut
+ASSUME ~("KindMatch" \in Mut /\ "StaleParent" \in Mut)
 
 \* In English: "The goroutines with a fixed name."
 \* Literally: "Named is the set of these six strings."
@@ -567,11 +577,87 @@ Remove(s, p, lv) ==
 \* Literally: "no element of waitq has level lv."
 NoTicketAt(lv) == \A i \in 1..Len(waitq) : waitq[i].lv # lv
 
+\* In English: "The write-turn parent rule is on (turns.Machine.RequestWithin,
+\* ledger/internal/tip/internal/turns/machine.go): a rollback's write request
+\* must name the boundary ticket held now, by identity, and the boundary cannot
+\* be left while a write request naming it is held or queued."
+\* Literally: "Machine and ParentRule is a feature."
+ParentOn == Machine /\ "ParentRule" \in Mut
+
+\* In English: "The goroutines whose write request is a rollback's and so names
+\* a boundary: the peer rewind, the applied-state rollback (reconciliation and
+\* recovery) and the apply goroutine's iterator rollback. The chunk, the
+\* rollover and Close are not rollback kinds: their write request names none."
+\* Literally: "the set of peer, recov and apply."
+RbProcs == {"peer", "recov", "apply"}
+
+\* In English: "p is at the step that requests the write turn as a rollback:
+\* the iterator rollback's a_hw, the peer rewind's p_lockW, the applied-state
+\* rollback's q_lock."
+\* Literally: "p is apply at a_hw, peer at p_lockW or recov at q_lock."
+RbWrite(p) ==
+    \/ p = "apply" /\ pc[p] = "a_hw"
+    \/ p = "peer" /\ pc[p] = "p_lockW"
+    \/ p = "recov" /\ pc[p] = "q_lock"
+
+\* In English: "The kind (turns.Kind) of the boundary turn p holds. The model
+\* abstracts a goroutine's kind to the goroutine: recov is the applied-state
+\* rollback reached from recovery (boundary RecoveryRewind), the case the old
+\* rule refused; the reconciliation path, whose boundary and write kinds were
+\* equal, is the same program with equal kinds."
+\* Literally: "a name chosen by p."
+BKind(p) ==
+    CASE p = "peer" -> IF PeerKind = "peer" THEN (IF ForkOn THEN "ForkSwitch"
+                                                  ELSE "PeerRewind")
+                                            ELSE "RecoveryRewind"
+      [] p = "recov" -> "RecoveryRewind"
+      [] p = "apply" -> IF ro = "live" THEN "Rollover" ELSE "IteratorRollback"
+      [] p = "closer" -> "Close"
+      [] OTHER -> "Chunk"
+
+\* In English: "The kind of the write request p makes as a rollback: the
+\* applied-state rollback writes as AppliedRollback (rollbackAppliedStateWithUndo,
+\* block_event.go 993-1027), the others as their own boundary kind."
+\* Literally: "AppliedRollback for recov, else BKind(p)."
+WKind(p) == IF p = "recov" THEN "AppliedRollback" ELSE BKind(p)
+
+\* In English: "The check made when p asks for the write turn as a rollback.
+\* The rule: the boundary held now is the one p names (its own, by identity).
+\* KindMatch (the rule before): the held boundary is of the same kind as the
+\* write, whoever holds it, so a recovery's AppliedRollback is refused inside
+\* its RecoveryRewind boundary. StaleParent: some boundary is held, not
+\* necessarily the named one. A refused request is an error returned to the
+\* caller and changes no state, so it is a step that is not enabled."
+\* Literally: "boundary is p; or, under a mutation, boundary is held with p's
+\* write kind equal to its kind (KindMatch), or boundary is held at all
+\* (StaleParent)."
+ParentOK(p) ==
+    CASE "KindMatch" \in Mut -> boundary # "none" /\ BKind(boundary) = WKind(p)
+      [] "StaleParent" \in Mut -> boundary # "none"
+      [] OTHER -> boundary = p
+
+\* In English: "p's write request may be made now: it is not a rollback's, or
+\* the parent rule is off, or the check passes."
+\* Literally: "not (ParentOn and RbWrite(p)), or ParentOK(p)."
+WriteAdmitted(p) == ~(ParentOn /\ RbWrite(p)) \/ ParentOK(p)
+
+\* In English: "A rollback's write request by p is held or waiting: a write
+\* request that names p's boundary."
+\* Literally: "for peer and recov: p holds the write turn or has a write
+\* ticket queued; for apply: it holds the write turn in an iterator rollback
+\* or has a ticket queued at a_hw."
+WriteInside(p) ==
+    IF p = "apply"
+    THEN \/ write = p /\ pc[p] \in {"a_heal", "a_healU", "a_heal1"}
+         \/ pc[p] = "a_hw" /\ Queued(p, "w")
+    ELSE write = p \/ Queued(p, "w")
+
 \* In English: "The machine grants level l (and, in the same step, the other
 \* locks in more) to p: p holds the oldest ticket and the turn is free. The
 \* write turn then starts at stage entered. Mutations: GrantWhileHeld grants
 \* the write turn though it is held; Barge grants to any ticket, not the
-\* oldest."
+\* oldest. With the ParentRule feature a rollback's write turn is granted
+\* only when WriteAdmitted (RequestWithin's check)."
 \* Literally: "the lock and every lock in more are free (or the mutation),
 \*   p's ticket is the oldest (or merely queued, under Barge); owner next
 \*   gives them to p; waitq next drops the ticket; stage next is entered for
@@ -580,6 +666,7 @@ TakeT(p, l, more) ==
     /\ \/ Free(l)
        \/ /\ l = "tem" /\ "GrantWhileHeld" \in Mut
     /\ \A m \in more : Free(m)
+    /\ l = "tem" => WriteAdmitted(p)
     /\ \/ /\ IF "Barge" \in Mut THEN Queued(p, Lv(l)) ELSE IsHead(p, Lv(l))
           /\ waitq' = Remove(waitq, p, Lv(l))
        \/ /\ "FuseTurn" \in Mut
@@ -657,6 +744,7 @@ GrantReady(p) ==
 \*   missing tickets, boundary first; nothing else changes."
 TurnReq(p) ==
     /\ \E lv \in NeedTurns(p) : ~Queued(p, lv)
+    /\ WriteAdmitted(p)
     /\ "FuseTurn" \in Mut => ~GrantReady(p)
     /\ waitq' = waitq
          \o (IF "b" \in NeedTurns(p) /\ ~Queued(p, "b")
@@ -2798,6 +2886,23 @@ Close ==
     \/ CloseJoin /\ act' = Sh("CloseJoin", "closer")
     \/ CloseSeal
 
+\* In English: "Mutation LeaveWithChild: p leaves the boundary turn while its
+\* write request is held or waiting (turns.Machine.Leave without the
+\* ErrWriteInside refusal). With the guard the call is refused and changes
+\* nothing, so the step exists only under the mutation."
+\* Literally: "LeaveWithChild is on, p holds the boundary and a write request
+\* of p is inside it; rbm becomes free; nothing else changes."
+EarlyLeave(p) ==
+    /\ ParentOn /\ "LeaveWithChild" \in Mut
+    /\ p \in RbProcs /\ boundary = p /\ WriteInside(p)
+    /\ owner' = [owner EXCEPT !["rbm"] = "none"]
+    /\ UNCHANGED <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet,
+                   rlocks, queue, res, out, wjob, wi, wcom, wset, open,
+                   lane, evHist, applyLog, setHas, batch, snap, cand, rbP,
+                   rbTip, undoQ, sj, rres, rcg, closed, okDurable, okMono,
+                   okChunk, okPost, okPostCom, okSets, okExcl, stage, waitq,
+                   mi, ms>>
+
 \* In English: "Some goroutine takes a step."
 \* Literally: "the disjunction of every action of every goroutine."
 Core ==
@@ -2811,6 +2916,7 @@ Core ==
           \/ ReadEnd(r) /\ act' = Sh("ReadEnd", ToString(r))
     \/ Subscribe
     \/ Close
+    \/ \E p \in RbProcs : EarlyLeave(p) /\ act' = Sh("EarlyLeave", p)
     \/ AsyncSets /\ act' = Sh("AsyncSets", "async")
 
 \* In English: "The rollover's state follows the apply goroutine's step, so no
@@ -3106,6 +3212,37 @@ TurnHeldThroughSteps ==
     Machine =>
         /\ (pc["apply"] \in {"a_step", "a_leave"} => write = "apply")
         /\ (pc["recov"] = "q_step" => write = "recov")
+
+\* In English: "The write-turn parent rule (Machine plan): a rollback's write
+\* request, held or waiting, names the boundary held now, by identity: it is
+\* the holder's own. Go check: RequestWithin refuses a parent that does not
+\* hold the boundary (ErrNoBoundary) and Leave refuses the boundary while a
+\* write request names it (ErrWriteInside); the debug invariants "a rollback's
+\* write is inside a boundary" and "a write naming a parent is inside that exact
+\* boundary" in turns.Machine.checkInvariants."
+\* Literally: "for peer, recov and apply: if a rollback write of p is held or
+\* waiting then p holds the boundary turn."
+WriteInsideBoundary ==
+    Machine => \A p \in RbProcs : WriteInside(p) => boundary = p
+
+\* In English: "Probe, not a rule (a Bug config): the applied-state rollback
+\* never reaches its truncation. It fails under KindMatch, the rule before the
+\* parent rule, where its AppliedRollback write was refused inside its
+\* RecoveryRewind boundary and the recovery stalled."
+\* Literally: "no state has recov at q_lock holding the boundary, the write
+\* turn free and the request not admitted."
+RecovNotRefused ==
+    ~(pc["recov"] = "q_lock" /\ boundary = "recov" /\ write = "none"
+      /\ ~WriteAdmitted("recov"))
+
+\* In English: "The applied-state rollback ends: it does not stall at its write
+\* request."
+\* Literally: "eventually recov is at done."
+RecovEnds == <>(pc["recov"] = "done")
+
+\* In English: "The peer rewind ends: it does not stall at its write request."
+\* Literally: "eventually peer is at done."
+PeerEnds == <>(pc["peer"] = "done")
 
 \* In English: "Machine plan: the write turn is never free while a turn-bound
 \* transaction is committing or stepping, so no grant can start during a

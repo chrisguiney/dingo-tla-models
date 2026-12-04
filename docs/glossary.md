@@ -423,3 +423,15 @@ Plain-language definitions, with a Go comparison where one helps.
 **Lost wake**
 : A waiter asleep on a channel that nothing will close, although what it waits
   for already happened. `NoLostWake` states that it is unreachable.
+
+**Parent rule** (`ParentRule`)
+: The write turn's admission rule in Go's `turns.Machine.RequestWithin`: a
+  rollback's write request must name the boundary ticket that is held now (the
+  same ticket, not one of the same kind), and the boundary cannot be left while
+  a write that names it is held or queued. The model reads a ticket's identity
+  as the goroutine that holds it (`specs/ledgerstate-write`, `WriteInsideBoundary`).
+
+**Stale parent**
+: A write request that names a boundary ticket that has ended while another
+  boundary is held. A check that only asks "is some boundary held" lets it run
+  inside the wrong boundary; the identity check refuses it.

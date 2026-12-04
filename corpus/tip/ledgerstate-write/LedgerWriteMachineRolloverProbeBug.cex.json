@@ -1,9 +1,9 @@
 {
  "config": "LedgerWriteMachineRolloverProbeBug.cfg",
- "divergeAt": 39,
+ "divergeAt": 40,
  "kind": "counterexample",
  "spec": "LedgerWrite",
- "specHash": "b4caec7105da002f5568be0d7dfbb8ee4dc9f1e83ecd529b2ef38ffd845a943d",
+ "specHash": "5417164bd0725a4e66aa463510c127c1ae6239895446677f74fa3f688dc4269b",
  "steps": [
   {
    "action": {
@@ -591,24 +591,20 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyGather"
+    "env": "BlockArrives"
    },
    "i": 3,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyGather"
+     "env": "BlockArrives"
     },
     "applyLog": [],
-    "batch": [
-     1,
-     2
-    ],
+    "batch": [],
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -639,7 +635,209 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
+    "okChunk": true,
+    "okDurable": true,
+    "okExcl": true,
+    "okMono": true,
+    "okPost": true,
+    "okPostCom": true,
+    "okSets": true,
+    "open": [],
+    "out": {
+     "apply": {
+      "removed": [],
+      "tip": []
+     },
+     "closer": {
+      "removed": [],
+      "tip": []
+     },
+     "ext": {
+      "removed": [],
+      "tip": []
+     },
+     "hdr": {
+      "removed": [],
+      "tip": []
+     },
+     "peer": {
+      "removed": [],
+      "tip": []
+     },
+     "recov": {
+      "removed": [],
+      "tip": []
+     },
+     "sub": {
+      "removed": [],
+      "tip": []
+     },
+     "w1": {
+      "removed": [],
+      "tip": []
+     },
+     "w2": {
+      "removed": [],
+      "tip": []
+     }
+    },
+    "owner": {
+     "fence": "none",
+     "fetch": "none",
+     "gather": "none",
+     "ins": "none",
+     "intake": "none",
+     "ls": "none",
+     "pin": "none",
+     "rbm": "none",
+     "tem": "none"
+    },
+    "pc": {
+     "apply": "a_idle",
+     "closer": "c_idle",
+     "ext": "x_idle",
+     "hdr": "done",
+     "peer": "p_idle",
+     "recov": "q_idle",
+     "sub": "u_idle",
+     "w1": "w_idle",
+     "w2": "w_idle"
+    },
+    "pubSet": [
+     []
+    ],
+    "queue": [],
+    "rbP": {
+     "peer": 0,
+     "recov": 0
+    },
+    "rbTip": [],
+    "rcg": [],
+    "res": {
+     "apply": "none",
+     "closer": "none",
+     "ext": "none",
+     "hdr": "none",
+     "peer": "none",
+     "recov": "none",
+     "sub": "none",
+     "w1": "none",
+     "w2": "none"
+    },
+    "rlocks": [],
+    "ro": "none",
+    "rres": [],
+    "setHas": [],
+    "sj": [],
+    "snap": [],
+    "stage": "none",
+    "tsnap": {
+     "gen": 0,
+     "tip": []
+    },
+    "undoQ": {
+     "apply": [],
+     "peer": [],
+     "recov": []
+    },
+    "waitq": [],
+    "wcom": {
+     "w1": false,
+     "w2": false
+    },
+    "wi": {
+     "w1": 0,
+     "w2": 0
+    },
+    "wjob": {
+     "w1": {
+      "kind": "none"
+     },
+     "w2": {
+      "kind": "none"
+     }
+    },
+    "wk": {
+     "cb": 0,
+     "gr": [],
+     "st": {
+      "apply": "none",
+      "closer": "none",
+      "ext": "none",
+      "hdr": "none",
+      "peer": "none",
+      "recov": "none",
+      "sub": "none",
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
+    "wset": {
+     "w1": {
+      "add": [],
+      "del": []
+     },
+     "w2": {
+      "add": [],
+      "del": []
+     }
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "apply",
+    "shell": "ApplyGather"
+   },
+   "i": 4,
+   "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyGather"
+    },
+    "applyLog": [],
+    "batch": [
+     1,
+     2
+    ],
+    "cand": [],
+    "chain": [
+     1,
+     2,
+     3
+    ],
+    "closed": false,
+    "csnap": 0,
+    "cur": [],
+    "dur": [],
+    "evHist": [],
+    "gen": 0,
+    "lane": [],
+    "mi": {
+     "apply": 0,
+     "peer": 0,
+     "recov": 0
+    },
+    "ms": {
+     "apply": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "peer": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "recov": {
+      "add": [],
+      "del": [],
+      "pend": false
+     }
+    },
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -795,7 +993,7 @@
     "by": "apply",
     "shell": "ApplyStart"
    },
-   "i": 4,
+   "i": 5,
    "state": {
     "act": {
      "by": "apply",
@@ -810,7 +1008,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -841,7 +1040,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -997,7 +1196,7 @@
     "by": "apply",
     "shell": "ApplyBegin"
    },
-   "i": 5,
+   "i": 6,
    "state": {
     "act": {
      "by": "apply",
@@ -1012,7 +1211,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -1043,7 +1243,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -1203,7 +1403,7 @@
      "op": "Request"
     }
    },
-   "i": 6,
+   "i": 7,
    "state": {
     "act": {
      "input": {
@@ -1222,7 +1422,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -1253,7 +1454,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -1415,7 +1616,7 @@
     "level": "Write",
     "shell": "Granted"
    },
-   "i": 7,
+   "i": 8,
    "state": {
     "act": {
      "by": "apply",
@@ -1431,7 +1632,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -1462,7 +1664,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -1618,7 +1820,7 @@
     "by": "apply",
     "shell": "ApplyCheck"
    },
-   "i": 8,
+   "i": 9,
    "state": {
     "act": {
      "by": "apply",
@@ -1633,7 +1835,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -1664,7 +1867,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -1822,7 +2025,7 @@
      "op": "Committing"
     }
    },
-   "i": 9,
+   "i": 10,
    "state": {
     "act": {
      "input": {
@@ -1839,7 +2042,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -1870,7 +2074,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2036,7 +2240,7 @@
     "by": "w1",
     "shell": "WorkTake"
    },
-   "i": 10,
+   "i": 11,
    "state": {
     "act": {
      "by": "w1",
@@ -2051,7 +2255,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -2082,7 +2287,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2244,7 +2449,7 @@
     "by": "w1",
     "shell": "WorkOpen"
    },
-   "i": 11,
+   "i": 12,
    "state": {
     "act": {
      "by": "w1",
@@ -2259,7 +2464,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -2290,7 +2496,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2454,7 +2660,7 @@
     "by": "w1",
     "shell": "WorkCommit"
    },
-   "i": 12,
+   "i": 13,
    "state": {
     "act": {
      "by": "w1",
@@ -2471,7 +2677,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -2506,7 +2713,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2668,7 +2875,7 @@
     "by": "w1",
     "shell": "WorkResult"
    },
-   "i": 13,
+   "i": 14,
    "state": {
     "act": {
      "by": "w1",
@@ -2685,7 +2892,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -2720,7 +2928,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2878,7 +3086,7 @@
      "op": "StepsStarted"
     }
    },
-   "i": 14,
+   "i": 15,
    "state": {
     "act": {
      "input": {
@@ -2897,7 +3105,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -2932,7 +3141,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3089,7 +3298,7 @@
     "n": 1,
     "perform": "PostCommitStep"
    },
-   "i": 15,
+   "i": 16,
    "state": {
     "act": {
      "by": "apply",
@@ -3107,7 +3316,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -3142,7 +3352,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3299,7 +3509,7 @@
     "n": 2,
     "perform": "PostCommitStep"
    },
-   "i": 16,
+   "i": 17,
    "state": {
     "act": {
      "by": "apply",
@@ -3317,7 +3527,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -3352,7 +3563,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3509,7 +3720,7 @@
     "n": 3,
     "perform": "PostCommitStep"
    },
-   "i": 17,
+   "i": 18,
    "state": {
     "act": {
      "by": "apply",
@@ -3527,7 +3738,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -3562,7 +3774,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3722,7 +3934,7 @@
      "op": "StepsDone"
     }
    },
-   "i": 18,
+   "i": 19,
    "state": {
     "act": {
      "input": {
@@ -3741,7 +3953,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -3786,7 +3999,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3949,7 +4162,7 @@
      "op": "Leave"
     }
    },
-   "i": 19,
+   "i": 20,
    "state": {
     "act": {
      "input": {
@@ -3971,7 +4184,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 0,
@@ -4016,7 +4230,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4174,7 +4388,7 @@
     "by": "apply",
     "shell": "ApplyPub1"
    },
-   "i": 20,
+   "i": 21,
    "state": {
     "act": {
      "by": "apply",
@@ -4191,7 +4405,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -4238,7 +4453,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4396,7 +4611,7 @@
     "by": "apply",
     "shell": "ApplyPub2"
    },
-   "i": 21,
+   "i": 22,
    "state": {
     "act": {
      "by": "apply",
@@ -4413,7 +4628,8 @@
     ],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -4460,7 +4676,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4623,7 +4839,7 @@
     "by": "apply",
     "shell": "ApplyStartRo"
    },
-   "i": 22,
+   "i": 23,
    "state": {
     "act": {
      "by": "apply",
@@ -4638,7 +4854,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -4685,7 +4902,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4854,7 +5071,7 @@
      "op": "Request"
     }
    },
-   "i": 23,
+   "i": 24,
    "state": {
     "act": {
      "input": {
@@ -4873,7 +5090,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -4920,7 +5138,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5091,7 +5309,7 @@
     "level": "Boundary",
     "shell": "Granted"
    },
-   "i": 24,
+   "i": 25,
    "state": {
     "act": {
      "by": "apply",
@@ -5107,7 +5325,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -5154,7 +5373,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5319,7 +5538,7 @@
     "by": "apply",
     "shell": "ApplyRoGate"
    },
-   "i": 25,
+   "i": 26,
    "state": {
     "act": {
      "by": "apply",
@@ -5334,7 +5553,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -5381,7 +5601,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5546,7 +5766,7 @@
     "by": "apply",
     "shell": "ApplyBegin"
    },
-   "i": 26,
+   "i": 27,
    "state": {
     "act": {
      "by": "apply",
@@ -5561,7 +5781,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -5608,7 +5829,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5777,7 +5998,7 @@
      "op": "Request"
     }
    },
-   "i": 27,
+   "i": 28,
    "state": {
     "act": {
      "input": {
@@ -5796,7 +6017,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -5843,7 +6065,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6014,7 +6236,7 @@
     "level": "Write",
     "shell": "Granted"
    },
-   "i": 28,
+   "i": 29,
    "state": {
     "act": {
      "by": "apply",
@@ -6030,7 +6252,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -6077,7 +6300,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6242,7 +6465,7 @@
     "by": "apply",
     "shell": "ApplyCheck"
    },
-   "i": 29,
+   "i": 30,
    "state": {
     "act": {
      "by": "apply",
@@ -6257,7 +6480,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -6304,7 +6528,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6471,7 +6695,7 @@
      "op": "Committing"
     }
    },
-   "i": 30,
+   "i": 31,
    "state": {
     "act": {
      "input": {
@@ -6488,7 +6712,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -6535,7 +6760,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6707,13 +6932,13 @@
   },
   {
    "action": {
-    "by": "w1",
+    "by": "w2",
     "shell": "WorkTake"
    },
-   "i": 31,
+   "i": 32,
    "state": {
     "act": {
-     "by": "w1",
+     "by": "w2",
      "shell": "WorkTake"
     },
     "applyLog": [
@@ -6725,7 +6950,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -6772,7 +6998,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6838,8 +7064,8 @@
      "peer": "p_idle",
      "recov": "q_idle",
      "sub": "u_idle",
-     "w1": "w_open",
-     "w2": "w_idle"
+     "w1": "w_idle",
+     "w2": "w_open"
     },
     "pubSet": [
      [
@@ -6889,7 +7115,7 @@
     },
     "waitq": [],
     "wcom": {
-     "w1": false,
+     "w1": true,
      "w2": false
     },
     "wi": {
@@ -6898,6 +7124,9 @@
     },
     "wjob": {
      "w1": {
+      "kind": "none"
+     },
+     "w2": {
       "base": [
        1
       ],
@@ -6905,9 +7134,6 @@
       "fence": false,
       "kind": "chunk",
       "own": "apply"
-     },
-     "w2": {
-      "kind": "none"
      }
     },
     "wk": {
@@ -6940,13 +7166,13 @@
   },
   {
    "action": {
-    "by": "w1",
+    "by": "w2",
     "shell": "WorkOpen"
    },
-   "i": 32,
+   "i": 33,
    "state": {
     "act": {
-     "by": "w1",
+     "by": "w2",
      "shell": "WorkOpen"
     },
     "applyLog": [
@@ -6958,7 +7184,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -7005,7 +7232,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -7073,8 +7300,8 @@
      "peer": "p_idle",
      "recov": "q_idle",
      "sub": "u_idle",
-     "w1": "w_commit",
-     "w2": "w_idle"
+     "w1": "w_idle",
+     "w2": "w_commit"
     },
     "pubSet": [
      [
@@ -7124,7 +7351,7 @@
     },
     "waitq": [],
     "wcom": {
-     "w1": false,
+     "w1": true,
      "w2": false
     },
     "wi": {
@@ -7133,6 +7360,9 @@
     },
     "wjob": {
      "w1": {
+      "kind": "none"
+     },
+     "w2": {
       "base": [
        1
       ],
@@ -7140,9 +7370,6 @@
       "fence": false,
       "kind": "chunk",
       "own": "apply"
-     },
-     "w2": {
-      "kind": "none"
      }
     },
     "wk": {
@@ -7175,13 +7402,13 @@
   },
   {
    "action": {
-    "by": "w1",
+    "by": "w2",
     "shell": "WorkCommit"
    },
-   "i": 33,
+   "i": 34,
    "state": {
     "act": {
-     "by": "w1",
+     "by": "w2",
      "shell": "WorkCommit"
     },
     "applyLog": [
@@ -7193,7 +7420,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -7238,7 +7466,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -7304,8 +7532,8 @@
      "peer": "p_idle",
      "recov": "q_idle",
      "sub": "u_idle",
-     "w1": "w_res",
-     "w2": "w_idle"
+     "w1": "w_idle",
+     "w2": "w_res"
     },
     "pubSet": [
      [
@@ -7356,7 +7584,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -7364,6 +7592,9 @@
     },
     "wjob": {
      "w1": {
+      "kind": "none"
+     },
+     "w2": {
       "base": [
        1
       ],
@@ -7371,9 +7602,6 @@
       "fence": false,
       "kind": "chunk",
       "own": "apply"
-     },
-     "w2": {
-      "kind": "none"
      }
     },
     "wk": {
@@ -7406,13 +7634,13 @@
   },
   {
    "action": {
-    "by": "w1",
+    "by": "w2",
     "shell": "WorkResult"
    },
-   "i": 34,
+   "i": 35,
    "state": {
     "act": {
-     "by": "w1",
+     "by": "w2",
      "shell": "WorkResult"
     },
     "applyLog": [
@@ -7424,7 +7652,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -7469,7 +7698,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -7587,7 +7816,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -7636,7 +7865,7 @@
      "op": "StepsStarted"
     }
    },
-   "i": 35,
+   "i": 36,
    "state": {
     "act": {
      "input": {
@@ -7653,7 +7882,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -7698,7 +7928,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -7816,7 +8046,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -7864,7 +8094,7 @@
     "n": 1,
     "perform": "PostCommitStep"
    },
-   "i": 36,
+   "i": 37,
    "state": {
     "act": {
      "by": "apply",
@@ -7880,7 +8110,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -7925,7 +8156,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -8043,7 +8274,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -8092,7 +8323,7 @@
      "op": "StepsDone"
     }
    },
-   "i": 37,
+   "i": 38,
    "state": {
     "act": {
      "input": {
@@ -8109,7 +8340,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -8154,7 +8386,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -8272,7 +8504,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -8324,7 +8556,7 @@
      "op": "Leave"
     }
    },
-   "i": 38,
+   "i": 39,
    "state": {
     "act": {
      "input": {
@@ -8344,7 +8576,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 1,
@@ -8389,7 +8622,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -8507,7 +8740,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,
@@ -8554,7 +8787,7 @@
     "by": "apply",
     "shell": "ApplyPub1"
    },
-   "i": 39,
+   "i": 40,
    "state": {
     "act": {
      "by": "apply",
@@ -8569,7 +8802,8 @@
     "cand": [],
     "chain": [
      1,
-     2
+     2,
+     3
     ],
     "closed": false,
     "csnap": 2,
@@ -8614,7 +8848,7 @@
       "pend": false
      }
     },
-    "nextId": 3,
+    "nextId": 4,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -8732,7 +8966,7 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": false
+     "w2": true
     },
     "wi": {
      "w1": 0,

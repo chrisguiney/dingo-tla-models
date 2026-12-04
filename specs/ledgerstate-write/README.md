@@ -1156,6 +1156,101 @@ none can be asserted at run time; the regression test parks a `StartTurn`
 behind a held turn, ends the holder, and requires the waiter to return, with
 the holder's `eval` delayed until after the waiter has rechecked.
 
+## The write turn's parent rule (`ParentRule`)
+
+Question: after the Go change in `ledger/internal/tip/internal/turns/machine.go`
+(Dingo `e37b0eb31`), does the rule "a rollback's write request names the
+boundary ticket held now" keep every rollback path able to run, and does it
+keep every rollback's write turn inside its boundary? Before, `Request` of the
+write level for a rollback kind was refused (`ErrNoBoundary`) unless the held
+boundary was of the same kind. Recovery holds a `RecoveryRewind` boundary and
+rolls the applied state back through `rollbackAppliedStateWithUndo`, whose write
+kind is `AppliedRollback`, so the old rule refused it. Now `RequestWithin(parent,
+kind)` accepts a rollback write only when `parent` is the boundary ticket held
+(identity, not kind), a rollback write with no parent is refused, and `Leave`
+of a boundary returns `ErrWriteInside` while a write naming it is held or
+queued. The model follows the code (drift entry D69).
+
+How the model carries it (`ParentRule` in `Mut`, machine plan only):
+
+| Piece | Model |
+| --- | --- |
+| a ticket's identity | the goroutine: it holds at most one boundary at a time, so "the ticket named is the held one" is `boundary = p` (`ParentOK`) |
+| a kind | a function of the goroutine, used only by the old rule: `BKind(p)` (boundary), `WKind(p)` (write; `AppliedRollback` for `recov`) |
+| the refusal | a request or leave that is refused changes no state, so it is a step that is not enabled: `WriteAdmitted(p)` is a conjunct of `TurnReq` and `TakeT` for the three rollback write requests (`RbWrite`: `a_hw`, `p_lockW`, `q_lock`) |
+| the new invariant | `WriteInsideBoundary`: a rollback's write turn, held or waiting (`WriteInside`), implies its goroutine holds the boundary |
+| nested recovery | `recov` (boundary `RecoveryRewind`, write `AppliedRollback`) is the path the old rule refused |
+
+Mutations (each in `Mut` beside `ParentRule`):
+
+| Mutation | What the code would do | Config | Fails |
+| --- | --- | --- | --- |
+| `KindMatch` | the rule before: the held boundary has the write's kind | `ParentKindMatchBug` | `RecovNotRefused` (the recovery stalls at `q_lock` holding the boundary) |
+| `KindMatch` | same | `ParentKindMatchLiveBug` | `RecovEnds` (deadlock check off: the stalled recovery is the deadlock) |
+| `KindMatch` | same | `ParentKindMatchDeadlockOnlyBug` | deadlock |
+| `NoBoundary` | the peer rewind never took its boundary; the rule refuses its write | `ParentNoBoundaryDeadlockOnlyBug` | deadlock (the refusal) |
+| `StaleParent` (with `NoBoundary`) | the check asks only whether some boundary is held; a rollback whose own boundary is not the held one gets its write inside another's | `ParentStaleParentBug` | `WriteInsideBoundary` (deadlock check off: a peer that finds no boundary held is refused and stalls, `PeerEnds` names it) |
+| `LeaveWithChild` | `Leave` of the boundary does not refuse while a write names it (`EarlyLeave` step) | `ParentLeaveWithChildBug` | `WriteInsideBoundary` |
+
+`RecovNotRefused` is a probe, not a rule: it fails only when a recovery is
+stuck at its write request because the check refused it, which shows the pass
+configs do not pass vacuously. The pass configs are the existing ones with
+`ParentRule` added and `WriteInsideBoundary` in the invariant list:
+`Parent` (= `Machine`), `ParentReplay` (= `Replay`), `ParentRollover`,
+`ParentSeal`, and `ParentLive` (= `Live`, plus `RecovEnds`). Each has exactly the
+distinct states of its twin: the rule only removes behaviours the programs
+never take (a rollback requests its write turn inside its own boundary), so
+nothing is added or lost. Counts are in "Results" below.
+
+What the Go test must reproduce (the model's finding, for `turns`): (1)
+recovery's `AppliedRollback` write inside a `RecoveryRewind` boundary is
+accepted when named by that boundary's ticket; (2) a write naming a ticket that
+no longer holds the boundary, while another boundary is held, is refused; (3)
+`Leave` of a boundary with a write naming it held or queued is refused.
+
+### Results
+
+Constants as the twin configs. Workers: 12. Counts of a Bug config are where TLC
+stopped (a multi-worker run stops at a different state each time; the property
+is what is fixed).
+
+| Config | Expected | Actual | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `Parent` (invariants of `Machine` plus `WriteInsideBoundary`; `InsertExcluded NoGrantWhileHeld FifoGrant`) | pass | ok | 5,339,534 (`Machine`: same) | 138 | 57 s |
+| `ParentReplay` (same set, `PeerKind = replay`, pin, intent) | pass | ok | 7,865,436 (`Replay`: same) | 133 | 88 s |
+| `ParentRollover` (plus `RolloverExcludesRollback RolloverOnChain`) | pass | ok | 9,632,224 (`Rollover`: same) | 157 | 109 s |
+| `ParentSeal` (plus `RolloverExcludesRollback RolloverOnChain SealExcludesSwitch`) | pass | ok | 3,880,172 (`Seal`: same) | 138 | 40 s |
+| `ParentLive` (`FairSpec`: `JobsComplete CloseJoins HdrAdmits RecovEnds`) | pass | ok | 2,364,300 (`Live`: same) | 111 | 479 s |
+| `ParentKindMatchBug` | fails | `RecovNotRefused` | 684 | 30 | 1 s |
+| `ParentKindMatchLiveBug` | fails | `RecovEnds` (temporal) | 2,480 | n/a | 1 s |
+| `ParentKindMatchDeadlockOnlyBug` | fails | deadlock | 4,304 | 71 | 2 s |
+| `ParentNoBoundaryDeadlockOnlyBug` | fails | deadlock | 398 | 12 | 1 s |
+| `ParentNoBoundaryLiveBug` | fails | `PeerEnds` (temporal) | 14,345 | n/a | 1 s |
+| `ParentStaleParentBug` | fails | `WriteInsideBoundary` | 6,252 | 22 | 2 s |
+| `ParentLeaveWithChildBug` | fails | `WriteInsideBoundary` | 1,004 | 13 | 1 s |
+
+The rule changes no existing config. Every one of the 91 earlier `Bug` configs
+in this directory fails on the same property it failed on before (compared by
+the violated property and TLC's exit code); the earlier pass configs pass, and
+`Machine`, `Rollover`, `Seal`, `Replay` and `Live` have exactly the distinct
+states of their `Parent` twins (the first three re-run with this spec: 5,339,534,
+9,632,224, 3,880,172; `Replay` 7,865,436; `Live` 2,364,300).
+
+Trace corpus: `corpus/tip/ledgerstate-write` was re-exported after the spec
+changed (new spec hash): 20 simulations per pass config (`--num 20 --depth 60
+--seed 1`), one counterexample per `Bug` config, as for the last export, with
+`--workers 12`. New: simulations of `Parent`, `ParentReplay`, `ParentRollover`
+and `ParentSeal`; counterexamples of `ParentKindMatchBug`,
+`ParentKindMatchDeadlockOnlyBug`, `ParentStaleParentBug`,
+`ParentNoBoundaryDeadlockOnlyBug` and `ParentLeaveWithChildBug` (no trace for a
+liveness config). `KindOf` still names a `recov` write `Reconcile`, and a
+`Request` carries no parent: a trace replay builds the parent from the
+boundary the same goroutine was granted. `EarlyLeave` is a shell step of
+`ParentLeaveWithChildBug`'s trace only; no pass trace contains it. Counterexamples
+of other `Bug` configs differ from the last export only where TLC's
+multi-worker search stopped at another state.
+
+
 ## Not modelled
 
 The epoch rollover as its own path (it is a chunk-like writer job of the

@@ -4,7 +4,7 @@
  "kind": "simulation",
  "seed": 1,
  "spec": "LedgerWrite",
- "specHash": "b4caec7105da002f5568be0d7dfbb8ee4dc9f1e83ecd529b2ef38ffd845a943d",
+ "specHash": "5417164bd0725a4e66aa463510c127c1ae6239895446677f74fa3f688dc4269b",
  "steps": [
   {
    "action": {
@@ -4623,14 +4623,22 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyCheck"
+    "input": {
+     "by": "peer",
+     "kind": "PeerRewind",
+     "level": "Write",
+     "op": "Request"
+    }
    },
    "i": 22,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyCheck"
+     "input": {
+      "by": "peer",
+      "kind": "PeerRewind",
+      "level": "Write",
+      "op": "Request"
+     }
     },
     "applyLog": [],
     "batch": [],
@@ -4734,7 +4742,7 @@
      "tem": "apply"
     },
     "pc": {
-     "apply": "a_submit",
+     "apply": "a_check",
      "closer": "c_idle",
      "ext": "done",
      "hdr": "done",
@@ -4785,7 +4793,12 @@
      "peer": [],
      "recov": []
     },
-    "waitq": [],
+    "waitq": [
+     {
+      "lv": "w",
+      "who": "peer"
+     }
+    ],
     "wcom": {
      "w1": false,
      "w2": false
@@ -4833,22 +4846,14 @@
   },
   {
    "action": {
-    "input": {
-     "by": "peer",
-     "kind": "PeerRewind",
-     "level": "Write",
-     "op": "Request"
-    }
+    "by": "apply",
+    "shell": "ApplyCheck"
    },
    "i": 23,
    "state": {
     "act": {
-     "input": {
-      "by": "peer",
-      "kind": "PeerRewind",
-      "level": "Write",
-      "op": "Request"
-     }
+     "by": "apply",
+     "shell": "ApplyCheck"
     },
     "applyLog": [],
     "batch": [],
