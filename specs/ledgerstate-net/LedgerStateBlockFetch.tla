@@ -55,7 +55,7 @@
 (* Code at c0aae9ab9 (dingo refactor/ledgerstate-q8; the machines exist    *)
 (* there under ledger/internal/blockfetch/{requests,batches,candidates,    *)
 (* internal/state} and shell.go, shell_ranges.go). Where the model         *)
-(* describes that code and not the design, DRIFT.md D68-D70 says so:       *)
+(* describes that code and not the design, DRIFT.md D68-D71 says so:       *)
 (*   EndEarly, AltOrph   a batch request ended before its dispatch         *)
 (*                       returns stays undrained (requests/machine.go      *)
 (*                       Settle 376, Bind 325); the promoted alternative   *)
@@ -65,6 +65,9 @@
 (*                       same caller (shell_ranges.go Continue 428)        *)
 (*   Attribute           which unbound request takes a terminal event      *)
 (*                       (requests/machine.go Owner 523); DrainsEnd        *)
+(*   InsertGate          a start is refused while an insert is unanswered  *)
+(*                       (internal/state/machine.go refusal 158, shell.go  *)
+(*                       awaitIdle 675); RefusedBegins, ContBegins         *)
 (*                                                                         *)
 (* Abstractions as in LedgerStateBlocks: one range of headers at a time;   *)
 (* a request is answered by one block and its range end, queued by the     *)
@@ -132,6 +135,12 @@ CONSTANTS
                     \* "all" (the oldest of the live and the released ones:
                     \* the fix); "live" (the oldest live one only: Dingo's
                     \* requests.Machine.Owner at c0aae9ab9)
+    InsertGate,     \* a batch start is refused while the chain has blocks it
+                    \* has not answered for, and the caller waits for the
+                    \* answer ("refuse": Dingo's ErrInserting at c0aae9ab9);
+                    \* "none": no refusal, the design before the code
+    InsertLost,     \* the chain never answers an insert (TRUE: mutation; the
+                    \* shell's wait for Inserted has no time limit)
     AltPeers,       \* #7071: the alternative is chosen among peers that have
                     \* observed the range's "end" header ("start": mutation)
     VerifyGate,     \* Verified holds a block only while its ticket is current
@@ -709,7 +718,8 @@ PerfIns(p, e) ==
                                !.foreign = @ \/ (ok /\ \E b \in e.bl : b.ag # e.g),
                                !.dup = @ \/ (ok /\ twice),
                                !.insOrder = @ \/ e.sq < ch.last]
-       /\ Push(p, [R0 EXCEPT !.k = "Inserted", !.sq = e.sq])
+       /\ IF InsertLost THEN UNCHANGED todo
+          ELSE Push(p, [R0 EXCEPT !.k = "Inserted", !.sq = e.sq])
        /\ UNCHANGED srv
 
 \* In English: "The capacity receiver keeps a reading only if it is not
@@ -913,16 +923,28 @@ InHdr ==
             ELSE UNCHANGED <<pc, arg>>
     /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up>>
 
+\* In English: "The chain has blocks it was asked for and has not answered:
+\* an InsertBlocks is in flight or queued behind the one in flight."
+\* Literally: "bt.ins is the sequence number of the insert emitted and not
+\* acknowledged (0: none), bt.rdy the inserts queued behind it."
+InsPending == bt.ins # 0 \/ bt.rdy # <<>>
+
 \* In English: "Fetch(x), the direct start: refused when a batch runs or
 \* once sealed (#7028); begun if the rank rule grants x, else given up
 \* (the AwaitIdle limit). live: whether the begin checks for a running
 \* batch (only ContSplit's second step does not). A begin over a running
-\* batch is recorded."
+\* batch is recorded. While the chain has blocks it has not answered for the
+\* start is refused (ErrInserting, internal/state/machine.go refusal, after
+\* the busy, claimed and not-idle refusals) and the caller waits, with no
+\* time limit, for the view to change and starts again (shell.go awaitIdle,
+\* noInserts): the action is not enabled until the chain answers, and the
+\* caller keeps its place (pc and arg) meanwhile."
 Fetch(p, x, live, a) ==
     CASE (live /\ bt.on) \/ Gated(p, bt) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
       [] ~Grant(rq, x) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
+      [] InsertGate = "refuse" /\ InsPending -> FALSE
       [] OTHER ->
            LET b == BeginB(rq, bt, x)
                h == [hist EXCEPT !.beginSealed = @ \/ bt.sealed,
@@ -1613,6 +1635,20 @@ CandNeverWaits == pc["in"] # "qb"
 \* Liveness
 CloseReturns == CloseOn => <>(pc["cl"] = "done")
 CandBegins == [](cd.rq.ph = "cl" => <>(cd.rq.ph # "cl"))
+
+\* In English: "RefusedBegins: a direct start refused while the chain has
+\* blocks it has not answered for waits, and begins (or is given up) once
+\* the chain has answered; it does not wait for ever. Needs the chain to
+\* answer (InsertLost FALSE): the shell's wait has no time limit, so a chain
+\* that never answers holds the caller for ever, as in the code it replaces."
+\* Literally: "always, if intake is at its start (pc fa) with an insert
+\* pending, it eventually leaves pc fa."
+RefusedBegins == [](pc["in"] = "fa" => <>(pc["in"] # "fa"))
+
+\* In English: "ContBegins: a continuation due while the chain has blocks it
+\* has not answered for is consumed once the chain has answered: the loop's
+\* start waits for the answer and then runs."
+ContBegins == [](bt.cont => <>~bt.cont)
 LapseSeen == [](Lapsed(rq, bt) => <>~Lapsed(rq, bt))
 SendReturns == \A p \in Procs : [](fx[p] # <<>> /\ Head(fx[p]).k = "SendRange"
                                    => <>(fx[p] = <<>> \/ Head(fx[p]).k # "SendRange"))

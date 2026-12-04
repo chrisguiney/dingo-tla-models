@@ -2743,6 +2743,59 @@ that ticket as a stale route (`Route{owner, ticket, stale: true}`), so
 nothing. The candidate's request is left alone, and its own event, which
 comes next, is its.
 
+**ErrInserting (D71, DC51).** `Begin` refuses a start while an insert is
+unanswered (`ErrInserting`, after the busy, claimed and not-idle refusals)
+and `awaitIdle` waits with no time limit for the view to show none.
+`InsertGate = "refuse"`: `Fetch` (intake's direct start, the loop's
+continuation, `ContSplit`'s two steps) is not enabled while `bt.ins` or
+`bt.rdy` hold an insert, and the caller keeps its place. `RefusedBegins`
+(intake leaves its start once the chain has answered) and `ContBegins` (a
+due continuation is consumed) hold in `LiveInsert` and `LiveTarget`;
+`LiveInsert` reaches a blocked start (`pc["in"] = "fa"` with an insert
+pending). A chain that never answers (`InsertLost`) holds the caller for
+ever: `InsertLostBug` fails `RefusedBegins`, and `InsertLostContBug` (the
+range's headers kept queued, `HeldFetched = FALSE`) fails `ContBegins`. The
+wait has no deadline, as the base's synchronous insert had none. The
+refusal makes `Fetch` wait for `Inserted`, so two counterexamples change:
+`CapEndsBug` no longer fails (the next start waits for `Inserted`, which the
+step that ended the batch performs after its publish, so the capacity
+reading is not overtaken there); it keeps failing with `InsertGate =
+"none"`. `AltBusyBug`, `AltEndByConnBug` and `AltEndedEarlyBug` fail the
+same properties; their traces wait for `Inserted` before a second start
+(depth 19 to 23, 24 to 24, 32 to 34).
+
+Results (TLC 2.19 through `heavy-run`, 12 workers; distinct states and
+depth, the counts at `5f9f8e7` in parentheses). Every other pass config
+passes and every other Bug config fails the property it failed before.
+
+| Config | Verdict | Distinct | Depth |
+| --- | --- | --- | --- |
+| `Target` | passes | 4,221,103 (5,300,919) | 69 (67) |
+| `TargetFork` | passes | 5,294,979 (4,371,722) | 61 (57) |
+| `TargetClose` | passes | 2,178,446 (1,376,351) | 58 (55) |
+| `TargetDepth` | passes | 1,556,589 (1,709,333) | 58 (55) |
+| `TargetStall` | passes | 270,157 (290,981) | 55 (49) |
+| `TargetMute` | passes | 108,219 (120,949) | 45 (42) |
+| `Promote` | passes | 5,554,223 (7,113,639) | 74 (71) |
+| `Refinement` | passes | 472,266 (297,282) | 49 (46) |
+| `LiveTarget` | passes | 303,003 (183,798) | 39 (37) | (with `RefusedBegins`, `ContBegins`)
+| `LiveTargetStall` | passes | 997,682 (722,082) | 51 (45) |
+| `ReleasedEndedEarly` | passes `DrainsEnd` | 1,583,201 | 56 |
+| `LiveInsert` | passes `RefusedBegins`, `ContBegins` | 47,684 | 39 |
+| `ReleasedEndedEarlyBug` | fails `DrainsEnd` | - | 16 (new) |
+| `InsertLostBug` | fails `RefusedBegins` | - | - (new) |
+| `InsertLostContBug` | fails `ContBegins` | - | - (new) |
+| `CandOwnBug` (`Attribute = "live"`) | fails `CandOwnEvents` | - | 17 (16) |
+| `CapEndsBug` (`InsertGate = "none"`) | fails `ReadingNewest` | - | 18 (18) |
+
+`Target` goes from 5,300,919 to 4,851,933 states with the other three
+changes (the candidate's request is no longer ended by an event that is not
+its own) and to 4,221,103 with the refusal (`InsertGate = "none"` is the
+4,851,933 run). The split retry and the early-ended entries grow
+`TargetClose` (1,376,351 to 2,178,446) and `TargetFork`; the refusal shrinks
+`Target`, `TargetDepth`, `TargetMute` and `Promote`. No count was lost to a
+`VIEW`, constraint or symmetry change.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
