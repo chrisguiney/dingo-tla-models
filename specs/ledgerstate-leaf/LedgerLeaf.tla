@@ -342,6 +342,8 @@ PLater(p) ==
 \* writer holds back new pins. Only Order = "LsFirst" is modelled.
 \* ======================================================================
 
+\* NoStands (mutation, refuse and park): Pin grants without the generation
+\* check, so a reader pins or commits against a generation that is gone.
 \* In English: a pin request is held back by a queued writer (writer
 \* preference) or an admitted publish; NoWriterPref drops the queue test,
 \* ParkOnPins (park only) holds a reader back for any held pin.
@@ -455,7 +457,7 @@ FSPin(s) ==
     /\ IF HeldBack
          THEN /\ spc' = [spc EXCEPT ![s] = IF Fold = "park" THEN "Parked" ELSE "Stale"]
               /\ UNCHANGED pins
-         ELSE IF Stands(snapGen[s])
+         ELSE IF Has("NoStands") \/ Stands(snapGen[s])
                 THEN /\ spc' = [spc EXCEPT ![s] = "Mut"] /\ pins' = pins + 1
                 ELSE /\ spc' = [spc EXCEPT ![s] = "Stale"] /\ UNCHANGED pins
     /\ UNCHANGED <<wpc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
@@ -497,7 +499,7 @@ FPReq(p) ==
     /\ IF HeldBack
          THEN /\ ppc' = [ppc EXCEPT ![p] = IF Fold = "park" THEN "Parked" ELSE "Wait"]
               /\ UNCHANGED <<pins, pinGen>>
-         ELSE IF Stands(want[p])
+         ELSE IF Has("NoStands") \/ Stands(want[p])
                 THEN /\ ppc' = [ppc EXCEPT ![p] = "Held"] /\ pins' = pins + 1
                      /\ pinGen' = [pinGen EXCEPT ![p] = want[p]]
                 ELSE /\ ppc' = [ppc EXCEPT ![p] = "Wait"]

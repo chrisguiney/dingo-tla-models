@@ -601,10 +601,9 @@ Observable behaviour, measured: with `MaxBlocks = 2`, no submitter, no pin
 (`Owner` vs `Machine` constants otherwise as the pass configs), TLC's state dump
 projected onto `chain`, `dur`, `cur`, the published tip, `applyLog`, `evHist`,
 `setHas` and `lane` gives 504 tuples for each plan and the two sets are equal.
-Including the publication generation counter the machine has 100 more tuples
-(maximum generation 6 against 5); the cause was not isolated (a stale iterator
-rollback is not it: `HealWasNeeded` held in a scratch run), and no checked
-invariant depends on the counter's value. Distinct states are not equal, and the
+Including the publication generation counter the machine has more tuples
+(maximum generation 6 against 5); the cause is isolated in "The extra
+publication generation" below: the iterator rollback's stale decision. Distinct states are not equal, and the
 count is not the refinement evidence: `Machine` 5,339,534 against `Owner`
 3,481,416, `MachineReplay` 6,568,950 against 5,514,900, `MachinePin` 19,551,646
 against 13,884,012 (machine configs have the same constants: `Submitters =
@@ -652,13 +651,13 @@ the property.
 
 ### Not reached, contradictions and gaps
 
-- Not reached: the rollover under the boundary (`RolloverExcludesRollback`,
-  `MachineRolloverNoBoundaryBug`), the seal (`SealPermanent`, `SealExcludesSwitch`,
-  `MachineSealNoBoundaryBug`), a multi-block chunk with the recorded step order
-  (`MachineFlatOrderBug`; `BatchMax = 2` is the gather size, a chunk is still one
-  block), and `MachineDbFirst` (the database's own callbacks have no state in the
-  model, so no property can distinguish their order from the ledger steps';
-  recorded as untested, not as a pass).
+- Not reached (the budget ran out, see "Follow-up work"): the rollover under
+  the boundary (`RolloverExcludesRollback`, `MachineRolloverNoBoundaryBug`), the
+  seal (`SealPermanent`, `SealExcludesSwitch`, `MachineSealNoBoundaryBug`) and a
+  multi-block chunk with the recorded step order (`MachineFlatOrderBug`;
+  `BatchMax = 2` is the gather size, a chunk is still one block).
+  `MachineDbFirst` is answered in `TruncateCallbacks.tla` (below), not in
+  `LedgerWrite.tla`.
 - Contradicts the design's table: `ApplyInCommitOrder` cannot detect the early
   leave (one apply goroutine; `MachineLeaveBeforeStepsOrder` passes), and
   `EventsAlternate` does not catch a reconciliation that skips the turn (its undo
@@ -667,9 +666,139 @@ the property.
 - Pins are machine state with `Fold = "pins"` only; the `"rw"` fold was dropped
   by decision, so the question whether `PinSafe` and `HdrAdmits` hold under `rw`
   is not answered here.
-- `machine` is `Plan` only; `ledgerstate-leaf` and `ledgerstate-rollback` were
-  not touched.
 
+
+## Follow-up work on the machine plan (refuse pin, the extra generation, database callbacks)
+
+Code `9963ede29`, the user's decision 11 (pin variant refuse). All runs
+`-workers 7`, no heavy-run on this host.
+
+### Pin variant refuse in `Plan = "machine"`
+
+Before: header admission took the lock `pin` and the writers' `Begin` and
+`Publish` waited for it to be free (`Free("pin")`); a request never failed.
+Now (`HdrPin`, `HdrRefuse`, `WriterWaiting`, `RefuseKeepsOut`): a pin request
+fails when a writer waits at a `Begin` or `Publish` step (`a_begin`,
+`p_begin`, `q_begin`, `a_pub2`, `p_pub2`, `q_pub2`); the admission releases
+intake and ends at `h_failed` (`HdrAdmits` is `<>(h_failed or done)`).
+`DRIFT.md` D57 lists what the state test stands for: a writer at its step is
+one the machine has queued or counted in (the model's step is atomic when no
+pin is held), and a publish is admitted and stored in one step, so "a publish
+in flight" is the same state. With one header admission the refusal is reached
+only when a writer arrives at its step before the pin request
+(`MachineHdrRefusedProbeBug` fails `HdrNeverRefused`: reachable, so refuse is
+not vacuous). The schedule where the pin is taken first and the writer then
+waits behind it is unchanged, and `PinSafe` and `LockOrder` hold there.
+
+| Config | Expected | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `MachinePin` | pass | ok: the machine invariants, `PinSafe`, `InsertExcluded NoGrantWhileHeld FifoGrant RefuseKeepsOut` | 24,850,800 (was 19,551,646) | 143 (143) | 367 s |
+| `MachineLive` | pass | ok: `JobsComplete CloseJoins HdrAdmits` (`FairSpec`, no symmetry, `MaxBlocks = 2`; `HdrAdmits` now also accepts `h_failed`) | 2,364,300 (was 1,973,830) | 111 (111) | 475 s |
+| `MachinePinIgnoresWritersBug` | Bug | fails `RefuseKeepsOut` (the old behaviour, mutation `PinIgnoresWriters`) | 350 at the violation | 8 | 0 s |
+| `MachineHdrRefusedProbeBug` | Bug (probe) | fails `HdrNeverRefused` | 400 at the violation | 8 | 0 s |
+| `Machine` | pass | ok (unchanged: no pin) | 5,339,534 | 138 | 62 s |
+
+`MachineReplay` (`Pin = TRUE`) passes with 7,865,436 distinct states (was
+6,568,950), depth 133, 90 s. The 18 `Machine*Bug` configs that existed before
+fail on the same properties as in the table above (re-run once after the spec
+change; the new ones are in this section).
+
+The 5.3M more `MachinePin` states are the refused branch: the admission ends
+early while the other goroutines run on. `Machine`, which has no pin, has
+exactly its earlier distinct states.
+
+### The extra publication generation (the "+100 tuples")
+
+The owner and machine plans project to equal sets (504 tuples, `MaxBlocks = 2`,
+no submitter, no pin) over `chain`, `dur`, `cur`, the published tip,
+`applyLog`, `evHist`, `setHas` and `lane`. Including the generation counter
+(and the generation inside the published snapshot) the owner has 808 tuples and
+the machine 968 here (W6b counted 100 more without the snapshot's own
+generation; max generation 6 against 5).
+
+Cause: the iterator rollback (`a_idle`, `ApplyHeal`, then `a_hq`, `a_hw`,
+`a_heal`). The machine plan splits the decision from the grant. Apply sees
+`cur # dur` (or `dur` off the chain), requests the boundary, and waits. A
+reconciliation or a peer rollback holding the boundary repairs the tips first
+(`RecovPub1`, `PeerPub1`). Apply is then granted both turns, finds nothing to
+roll back, and still goes `a_heal`, `a_healU`, `a_heal1` (`Pub1` of `dur`):
+one more generation for the same tip. Shortest trace to generation 6 (100
+states): chunk publishes of blocks 1 and 2, reconciliation rolls back block 2
+and publishes, apply (waiting since before the reconciliation) republishes
+`<<1>>` with no undo (generation 4); the peer rollback truncates and publishes;
+apply republishes `<<>>` again (generation 6). The owner plan tests and locks in
+one step (`Free(rbm)` and `Free(tem)` guard the test), so it never heals a
+repaired ledger.
+
+Is it an artefact or a behaviour change? The code decides outside the
+boundary: `processChainIteratorRollback` (`ledger/state.go` 5859-5990) compares
+the chain tip with the point, then `withRollbackBoundary(rollback)`, and
+`rollback` re-reads the durable tip and resolves the target but has no "nothing
+to do" exit before `rollbackWithBlocksRetainingIntent`. The machine plan is
+the faithful one; the owner (and current) plan is the model artefact (decide
+and lock atomically), and the extra publication is not a change the machine
+introduces. Whether the real rollback publishes when the ledger already stands
+at the resolved target (the same-tip path, F-W3) was not traced in the Go code
+(asserted from reading, not run). Evidence by TLC: the mutation `HealRecheck`
+makes the machine re-read the tips under both turns and give them back
+(`ApplyHealSkip`); with it the machine's 808 projected tuples (generation
+included) equal the owner's exactly, and without the generation 504 each.
+
+| Config | Expected | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `MachineStaleHealProbeBug` | Bug (probe) | fails `HealWasNeeded` | 774,295 at the violation | 46 | 6 s |
+| `MachineHealRecheck` | pass | ok: the `Machine` invariants and properties | 4,658,896 | 136 | 54 s |
+
+The projection is a script over TLC's `-dump`: owner `MaxBlocks = 2`,
+`Submitters = {}`, `Pin = FALSE` against `Plan = "machine"` with the same
+constants (owner 145,156 distinct states, machine 247,534, machine with
+`HealRecheck` 226,158).
+
+### The database's callbacks (`TruncateCallbacks.tla`): `MachineDbFirst`
+
+The database's callbacks carry no state in `LedgerWrite.tla`, so any order
+passes vacuously. `TruncateCallbacks.tla` is a separate, small module (the
+effects touch none of `LedgerWrite`'s variables) with the state the real
+effects touch, for a rollback truncation: the Leios pin set
+(`RollbackLeiosPins`, `truncate.go` 269), the retained bound and its scan
+(`retained_bound.go` 94-111, 62-92), an as-of UTxO read (`utxo.go` 1930), the
+block-inventory gate (`txn.go` 227-243, 580-598), the live set and a one-slot
+lane for `txEvents`. The ledger's steps are `sets`, `txEvents`. `Order = "any"`
+registers the five AfterCommit callbacks in any order (sets before events);
+`"dbfirst"` runs the database's three first, then the ledger's two (the
+reshape: `Commit` returns, then the shell runs the steps).
+
+| Config | Expected | Result | Distinct states | Depth |
+| --- | --- | --- | --- | --- |
+| `TruncateCbAny` | pass | `TypeOK PinsFollowChain RetainedSound ReadsFlagged` | 108,600 | 16 |
+| `TruncateCbDbFirst` | pass | the same | 10,860 | 16 |
+| `TruncateCbLive` | pass | `TxnFinishes` (weak fairness) | 108,600 | 16 |
+| `TruncateCbDropLeiosBug` | Bug | fails `PinsFollowChain` | 62,253 at the violation | |
+| `TruncateCbDropRetainedAfterBug` | Bug | fails `RetainedSound` (a scan read before the commit stores a removed block; only the AfterCommit mark clears it) | 82,870 at the violation | |
+| `TruncateCbDropFinishMarkBug` | Bug | fails `ReadsFlagged` | 71,863 at the violation | |
+| `TruncateCbEventSeesPinsProbeBug` | Bug (probe) | fails `EventSeesRolledBackPins`: in some registration orders the Undo event is enqueued while a pin above the chain is still held | 19,092 at the violation | |
+| `TruncateCbDbFirstEventSeesPins` | pass | `EventSeesRolledBackPins` holds with the database's callbacks first | 10,860 | 16 |
+| `TruncateCbGateAcrossPublishProbeBug`, `TruncateCbDbFirstGateProbeBug` | Bug (probes) | fail `GateNotHeldAcrossPublish` in both orders: `blockInventoryMu` is released OnFinish, after every AfterCommit callback, so the gate is held while `txEvents` waits for a full lane (the F-W5 shape) whichever order the callbacks take | 4,727 and 2,351 at the violation | |
+
+Answer: running every database callback before the ledger's steps breaks no
+property. The three database properties hold in every registration order and
+in `dbfirst`, each with a mutation that breaks it (non-vacuous). Database-first
+makes one thing stronger (the Undo event follows the pin rollback) and
+shortens none (the inventory gate is still held across the ledger's publish).
+Not modelled, so not claimed: a crash between the commit and the callbacks
+(the pin walk reconciles it), consumers of the Undo event that read the pins or
+the bound, the metadata/blob split, panics in callbacks, the orphan counter
+(`blob_orphan.go`, no state anything reads).
+
+### Follow-up work
+
+Not done: the rollover under the boundary (`RolloverExcludesRollback`,
+`MachineRolloverNoBoundaryBug`), the seal (`SealExcludesSwitch`,
+`MachineSealNoBoundaryBug`) and `BatchMax = 2` with the recorded step order
+(`MachineFlatOrderBug`). Each needs new processes in `LedgerWrite.tla` (a
+rollover job holding the boundary, a fork switch with a sealed phase, a
+multi-block chunk's step list); the rollback spec's `RolloverExcludesRollback`
+work (`RollbackRunnerMachineRollover*`) is the sibling check for the runner.
 
 ## Refinement
 
@@ -717,26 +846,8 @@ the rollback generation, the windowed recovery loop, the not-rewound
 Whether `ledger.tx` subscribers tolerate a duplicate Undo (F-W3) or wait on
 ledger locks (F-W5) was not traced.
 
-## Rows for the root documents (not applied)
+## Rows for the root documents
 
-The dispatch confined this change to `specs/ledgerstate-write/`, so the rows
-for the repository's `DRIFT.md`, `COVERAGE.md` and `CONCURRENCY.md` are kept
-here for whoever owns those files. Ids continue each table (D55, DC41).
-
-`DRIFT.md`:
-
-| D55 | Tip machine plan: turns granted in request order, post-commit steps run by the committing goroutine (`DESIGN-tip-machine.md` sections 1-3; code `9963ede29`) | No Cardano reference: Dingo's own write serialization (UNSOURCED); the properties are the design's and the code's own comments | Deliberate differences, each in "The tip machine plan" below: `boundary` and `write` are the lock map's `rbm` and `tem` holders; a chain-sync rollback takes intake and then waits for the boundary; the iterator rollback requests the boundary and then the write turn; a rollback abandons its ticket when its target is gone; the steps move from the pool worker to the caller (U1); database callbacks are not steps; the shell's lock is not modelled; FIFO grant where `sync.Mutex` barges; only `Begin` and `Publish` wait for pins; the stale chunk and the aborted transaction run no steps; the rollover, the seal, the windowed loop's settle and a multi-block chunk are not modelled | Model only; the machine plan keeps F-W1..F-W5 | `ledgerstate-write` `LedgerWriteMachine*` |
-
-`COVERAGE.md` (after the ledger write path row): tip machine plan for the
-writer phase: the boundary and write turns in request order, the stage of the
-write turn's transaction, the post-commit steps one at a time on the committing
-goroutine. Gaps: the rollover under the boundary, the seal, the windowed loop's
-settle, a multi-block chunk's recorded step order, database callbacks against
-ledger steps, the readers machine and the fence fold (`ledgerstate-leaf`), the
-rollback intent machine (P10). Modelled for the turns, the step order and the
-stage; `ledgerstate-write`.
-
-`CONCURRENCY.md`:
-
-| DC41 | Refactor hazards of the tip machine (P6): a rollback that requests the boundary and the write turn together queues its write ticket behind a boundary holder that waits for the write turn (deadlock); a chunk that leaves the write turn before its steps lets a rollback act inside its window; a chunk that leaves at submit lets a grant overlap the commit; a rollback that emits undo events without the write turn races the chunk's events; a step handed to another goroutine with no wait loses `SetsBeforeEvents`. The reconciliation's common-ancestor branch takes `blockInsertMutex` at `9963ede29` (DC29 fixed there) | design constraints for the shell: request the boundary first and the write turn only once holding it; `Leave` refuses before `stepped`; run steps on the committing goroutine and wait for each | `ledgerstate-write` `LedgerWriteMachineLeaveBeforeStepsBug`, `...GrantDuringCommitBug`, `...UndoOutsideTurnBug`, `...StepsUnackedBug`; passes `LedgerWriteMachine`, `...Replay`, `...Pin`, `...RecovIns` |
-
+Applied to `DRIFT.md` (D56-D59), `COVERAGE.md` and `CONCURRENCY.md` (DC42,
+DC43). The ids D55 and DC41 that the first machine commit proposed were taken
+by the leaf fold, so these continue after them.

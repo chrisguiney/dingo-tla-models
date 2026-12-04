@@ -156,3 +156,61 @@ Findings:
   timeout once the pins are released; a writer admitted while readers keep
   pinning), and `check.Pre(queued == 0, ...)` where a pin is admitted.
   `ParkWakeStale`: none, it is a statement about a variant not built.
+
+## Refinement: are refuse's reader outcomes the fence's?
+
+Question (`DESIGN-tip-machine.md` decision 11): does `Fold = "refuse"` show a
+reader anything the fence (`Fold = "fence"`, the code at `9963ede29`) cannot?
+
+How it is checked. `LeafObs.tla` adds a history variable `obs` to
+`LedgerLeaf`'s own `Next` (nothing reads it, so behaviours are unchanged): the
+ordered log of every observable reader event, `<<"commit", s, snapshotGen, gen,
+durable>>` (a session mutates), `<<"stale", s>>` (a session is told stale) and
+`<<"grant", p, g>>` (a pinner holds generation `g`). A refused or waiting pin
+request is not an event: the fence blocks it, the machine refuses it, and the
+reader sees the next grant. `LeafObsFence.cfg` explores the fence with the log
+and `leaf-obs.py` writes every log it reaches into `FenceObsSet.tla` (145 logs).
+`LeafObsRefuse.cfg` explores refuse with the same constants and checks
+`ObsIncluded` (the log is in that set) as an invariant. The logs are
+prefix-closed, so this is inclusion of the observable traces, not only of the
+final outcomes. The constants are `Writers = {w1, w2}`, `Sessions = {s1}`,
+`Pinners = {p1, p2}`, `Rounds = 1`, no symmetry (the log names processes).
+
+| Config | Expected | Checks | Distinct states | Depth |
+| --- | --- | --- | --- | --- |
+| `LeafObsFence` | pass | the fence's invariants, with the log | 54,180 | 27 |
+| `LeafObsRefuse` | pass | `TypeOK SessionCommitsCurrent PinStable IdleConsistent NoStrandedWaiter PinCount ObsIncluded RefusalRetires` | 999,788 | 38 |
+| `LeafObsRefuseNoStandsBug` | fail | `ObsIncluded`: the pin grant skips the generation check (mutation `NoStands`), so a reader commits against a generation that is gone, a log the fence cannot show | 172 at the violation | 7 |
+| `LeafObsRefuseParkOnPinsBug` | fail | `RefusalRetires`: a request is refused behind a pin with no writer | 245 at the violation | 7 |
+
+Verdict: refuse's reader outcomes are a subset of the fence's, and at these
+constants the two sets are equal (145 logs each; the extra check, on a scratch
+copy with `Pinners = {p1}` and `Rounds = 2`, gave 51 and 51 logs and the same
+inclusion, 857,081 refuse states). Refuse loses no outcome and adds none: the
+fence blocks a held-back request until the writer is through, and then the
+generation has moved, so the request fails (session) or retries (pinner) in the
+fence too. Refuse only fails earlier.
+
+"Every refuse failure is one the fence would also produce after waiting" is the
+invariant `RefusalRetires` (`LeafObs.tla`, with `ref`, a history set of the
+requests refused because a writer was queued or publishing): while the writer
+is still queued or publishing the refused generation may still stand (the fence
+would be blocked on its read lock); once the writer is counted in, a transition
+is open or the generation has moved on and never stands again. It holds in
+`LeafObsRefuse`. It is the same fact as `ParkWakeStale` for the park variant.
+
+What this does not show: timing (refuse returns at once, the fence after the
+pins drain), and a pinner's refused request that fails for another reason (the
+generation moved between its `Try` and its `Pin` step); that is a retry in
+both variants and not an event. The deadlock freedom of refuse is the
+`LeafFoldRefuse` result above.
+
+Mutation added to the spec: `NoStands` (`LedgerLeaf.tla`, in `FSPin` and
+`FPReq`): the pin grant skips the generation check.
+
+Regenerate `FenceObsSet.tla` after any change to the fence side:
+`../../bin/tlc -workers 7 -dump $T/fence.dump -config LeafObsFence.cfg LeafObs.tla`
+then `python3 leaf-obs.py $T/fence.dump > FenceObsSet.tla` (spec hash of
+`LedgerLeaf.tla` at the commit that adds it). The existing `LeafFold*`,
+`LedgerLeafCurrent` configs keep their verdicts and distinct states
+(`LeafFoldRefuse` 1,925,636; `LedgerLeafCurrent` 3,383,747).

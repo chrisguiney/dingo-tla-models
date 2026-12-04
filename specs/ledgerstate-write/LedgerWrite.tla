@@ -169,7 +169,8 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "InsInsideWriter", "PinTakesIns",
                       "LeaveBeforeSteps", "GrantWhileHeld",
                       "GrantDuringCommit", "Barge", "UndoOutsideTurn",
-                      "StepsUnacked", "RecovIns", "NoBoundary"}
+                      "StepsUnacked", "RecovIns", "NoBoundary",
+                      "PinIgnoresWriters", "HealRecheck"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -326,6 +327,24 @@ Owner == Target /\ Plan = "owner"
 \* (decision 8): only Begin and Publish wait for them, as in the owner plan."
 \* Literally: "Mode is target and Plan is machine."
 Machine == Target /\ Plan = "machine"
+
+\* In English: "A writer has asked the machine to begin a durable transition
+\* or to publish and has not been admitted: it is at one of its Begin or Publish
+\* steps. In the machine's terms it is queued behind a pin, or counted in and
+\* waiting to run. Entering the step is the call; the model's step is atomic
+\* when no pin is held, so a writer sitting at the step with the pin free is
+\* one the machine has already admitted. A publish is admitted and stored in
+\* one step, so a publish in flight is the same state."
+\* Literally: "some process is at a_begin, p_begin, q_begin, a_pub2, p_pub2 or
+\* q_pub2."
+WriterWaiting ==
+    \E p \in Procs : pc[p] \in {"a_begin", "p_begin", "q_begin", "a_pub2",
+                               "p_pub2", "q_pub2"}
+
+\* In English: "The mutation that drops the refusal: a pin is granted whatever
+\* writer waits, so the writer waits for the pin to drain (the park variant)."
+\* Literally: "PinIgnoresWriters is a mutation."
+RefuseIgnored == "PinIgnoresWriters" \in Mut
 
 \* In English: "The boundary turn, which was rollbackMutex: who holds it. The
 \* machine keeps the holder in the same map as the locks, so the owner plan
@@ -987,6 +1006,27 @@ ApplyStep ==
                    rbTip, undoQ, sj, rres, rcg, closed, okDurable, okMono,
                    okChunk, okPostCom, okExcl>>
 
+\* In English: "The iterator rollback is needed: the in-memory tip is not the
+\* durable one, or the durable ledger is not on the chain."
+\* Literally: "cur differs from dur or dur is not a prefix of chain."
+HealNeeded == cur # dur \/ ~IsPrefix(dur, chain)
+
+\* In English: "Mutation HealRecheck (machine plan): the iterator rollback
+\* re-reads the tips once it holds both turns, and gives them back if a
+\* rollback that held the boundary first has already repaired them. The code
+\* (processChainIteratorRollback, state.go 5859-5920) decides outside the
+\* boundary and does not look again before it publishes; the owner plan
+\* decides and locks in one step, so it never heals a repaired ledger."
+\* Literally: "apply is at a_heal under HealRecheck and HealNeeded is false:
+\* it releases both turns and goes to a_idle."
+ApplyHealSkip ==
+    /\ Machine /\ "HealRecheck" \in Mut
+    /\ pc["apply"] = "a_heal"
+    /\ ~HealNeeded
+    /\ ReleaseT({"tem", "rbm"})
+    /\ Goto("apply", "a_idle")
+    /\ UNCHANGED <<cur, batch, snap, cand, res>> /\ UNCHANGED ApplyVars
+
 \* In English: "Machine plan: the chunk goroutine leaves the write turn, after
 \* the last step was acknowledged (Leave), and goes to publish."
 \* Literally: "apply is at a_leave; it releases the write turn (stage back to
@@ -1005,6 +1045,7 @@ ApplyLeave ==
 \*   of dur above n."
 ApplyHealTrunc ==
     /\ pc["apply"] = "a_heal"
+    /\ "HealRecheck" \in Mut => HealNeeded
     /\ LET n == Common(dur, chain) IN
        /\ dur' = SubSeq(dur, 1, n)
        /\ undoQ' = [undoQ EXCEPT !["apply"] = UndoAbove(dur, n)]
@@ -1069,7 +1110,7 @@ Apply == ~ReplayBusy /\
           \/ ApplyPrePub \/ ApplySubmit \/ ApplyResult \/ ApplyPub1
           \/ ApplyPub2 \/ ApplyHeal \/ ApplyHealTrunc \/ ApplyHealUndo
           \/ ApplyHeal1 \/ ApplyDone
-          \/ ApplyHealGrantB \/ ApplyHealGrantW \/ ApplyStep \/ ApplyLeave \/ TurnReq("apply"))
+          \/ ApplyHealGrantB \/ ApplyHealGrantW \/ ApplyHealSkip \/ ApplyStep \/ ApplyLeave \/ TurnReq("apply"))
 
 -----------------------------------------------------------------------------
 (* The peer-driven rollback [D4] *)
@@ -1960,8 +2001,25 @@ HdrStart ==
 \* Literally: "hdr is at h_pin and takes pin; it goes to h_inner."
 HdrPin ==
     /\ pc["hdr"] = "h_pin"
+    /\ Machine => (RefuseIgnored \/ ~WriterWaiting)
     /\ Take("hdr", "pin")
     /\ Goto("hdr", "h_inner")
+    /\ UNCHANGED HdrVars
+    /\ UNCHANGED turn
+
+\* In English: "Machine plan, pin variant refuse (DESIGN-tip-machine.md decision
+\* 11): a pin request that meets a queued writer or an in-flight publish fails
+\* at once; the header admission gives up (generations.go Pin returns not
+\* current, header_admission_settle.go returns nil, false). Go: M3's Pin input
+\* answers Refused while queued > 0 or a publish is admitted."
+\* Literally: "hdr is at h_pin, the plan is the machine and a writer waits at a
+\* Begin or Publish step: hdr releases intake and ends at h_failed."
+HdrRefuse ==
+    /\ Machine
+    /\ pc["hdr"] = "h_pin"
+    /\ ~RefuseIgnored /\ WriterWaiting
+    /\ Release(Holds("hdr"))
+    /\ Goto("hdr", "h_failed")
     /\ UNCHANGED HdrVars
     /\ UNCHANGED turn
 
@@ -1987,7 +2045,7 @@ HdrEnd ==
 
 \* In English: "Any step of header admission."
 \* Literally: "the disjunction of its actions."
-Hdr == HdrStart \/ HdrPin \/ HdrInner \/ HdrEnd
+Hdr == HdrStart \/ HdrPin \/ HdrRefuse \/ HdrInner \/ HdrEnd
 
 -----------------------------------------------------------------------------
 (* Tip readers, the ordered-lane subscriber and Close *)
@@ -2113,7 +2171,7 @@ AsyncSets ==
 \* Literally: "every goroutine but the readers is at done and every reader
 \*   is at rd_idle."
 Terminated ==
-    /\ \A p \in Procs \ Readers : pc[p] = "done"
+    /\ \A p \in Procs \ Readers : pc[p] = "done" \/ (p = "hdr" /\ pc[p] = "h_failed")
     /\ \A r \in Readers : pc[r] = "rd_idle"
 
 \* In English: "Some goroutine takes a step, or everything has ended and
@@ -2471,6 +2529,26 @@ BoundaryMatchesProgram ==
         /\ (pc["apply"] \in {"a_hw", "a_heal", "a_healU", "a_heal1"}
               => boundary = "apply")
 
+\* In English: "Machine plan, pin variant refuse (action property): a header
+\* admission is granted its pin only when no writer waits at a Begin or Publish
+\* step. Go check: check.Pre(queued == 0 && !publishing) where Pin admits a
+\* reader."
+\* Literally: "always, when hdr moves from h_pin to h_inner, no process is at a
+\* Begin or Publish step."
+RefuseKeepsOut ==
+    [][(pc["hdr"] = "h_pin" /\ pc'["hdr"] = "h_inner") => ~WriterWaiting]_vars
+
+\* In English: "Probe, not a rule (a Bug config): the iterator rollback runs
+\* although the ledger needs no rollback (a stale decision: a rollback holding
+\* the boundary repaired the tips between the request and the grant)."
+\* Literally: "apply at a_heal implies HealNeeded."
+HealWasNeeded == pc["apply"] = "a_heal" => HealNeeded
+
+\* In English: "Probe, not a rule (a Bug config): a header admission is refused.
+\* It fails when the refusal is reachable."
+\* Literally: "hdr is never at h_failed."
+HdrNeverRefused == pc["hdr"] # "h_failed"
+
 \* In English: "Every submitted job completes and Close joins every worker."
 \* Literally: "eventually always: the queue is empty and every worker has
 \*   no job."
@@ -2478,7 +2556,7 @@ JobsComplete == <>[](queue = <<>> /\ \A w \in Workers : wjob[w] = NoJob)
 \* In English: "The header admission completes: it is not deadlocked with a
 \* rollback over the pin and the locks beneath it."
 \* Literally: "eventually hdr is at done."
-HdrAdmits == <>(pc["hdr"] = "done")
+HdrAdmits == <>(pc["hdr"] \in {"done", "h_failed"})
 \* In English: "Close returns."
 \* Literally: "eventually closer is at done."
 CloseJoins == <>(pc["closer"] = "done")
