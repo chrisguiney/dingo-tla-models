@@ -586,7 +586,74 @@ configs (`CurrentPin`, `CurrentReplay`, `CurrentReplayLive`, `CurrentLive`,
 machine plan adds only guarded disjuncts and `UNCHANGED` lists for variables that
 never change outside it.
 
-### Refinement of the owner plan
+### State-space reductions of the Pin run
+
+Measured on an idle host, 14 workers, `bin/tlc -workers 14`, spec at the commit
+before this change as the baseline.
+
+| Change (alone) | Config | Distinct before | Distinct after | Time |
+| --- | --- | --- | --- | --- |
+| none (baseline) | `MachinePin` | 24,850,800 | 24,850,800 | 232 s |
+| Action properties off (`PROPERTY` removed) | `MachinePin` | 24,850,800 | 24,850,800 | 227 s |
+| `RbClasses` (one rollback depth per class, tried, removed) | `MachinePin` | 24,850,800 | 24,787,896 (-0.25%) | 236 s |
+| Smaller history: `pubSet` kept only when a reader exists (tried, removed) | `MachinePin` at MaxBlocks 2 | 4,066,020 | 4,066,020 | 38 s |
+| Fresh generation numbers instead of a counter (tried, removed) | `MachinePin` at MaxBlocks 2 | 4,066,020 | 4,058,124 (-0.2%) | 38 s |
+| `evHist` never written (upper bound for any history shrink, not kept) | `PinFast` at MaxBlocks 2 | 3,424,018 | 3,153,213 (-7.9%) | 30 s |
+| `FuseTurn` (mutation) | `MachinePin` at MaxBlocks 2 | 4,066,020 | 3,858,852 (-5.1%) | 38 s |
+| `HdrFuse` (mutation) | `MachinePin` at MaxBlocks 2 | 4,066,020 | 3,609,358 (-11.2%) | 35 s |
+| `FuseTurn` + `HdrFuse` | `PinFast` (MaxBlocks 2) | 4,066,020 | 3,424,018 (-15.8%) | 33 s |
+| `FuseTurn` + `HdrFuse` | `PinFused` (MaxBlocks 3) | 24,850,800 | 20,966,914 (-15.6%) | 197 s |
+| Pin alone (no rollbacks, no intent) | `PinOnly` (MaxBlocks 3) | not run | 22,308 | 2 s |
+
+`MachinePin` is unchanged (still 24,850,800 distinct, 236 s): it is the slow,
+unreduced run and the one that shows the pin together with both rollbacks and
+the pending intent. `PinFused` and `PinFast` add the two reductions below;
+`PinOnly` checks the pin on its own.
+
+- **`FuseTurn`.** A turn request and its grant are one step when the turn is
+  free, nobody is queued for its level and the grant step's other guards hold
+  (`GrantReady`); the ticket is queued only when the grant has to wait. Reachable
+  states lose only the transient "ticket queued, everything free" state. The
+  `FifoGrant` property accepts a grant with no ticket exactly then. Teeth:
+  `Barge` and `GrantWhileHeld` still fail `FifoGrant` and `NoGrantWhileHeld`
+  with it on.
+- **`HdrFuse`.** The header admission takes the pin and `chainsyncBlockfetchMutex`
+  in one step. Nothing else takes that lock unless `FetchNotIns` or
+  `PinTakesIns` is set, so the step never blocks and commutes with every other
+  step; the fusion is off under those two mutations. It dropped the `h_inner`
+  state, so `RefuseKeepsOut` now also watches the move to `h_end`; before that
+  edit the fused `PinIgnoresWritersBug` passed vacuously (the property named
+  only `h_inner`), which `PinFusedPinIgnoresWritersBug` caught.
+- **Not adopted.** Rollback depth classes (`RbClasses`): the durable tip can move
+  between the choice and its use, so a class fixed at the choice does not stay a
+  class, and the measured saving was 0.25% at three blocks and none at two.
+  `pubSet` and `gen` are read by one invariant and by equality only, and
+  shrinking them saved under 0.3%. The action properties cost nothing
+  measurable. Independent interleavings: the chain extension, the subscriber and
+  the job steps all share a variable with another process (`chain`, `lane`,
+  `queue`, `owner`), so none commutes and none was fused. Symmetry has no
+  further headroom.
+
+### Smallest constants that keep each Bug config failing
+
+Every machine-plan Bug config (33 existing, plus the new ones below) was re-run
+with `MaxBlocks = 3` (as shipped), `2`, `1`, and with `Workers = {w1}`. Each
+reports the same violated property as the spec before this change.
+
+| Constant | Smallest value that still fails every Bug config | Bug configs that pin it |
+| --- | --- | --- |
+| `MaxBlocks` | 2 | `BatchPostOrderBug`, `BatchProbeBug` (two blocks in one chunk), `PeerTruncateBug`, `RolloverNoBoundaryBug`, `RolloverNoBoundaryOnChainBug`, `RolloverNoBoundaryProgramBug`, `RolloverProbeBug`, `RolloverUngatedBug`. The other 25 fail identically at 1. |
+| `Workers` | 1 | none: every Bug config fails with `{w1}`. The pass configs keep two so the second worker's interleavings stay checked; `PinFast` exists for iteration. |
+
+New configs: `MachinePinOnly` (pass, 22,308 distinct, 79 deep, 2 s; invariants
+as `MachinePin`; properties `InsertExcluded NoGrantWhileHeld FifoGrant
+RefuseKeepsOut`), `MachinePinOnlyHdrRefusedProbeBug` (fails `HdrNeverRefused`),
+`MachinePinOnlyIgnoresWritersBug` (fails `RefuseKeepsOut`), `MachinePinFast`
+(pass, 3,424,018, 110 deep, 33 s), `MachinePinFused` (pass, 20,966,914, 131
+deep, 197 s), `MachinePinFusedHdrRefusedProbeBug` (fails `HdrNeverRefused`) and
+`MachinePinFusedPinIgnoresWritersBug` (fails `RefuseKeepsOut`).
+
+## Refinement of the owner plan
 
 Is the writer mutex held exactly when `write` is set, and `rbm` exactly when
 `boundary` is set? By construction yes (`boundary` and `write` are those

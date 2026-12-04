@@ -190,7 +190,8 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "PinIgnoresWriters", "HealRecheck",
                       "Rollover", "Seal", "MultiBlock",
                       "RolloverNoBoundary", "RolloverUngated",
-                      "SealNoBoundary", "FlatOrder"}
+                      "SealNoBoundary", "FlatOrder",
+                      "FuseTurn", "HdrFuse"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -537,6 +538,10 @@ Remove(s, p, lv) ==
     LET i == CHOOSE i \in 1..Len(s) : s[i] = Ticket(p, lv)
     IN SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
 
+\* In English: "No process has a ticket for level lv in the queue."
+\* Literally: "no element of waitq has level lv."
+NoTicketAt(lv) == \A i \in 1..Len(waitq) : waitq[i].lv # lv
+
 \* In English: "The machine grants level l (and, in the same step, the other
 \* locks in more) to p: p holds the oldest ticket and the turn is free. The
 \* write turn then starts at stage entered. Mutations: GrantWhileHeld grants
@@ -550,9 +555,12 @@ TakeT(p, l, more) ==
     /\ \/ Free(l)
        \/ /\ l = "tem" /\ "GrantWhileHeld" \in Mut
     /\ \A m \in more : Free(m)
-    /\ IF "Barge" \in Mut THEN Queued(p, Lv(l)) ELSE IsHead(p, Lv(l))
+    /\ \/ /\ IF "Barge" \in Mut THEN Queued(p, Lv(l)) ELSE IsHead(p, Lv(l))
+          /\ waitq' = Remove(waitq, p, Lv(l))
+       \/ /\ "FuseTurn" \in Mut
+          /\ NoTicketAt(Lv(l))
+          /\ waitq' = waitq
     /\ owner' = [x \in Locks |-> IF x = l \/ x \in more THEN p ELSE owner[x]]
-    /\ waitq' = Remove(waitq, p, Lv(l))
     /\ stage' = IF l = "tem" THEN "entered" ELSE stage
     /\ UNCHANGED <<mi, ms>>
 
@@ -596,12 +604,35 @@ NeedTurns(p) ==
       [] p = "recov" /\ pc[p] = "q_lock" -> {"w"}
       [] OTHER -> {}
 
+\* In English: "The turn process p's step needs is free, nobody queued for that
+\* level, and the grant action's other guards hold: the request would be
+\* granted at once. Under FuseTurn the grant action then also fires with no
+\* ticket (request and grant in one step, the design's Request input on a free
+\* turn); the ticket is still taken whenever the grant has to wait."
+\* Literally: "for each level p needs: no ticket of that level, and its lock is
+\*   free (the write turn also when held, under GrantWhileHeld); plus the
+\*   extra guard of the grant step: gather free at a_hw, a non-empty chain at
+\*   p_bq, a non-empty durable ledger at q_bq, gather (and ins under RecovIns)
+\*   free at q_lock."
+GrantReady(p) ==
+    /\ \A lv \in NeedTurns(p) :
+          /\ NoTicketAt(lv)
+          /\ \/ Free(IF lv = "b" THEN "rbm" ELSE "tem")
+             \/ /\ lv = "w" /\ "GrantWhileHeld" \in Mut
+    /\ CASE p = "apply" /\ pc[p] = "a_hw" -> Free("gather")
+         [] p = "peer" /\ pc[p] = "p_bq" -> Len(chain) >= 1
+         [] p = "recov" /\ pc[p] = "q_bq" -> Len(dur) >= 1
+         [] p = "recov" /\ pc[p] = "q_lock" ->
+               Free("gather") /\ ("RecovIns" \notin Mut \/ Free("ins"))
+         [] OTHER -> TRUE
+
 \* In English: "Process p joins the queue for the turns its step needs and
 \* has not yet requested (the Request input; the boundary ticket first)."
 \* Literally: "some needed level has no ticket of p; waitq next appends the
 \*   missing tickets, boundary first; nothing else changes."
 TurnReq(p) ==
     /\ \E lv \in NeedTurns(p) : ~Queued(p, lv)
+    /\ "FuseTurn" \in Mut => ~GrantReady(p)
     /\ waitq' = waitq
          \o (IF "b" \in NeedTurns(p) /\ ~Queued(p, "b")
              THEN <<Ticket(p, "b")>> ELSE <<>>)
@@ -2204,14 +2235,27 @@ HdrStart ==
     /\ UNCHANGED HdrVars
     /\ UNCHANGED turn
 
+\* In English: "Under HdrFuse the header admission takes the pin and the inner
+\* lock in one step. Sound only while nothing else reads or takes the inner
+\* lock (chainsyncBlockfetchMutex), which holds unless a mutation routes the
+\* peer's insert lock to it (FetchNotIns) or the pin holder to blockInsertMutex
+\* (PinTakesIns): then the step that takes the inner lock is where those
+\* mutations conflict, so it stays separate."
+\* Literally: "HdrFuse is in Mut and neither FetchNotIns nor PinTakesIns is."
+HdrFused == "HdrFuse" \in Mut /\ Mut \cap {"FetchNotIns", "PinTakesIns"} = {}
+
 \* In English: "Take the generation pin (the fence's shared side,
 \* chainsync.go: a header crypto-verification pin)."
 \* Literally: "hdr is at h_pin and takes pin; it goes to h_inner."
 HdrPin ==
     /\ pc["hdr"] = "h_pin"
     /\ Machine => (RefuseIgnored \/ ~WriterWaiting)
-    /\ Take("hdr", "pin")
-    /\ Goto("hdr", "h_inner")
+    /\ IF HdrFused
+       THEN /\ Free("pin") /\ Free("fetch")
+            /\ owner' = [owner EXCEPT !["pin"] = "hdr", !["fetch"] = "hdr"]
+            /\ Goto("hdr", "h_end")
+       ELSE /\ Take("hdr", "pin")
+            /\ Goto("hdr", "h_inner")
     /\ UNCHANGED HdrVars
     /\ UNCHANGED turn
 
@@ -2750,9 +2794,12 @@ FifoGrant ==
     [][Machine =>
         \A l \in {"rbm", "tem"} :
           (owner[l] = "none" /\ owner'[l] # "none") =>
-            \E i \in 1..Len(waitq) :
-               /\ waitq[i] = Ticket(owner'[l], Lv(l))
-               /\ \A j \in 1..(i - 1) : waitq[j].lv # Lv(l)]_vars
+            \/ \E i \in 1..Len(waitq) :
+                  /\ waitq[i] = Ticket(owner'[l], Lv(l))
+                  /\ \A j \in 1..(i - 1) : waitq[j].lv # Lv(l)
+            \/ /\ "FuseTurn" \in Mut   \* request and grant fused: nobody queued
+               /\ NoTicketAt(Lv(l))
+               /\ waitq' = waitq]_vars
 
 \* In English: "Machine plan: a rollback emits its Undo events only inside its
 \* own write turn (the peer's preflight, the iterator rollback, reconciliation).
@@ -2810,10 +2857,12 @@ BoundaryMatchesProgram ==
 \* admission is granted its pin only when no writer waits at a Begin or Publish
 \* step. Go check: check.Pre(queued == 0 && !publishing) where Pin admits a
 \* reader."
-\* Literally: "always, when hdr moves from h_pin to h_inner, no process is at a
-\* Begin or Publish step."
+\* Literally: "always, when hdr moves from h_pin to h_inner (to h_end under
+\*   HdrFuse, which takes the inner lock in the same step), no process is at a
+\*   Begin or Publish step."
 RefuseKeepsOut ==
-    [][(pc["hdr"] = "h_pin" /\ pc'["hdr"] = "h_inner") => ~WriterWaiting]_vars
+    [][(pc["hdr"] = "h_pin" /\ pc'["hdr"] \in {"h_inner", "h_end"})
+          => ~WriterWaiting]_vars
 
 \* In English: "Rollover feature: no rollback is inside its boundary section
 \* while a rollover is between its admission and its publication (a rollback
