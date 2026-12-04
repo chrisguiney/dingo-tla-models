@@ -435,3 +435,19 @@ Plain-language definitions, with a Go comparison where one helps.
 : A write request that names a boundary ticket that has ended while another
   boundary is held. A check that only asks "is some boundary held" lets it run
   inside the wrong boundary; the identity check refuses it.
+**Send order** (`SendOrder`, `Sending`, `EventToItsRequest`)
+: A block-fetch peer answers a connection's requests in the order they were
+  sent. The coordinator cannot read that order off the begin order, because a
+  step's effects are performed by the caller that stepped it, after its
+  unlock. The design records it: the shell steps `Sending(ticket)` just before
+  `RequestRange`, the requests machine gives the ticket the connection's next
+  send sequence, and the shell calls `RequestRange` on a connection in that
+  sequence (a per-connection turn, passed on when the call returns). An event
+  whose request ID is unknown goes to the unbound request with the least
+  sequence. See `specs/ledgerstate-net` (`ReleasedEndedEarly`, `SendFreeBug`).
+
+**Unbound request**
+: A request whose `RequestRange` has not returned its ID to the coordinator
+  (`Sent` not applied yet). The machine cannot match an event to it by ID, so
+  it attributes the event by order. A released request that is still unbound
+  stays a candidate until its own event is handled.

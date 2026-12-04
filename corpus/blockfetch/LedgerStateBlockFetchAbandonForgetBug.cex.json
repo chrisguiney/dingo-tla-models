@@ -1,0 +1,163 @@
+{
+ "config": "LedgerStateBlockFetchAbandonForgetBug.cfg",
+ "divergeAt": 4,
+ "kind": "counterexample",
+ "spec": "LedgerStateBlockFetchAbandon",
+ "specHash": "0cd68525ee803e8cd07a24b4b49844e7dc01aa9308849c71f6fd17dcc137173e",
+ "steps": [
+  {
+   "action": "none",
+   "i": 0,
+   "state": {
+    "act": "none",
+    "disc": {
+     "c1": 0,
+     "c2": 0
+    },
+    "hd": {
+     "h1": {
+      "c": "none",
+      "pc": "idle"
+     }
+    },
+    "lost": false,
+    "nx": 0,
+    "rq": [],
+    "run": false,
+    "tk": 0,
+    "tkc": "none",
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": "c1",
+   "i": 1,
+   "state": {
+    "act": "c1",
+    "disc": {
+     "c1": 0,
+     "c2": 0
+    },
+    "hd": {
+     "h1": {
+      "c": "none",
+      "pc": "idle"
+     }
+    },
+    "lost": false,
+    "nx": 1,
+    "rq": [
+     {
+      "ab": false,
+      "c": "c1",
+      "id": 1
+     }
+    ],
+    "run": true,
+    "tk": 1,
+    "tkc": "c1",
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": "c1",
+   "i": 2,
+   "state": {
+    "act": "c1",
+    "disc": {
+     "c1": 0,
+     "c2": 0
+    },
+    "hd": {
+     "h1": {
+      "c": "c1",
+      "pc": "ab"
+     }
+    },
+    "lost": false,
+    "nx": 1,
+    "rq": [
+     {
+      "ab": false,
+      "c": "c1",
+      "id": 1
+     }
+    ],
+    "run": true,
+    "tk": 1,
+    "tkc": "c1",
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": "c1",
+   "i": 3,
+   "state": {
+    "act": "c1",
+    "disc": {
+     "c1": 1,
+     "c2": 0
+    },
+    "hd": {
+     "h1": {
+      "c": "c1",
+      "pc": "clr"
+     }
+    },
+    "lost": false,
+    "nx": 1,
+    "rq": [
+     {
+      "ab": true,
+      "c": "c1",
+      "id": 1
+     }
+    ],
+    "run": false,
+    "tk": 1,
+    "tkc": "c1",
+    "up": {
+     "c1": true,
+     "c2": true
+    }
+   }
+  },
+  {
+   "action": "c1",
+   "i": 4,
+   "state": {
+    "act": "c1",
+    "disc": {
+     "c1": 1,
+     "c2": 0
+    },
+    "hd": {
+     "h1": {
+      "c": "c1",
+      "pc": "clr"
+     }
+    },
+    "lost": false,
+    "nx": 1,
+    "rq": [],
+    "run": false,
+    "tk": 1,
+    "tkc": "c1",
+    "up": {
+     "c1": false,
+     "c2": true
+    }
+   }
+  }
+ ],
+ "violated": "NoTrackedOnClosed"
+}

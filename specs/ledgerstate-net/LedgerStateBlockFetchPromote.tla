@@ -42,7 +42,7 @@ SubPromote(x) ==
        /\ \E b \in bt.held : b.tk \in {bt.tk, bt.shk}
        /\ srv' = [srv EXCEPT ![x] = Tail(@)]
        /\ LET alt == {r \in rq.out : r.id = bt.shk}
-              t1 == Drop(Ended(rq, bt.tk), alt)
+              t1 == Drop(EndEarly(rq, bt.tk), alt)
               t2 == Free(t1, bt.sh, "B")
               id == t2.nx + 1
               t3 == [Begun(t2, x, "B") EXCEPT

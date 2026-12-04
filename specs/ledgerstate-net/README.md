@@ -2685,6 +2685,245 @@ alternative's grant is bound to the promoted batch; clearing `starting` in
 failure, so it is not the remedy. The lead is not reachable through the
 coordinator.
 
+### Q8: the code at `c0aae9ab9` against the model
+
+The Go corpus replay (`ledger/internal/blockfetch/internal/state/
+model_replay_test.go`) passed over named differences between the code and
+the traces of this model. Each is below with its DRIFT.md row.
+
+**EndedBeforeBind (D72).** A terminal event handled before the request's
+dispatch returns (`Sent`) ends the request in `requests.Machine.Settle`, but
+the request stays in the connection's ended set until `Bind`: the connection
+is undrained for the length of the dispatch. `EndEarly` now leaves that
+entry (a `du` entry marked as ended by its own event, which `Bound`
+removes) at the places a batch request ends (`Done0`, `Handoff`,
+`SubPromote`), as `CandEff` already did for a candidate. The alternative the
+range end promotes keeps its deadline as an orphan while its `Send` is out
+(`altOrph` in `Done0`: the range end clears the primary's deadline, not the
+alternative's). The code's behaviour breaks no invariant: every pass config
+holds with it. TLC cannot tell the two models apart (the old one is the
+more permissive, and an alternative is already refused on a connection with
+a pending `SendRange`), so the Go replay is the check.
+
+**RetryByShell (D73, DC51).** An expiry or a failed send tears the batch
+down; the caller that stepped it then asks for the continuation in a later
+input. `RetryBy = "shell"`: `TearBy` records the owed decision in `bt.rt`,
+the caller's `Rest` is false until `ShRetry` has made the continuation due
+(if headers are queued, the machine is not sealed and none is due) and woken
+the loop. Other callers step in between: a start by intake, a `Seal`, a
+candidate's claim. `ContNotLost`, `NoStartOverLive` and the liveness
+properties hold. A closed connection's `Forget` and a range end's
+continuation stay in the step: Dingo's `Wake` effect is part of those
+steps. `RetryBy = "tear"` is the earlier atomic retry.
+
+**ReleasedEndedEarly (D74, DC52).** A batch request released by a
+candidate's claim while its `Send` is out, and the candidate's request that
+begins at once on the connection: the peer answers the released one first.
+`Owner` gives that event to the oldest live request without an ID, the
+candidate's, so `Settle` ends the candidate's request, and the released
+request's entry (`unbound`, then `byID` at its `Bind`) waits for an event
+that has been consumed. The connection never drains, `BeginIdle` refuses it
+for ever and the alternative cannot use it. `Attribute = "live"` is the
+code; `DrainsEnd` (no draining entry without its event still to come:
+queued at the peer, its dispatch in flight, a stalled or closed connection)
+fails: `ReleasedEndedEarlyBug`. `Attribute = "all"` takes the oldest unbound
+request of the connection among the live and the released ones;
+`ReleasedEndedEarly` passes `DrainsEnd`, `CandOwnEvents` (the old probe
+`CandOwnBug` is the same misattribution seen from the candidate: it fails
+with `"live"`), `AltOnlyIdle`, `AltNotDraining`, `NoStartOverLive` and
+`OneLiveUnboundPerConn`.
+
+The repair for the code: `requests.Machine.Owner` places an event whose ID
+names no live or released-bound request. It must pick the oldest request
+whose dispatch has not returned, by ticket sequence, over both `link.reqs`
+with `id == 0` and `link.unbound`. When that is a released one it returns
+that ticket as a stale route (`Route{owner, ticket, stale: true}`), so
+`Terminal` drops the event and `Settle(k, eventID)` moves that request from
+`unbound` to `ended` with its own event ID; its late `Bind` then drains
+nothing. The candidate's request is left alone, and its own event, which
+comes next, is its.
+
+**BeginOrder (D76, DC54).** The repair above is what Go does since
+`e83bf489c`: `Owner` takes the oldest unbound request of the connection by
+begin order (ticket sequence), the released ones included. `Attribute = "all"`
+cannot be written in Go: it knows the event's own request (`own`) before its
+dispatch has returned the ID. `Attribute = "begin"` is the Go-observable rule:
+the choice reads only bound IDs, released IDs and the begin order of the
+unbound requests, and the route names the request it chose (`k`).
+`EventToItsRequest` says an event of a request the table still holds without
+an ID goes to that request. The peer answers a connection's requests in the
+order they were sent, and the begin order is not the send order: a released
+request's `SendRange` waits in one caller while the candidate's request,
+begun later, is sent by another. `BeginOrderBug` fails `EventToItsRequest` in
+15 steps: begin the batch on `c1`, bind it (the alternative begins on `c2`,
+its `SendRange` not yet performed), an expiry releases both, the continuation
+begins on `c2` and is sent first, the peer answers it, and `Owner` gives the
+event to the older released alternative. The run stops at the first
+misattributed event: what the wrong request then does is not modelled. The
+next section replaces the oracle `"all"`, which no config uses any more.
+
+**SendOrder (D77, DC55).** A peer answers a connection's requests in the order
+they were sent, and Dingo can attribute an unbound request's event only if it
+knows that order. The design (the user's decision, option A): before it calls
+`RequestRange` for a `SendRange`, the shell steps `Sending(ticket)`, an input
+of its own under the lock. The requests machine gives the ticket the
+connection's next send sequence (`rq.sq`), on the live request or, if a claim
+released it first, on its released unbound entry. The shell then calls
+`RequestRange` on a connection in the recorded sequence (`env.iss` counts the
+calls made; a call waits until it is the next), and the turn passes when the
+call returns, failed or not. `Owner` gives an event whose ID is unknown to the
+unbound request, live or released, with the least sequence; a request not yet
+recorded is not a candidate (its call has not been made, so the peer cannot
+have answered it). A released one that wins is stale and its event ends it.
+`SendOrder = "turn"` is that design. Why a per-connection turn and not a
+change of where the effects are emitted: a step's effects are performed by
+the caller that stepped it, after its unlock, so two callers that stepped in
+one order perform in either, and only a turn on the connection can make the
+call order the recorded order. The turn passes at the call's return because a
+result (`Sent`) is applied in a later round, and a turn held until then would
+make two callers, each holding the turn the other needs, wait for each other
+(asserted from the shell's rounds, not run).
+
+| Config | Constants | Result |
+| --- | --- | --- |
+| `ReleasedEndedEarly`, `Target*`, `Promote*`, `Live*` and the other pass configs | `Attribute = "sent"`, `SendOrder = "turn"` | pass `EventToItsRequest` and `SendsInRecordedOrder` (where `OneLiveUnboundPerConn` was listed), with `DrainsEnd` in `ReleasedEndedEarly` |
+| `SendFreeBug` | recorded, called in any order (`"free"`) | fails `EventToItsRequest`: the send recorded second is called first and answered first |
+| `SendOrderBug` | the same | fails `SendsInRecordedOrder` (the cause, not the effect) |
+| `SendAtSentBug` | sequence assigned at `Sent` (`SendOrder = "none"` with `Attribute = "sent"`) | fails `EventToItsRequest`: an unbound request has no sequence to be ordered by |
+| `SendKeepsTurnBug` | a failed call keeps the turn (`"keep"`) | fails `SendTurnComes`: the sends recorded behind a failed call wait for ever |
+| `TwoUnboundProbeBug`, `ReorderedPairProbeBug` | the pass config | fail the probes: the pass config reaches two unbound requests on one connection, and two whose send order is the reverse of their begin order (the case of `BeginOrderBug`) |
+
+Results of the send-order change (TLC 2.19 through `heavy-run`, 16 workers;
+distinct states and depth; the counts before the change in parentheses). All
+82 configs of the module matched their expectation: every pass config passes
+and every Bug config fails the property it failed before (the three
+`LiveReleasedBlockBug`, `LiveCandBlockBug`, `LiveCloseTimerFirstBug` still
+end in the deadlock their headers name); a Bug config's count is the states
+TLC had reached when it stopped and varies between runs.
+
+| Config | Verdict | Distinct | Depth |
+| --- | --- | --- | --- |
+| `Target` | passes | 6,305,666 (4,221,103) | 76 |
+| `TargetFork` | passes | 7,663,270 (5,294,979) | 66 |
+| `TargetClose` | passes | 3,160,450 (2,178,446) | 63 |
+| `TargetDepth` | passes | 2,226,235 (1,556,589) | 63 |
+| `TargetStall` | passes | 331,768 (270,157) | 60 |
+| `TargetMute` | passes | 146,390 (108,219) | 49 |
+| `Promote` | passes | 8,464,451 (5,554,223) | 81 |
+| `Refinement` | passes | 696,121 (472,266) | 54 |
+| `LiveTarget` | passes | 439,439 (303,003) | 44 |
+| `LiveTargetStall` | passes | 1,306,144 (997,682) | 56 |
+| `LiveTargetClose` | passes | 194,503 | 42 |
+| `ReleasedEndedEarly` | passes | 2,451,297 (1,583,201) | 63 |
+| `LiveInsert` | passes | 67,871 (47,684) | 42 |
+| `VerifyFailReleasesNote` | passes | 26,452,293 (13,216,525) | 70 |
+| `SendKeepsTurnBug` | fails `SendTurnComes` | 294,401 | - |
+
+The growth (about 1.5 times) is the `Sending` step and the two counters per
+connection (`rq.sq`, `env.iss`): a recorded send waiting for its turn is a
+state of its own. `VerifyFailReleasesNote` passes 30,093,444 states with
+`"turn"`, over the 20 million a config should keep to, so it uses
+`SendOrder = "atomic"` (the record and the call are one step; the
+interleavings between them are not explored there, and its subject, the
+verification note, does not read them), and still has 26,452,293. The
+attribution and the call order are checked, with the step between, in the
+other configs. The liveness configs `LiveTarget`, `LiveTargetStall`,
+`LiveTargetClose` and `LiveInsert` carry `SendTurnComes` besides their earlier
+properties (`SendReturns`, `RefusedBegins`, `ContBegins`, `CandBegins`,
+`LapseSeen`, `CloseReturns`, `NoEffectAfterClose`): a send recorded behind
+another on its connection is called once that one returns, and a send that
+waits for an answer to the insert still begins once the chain answers. The
+adversarial freedom is the shell's alone: `SendsInRecordedOrder` (no call out
+of the recorded order) holds under every interleaving of the callers, and
+`SendOrderBug` (`"free"`) is the mutation that breaks it.
+
+For the Go developer (the model is ahead of the code here). New input
+`Sending(k)` on `state.Machine`, stepped by the shell in `portCalls.send`
+(`shell_ports.go`), once per `SendRange`, under the lock, immediately before
+`RequestRange`; it emits no effect and returns the connection's send sequence
+`n`. The sequence lives in `requests.Machine`: a counter per connection ID
+(not in `link`, which is pruned when empty), dropped by `Forget`, stored on
+the live request or on its `link.unbound` entry if a claim released it first.
+The shell keeps a turn per connection (the number of calls made, with a
+condition or channel the waiters watch, outside the coordinator lock): after
+`Sending` returns `n` the call waits, honouring its context, until `n - 1`
+calls have been made, calls `RequestRange`, then passes the turn on whether
+the call succeeded or failed (not when `Sent` is applied, which happens in a
+later round and would let two callers hold each other's turn). `Owner`, for an
+ID that names no live or released-bound request, picks among the live
+requests with no ID and the `link.unbound` entries that have a sequence the
+one with the least sequence (a request not yet recorded is not a candidate);
+it returns a released one as `Route{stale: true, ticket}`, and `Settle(k,
+eventID)` moves it from `unbound` to `ended` marked by that event, so it is
+not a candidate again and its late `Bind` drains nothing when the IDs agree
+(and remembers it under its own ID, still draining, when they do not). `Bind`
+and `Settle` otherwise keep their present contracts. Tests whose contract
+changes: those that assert `Owner` by begin order (`requests`
+`released_ended_early_test.go`, `ticket_seq_test.go`, the `Owner` cases of
+`machine_test.go`, `model_test.go`), the `internal/state` tests that step
+`SendRange` then `Sent` with no `Sending` (`perform_test.go`, `inputs_test.go`,
+`model_replay_test.go`: the corpus now has `Sending` before each `SendRange`'s
+`perform`, and a send waits for its turn), and any shell test whose fake
+`Fetcher` is called from two callers on one connection.
+
+`TrackDr` no longer needs `Alternative`: Dingo always tracks released and
+early-ended requests, so the attribution reads them in every config whose
+alternative rule is `"idle"` or `"released"` (the mutation rules `"narrow"`
+and `"claim"` do not read them and still do not track).
+
+**ErrInserting (D75, DC53).** `Begin` refuses a start while an insert is
+unanswered (`ErrInserting`, after the busy, claimed and not-idle refusals)
+and `awaitIdle` waits with no time limit for the view to show none.
+`InsertGate = "refuse"`: `Fetch` (intake's direct start, the loop's
+continuation, `ContSplit`'s two steps) is not enabled while `bt.ins` or
+`bt.rdy` hold an insert, and the caller keeps its place. `RefusedBegins`
+(intake leaves its start once the chain has answered) and `ContBegins` (a
+due continuation is consumed) hold in `LiveInsert` and `LiveTarget`;
+`LiveInsert` reaches a blocked start (`pc["in"] = "fa"` with an insert
+pending). A chain that never answers (`InsertLost`) holds the caller for
+ever: `InsertLostBug` fails `RefusedBegins`, and `InsertLostContBug` (the
+range's headers kept queued, `HeldFetched = FALSE`) fails `ContBegins`. The
+wait has no deadline, as the base's synchronous insert had none. The
+refusal makes `Fetch` wait for `Inserted`, so two counterexamples change:
+`CapEndsBug` no longer fails (the next start waits for `Inserted`, which the
+step that ended the batch performs after its publish, so the capacity
+reading is not overtaken there); it keeps failing with `InsertGate =
+"none"`. `AltBusyBug`, `AltEndByConnBug` and `AltEndedEarlyBug` fail the
+same properties; their traces wait for `Inserted` before a second start
+(depth 19 to 23, 24 to 24, 32 to 34).
+
+Results (TLC 2.19 through `heavy-run`, 12 workers; distinct states and
+depth, the counts at `5f9f8e7` in parentheses). Every other pass config
+passes and every other Bug config fails the property it failed before.
+
+| Config | Verdict | Distinct | Depth |
+| --- | --- | --- | --- |
+| `Target` | passes | 4,221,103 (5,300,919) | 69 (67) |
+| `TargetFork` | passes | 5,294,979 (4,371,722) | 61 (57) |
+| `TargetClose` | passes | 2,178,446 (1,376,351) | 58 (55) |
+| `TargetDepth` | passes | 1,556,589 (1,709,333) | 58 (55) |
+| `TargetStall` | passes | 270,157 (290,981) | 55 (49) |
+| `TargetMute` | passes | 108,219 (120,949) | 45 (42) |
+| `Promote` | passes | 5,554,223 (7,113,639) | 74 (71) |
+| `Refinement` | passes | 472,266 (297,282) | 49 (46) |
+| `LiveTarget` | passes | 303,003 (183,798) | 39 (37) | (with `RefusedBegins`, `ContBegins`)
+| `LiveTargetStall` | passes | 997,682 (722,082) | 51 (45) |
+| `ReleasedEndedEarly` | passes `DrainsEnd` | 1,583,201 | 56 |
+| `LiveInsert` | passes `RefusedBegins`, `ContBegins` | 47,684 | 39 |
+| `ReleasedEndedEarlyBug` | fails `DrainsEnd` | - | 16 (new) |
+| `InsertLostBug` | fails `RefusedBegins` | - | - (new) |
+| `InsertLostContBug` | fails `ContBegins` | - | - (new) |
+| `CandOwnBug` (`Attribute = "live"`) | fails `CandOwnEvents` | - | 17 (16) |
+| `CapEndsBug` (`InsertGate = "none"`) | fails `ReadingNewest` | - | 18 (18) |
+
+`Target` goes from 5,300,919 to 4,851,933 states with the other three
+changes (the candidate's request is no longer ended by an event that is not
+its own) and to 4,221,103 with the refusal (`InsertGate = "none"` is the
+4,851,933 run). The split retry and the early-ended entries grow
+`TargetClose` (1,376,351 to 2,178,446) and `TargetFork`; the refusal shrinks
+`Target`, `TargetDepth`, `TargetMute` and `Promote`. No count was lost to a
+`VIEW`, constraint or symmetry change.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
@@ -2696,21 +2935,34 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped.
 
-`corpus/blockfetch/` (85 files, about 8 MB) holds, all at seed 1 and depth
+`corpus/blockfetch/` (129 files, about 14 MB) holds, all at seed 1 and depth
 80:
 
 - 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
-- 16 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
-  fork goroutine); `--num 16` is the smallest that reaches the waiter's
-  `Await` and `Cancel`;
+- 41 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
+  fork goroutine); `--num 41` is the smallest that reaches the waiter's
+  `Await` and `Cancel` (both in sim040; the next `Await` is sim181);
 - 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
-- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (39).
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (58; the two
+  `InsertLost` ones violate a liveness property, so `violated` is `Temporal
+  properties were violated` and `divergeAt` is the last step of the lasso).
 
-A seed reproduced the same simulations with 8 and 12 workers;
-counterexamples keep their violated property but can take another
-interleaving or length. No trace has the input `Drained`, the effect
-`Resync` or the waiter's `Woken`. No simulation sets `VerifyErr`: its
-passing configs model the dedupe-note fix, not the base behaviour.
+A seed reproduced the same simulations with 8 and 12 workers (checked at
+the Q8 regeneration for `TargetClose` only); counterexamples keep their
+violated property but can take another interleaving or length. No trace has
+the input `Drained` (or its `GiveUp`), the effect `Resync`, or the waiter's
+`Woken`. Each simulated send is preceded by the input `Sending` (the record
+of the send order: `id`, `conn`, `seq`) and its `perform` carries the same
+`seq`; the counterexamples of `SendOrder = "none"` (`BeginOrderBug`,
+`SendAtSentBug`, `CandOwnBug`, `ReleasedEndedEarlyBug`) have none. The
+send-order change moved which behaviours seed 1 draws: the first 28
+`TargetFork` simulations no longer reach `Await` and `Cancel`, so the count
+rose to 41 (earlier changes had raised it from 16 to 28). No
+simulation sets `VerifyErr`: its passing configs model the dedupe-note fix,
+not the base behaviour. The shell's retry decision is the input `Continue`
+with no connection by a caller other than the batch loop (`tm` in 6 files,
+`in` in 4). The generator command for every file is the one above with the
+numbers of this list, from the spec hash each file records.
 
 ### Not modelled
 
