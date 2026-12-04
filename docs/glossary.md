@@ -380,3 +380,21 @@ Plain-language definitions, with a Go comparison where one helps.
   deferred-header marker, so settling it must not discard a marker that
   another copy of the same block holds. See `specs/ledgerstate-hdr`
   (`HdrMarkers`, `Mut = {"Stale"}`).
+
+**Rollover under the boundary** (`Rollover` feature, `ApplyStartRo`, `RolloverExcludesRollback`)
+: The epoch rollover is a chunk with no block that holds the boundary turn from
+  its admission to the end of its publication, so no rollback runs in between
+  (`ledger/state.go` `withRollbackBoundary`). The gate checks that its base is
+  still on the chain before it commits (`RolloverOnChain`). See
+  `specs/ledgerstate-write` (`MachineRollover`).
+
+**Sealed flag** (`Sealed`, `SealExcludesSwitch`)
+: Close's `markClosed` stores a flag under the boundary turn; the fork switch's
+  preflight refuses when it is set. The model has no variable for it: it reads
+  the flag off the closer's step, which never goes back. See
+  `specs/ledgerstate-write` (`MachineSeal`).
+
+**Derived variable** (`RoTrack`)
+: A variable whose next value is a function of the processes' steps and is set
+  in one conjunct of `Next`, so no other action has to mention it. The
+  rollover's state `ro` is one; it keeps the other actions' frames unchanged.

@@ -482,10 +482,10 @@ Findings that differ from the design:
   `RollbackRunnerCurrentRolloverRaceBug` and `...TargetRolloverRaceBug` configs
   still fail and are historical for the rollover.
 
-### Rows for the root documents (not applied)
+### Rows for the root documents (applied)
 
-The dispatch confined this change to this directory. For `DRIFT.md`, ids
-continue its tables:
+Applied to `DRIFT.md` as D64, `COVERAGE.md` and `CONCURRENCY.md` as DC46 by the
+ledgerstate-write change that added the rollover and seal. As proposed:
 
 | D | Tip machine in the rollback specs (`RollbackLocks`, `RollbackRunner`, `Mode = "machine"`; code `9963ede29`) | No Cardano reference (UNSOURCED): Dingo's own rollback locking | Differences: turns are queue-then-take waits in the lock map; pins refuse (a queued fence writer fails a pin at once); the fence step is atomic, so an in-flight publish is a queued writer; the settle's two segments are the same lock program as today's unlock/relock; the preflight no longer recovers (F-R3 only under `PreflightRecovers`); the reconciliation's chain-behind branch, `gen` and the rollover's in-memory publish are not modelled; the rollover's gate is modelled as `cur` on the chain | Model only | `RollbackLocksMachine*`, `RollbackRunnerMachine*` |
 

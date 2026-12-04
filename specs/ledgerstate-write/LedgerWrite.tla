@@ -112,6 +112,23 @@
 (*                       (state.go 12713, new since ad15becff)             *)
 (* The shell's own lock is not modelled: each input is one atomic action.  *)
 (*                                                                         *)
+(* Features of the machine plan (switches in Mut, not mutations), Dingo    *)
+(* 9963ede29 (ad26505b0 differs in ledger/state.go in comments only):      *)
+(*   Rollover   a rollover job of the chunk goroutine holds the boundary   *)
+(*              turn from admission to publication (state.go 8869-8896:    *)
+(*              withRollbackBoundary, the gate opts.gated at 8870, the     *)
+(*              boundary transaction through submitBlockApplyDBTxn, then   *)
+(*              publishEpochRollover). It is a chunk with no block: label  *)
+(*              a_rq, a_rg. One rollover per run, between block 1 and 2.   *)
+(*   Seal       Close's first act, markClosed (state.go 4508-4512), takes  *)
+(*              the boundary turn, sets the sealed flag and leaves; the    *)
+(*              fork switch's preflight refuses when it is set             *)
+(*              (fork_candidate.go 104, label p_sealchk). The sealed flag  *)
+(*              is read off the closer's step (Sealed), not a variable.    *)
+(*   MultiBlock a chunk takes up to BatchMax blocks; its post-commit       *)
+(*              steps are in registration order, marker(b1), sets,         *)
+(*              events(b1), marker(b2), events(b2) (delta.go 425; D7).     *)
+(*                                                                         *)
 (* Plan (target): ~/Write path.md "After" and ~/Code rules.md "Locks":     *)
 (* one writer owns the serialization mutex and is the only submitter       *)
 (* path; post-commit steps are an ordered list on the job; tip.Store       *)
@@ -170,13 +187,20 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "LeaveBeforeSteps", "GrantWhileHeld",
                       "GrantDuringCommit", "Barge", "UndoOutsideTurn",
                       "StepsUnacked", "RecovIns", "NoBoundary",
-                      "PinIgnoresWriters", "HealRecheck"}
+                      "PinIgnoresWriters", "HealRecheck",
+                      "Rollover", "Seal", "MultiBlock",
+                      "RolloverNoBoundary", "RolloverUngated",
+                      "SealNoBoundary", "FlatOrder"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
           Mut \cap {"BypassWriter", "FenceOutsideWriter", "PublishInWriter",
                     "PostAfterRelease", "InsertUnderWriter", "InsInsideWriter",
                     "PublishBeforeCommit"} = {}
+\* The three features and their mutations exist in the machine plan only.
+ASSUME Mut \cap {"Rollover", "Seal", "MultiBlock", "RolloverNoBoundary",
+                 "RolloverUngated", "SealNoBoundary", "FlatOrder"} # {}
+          => (Plan = "machine" /\ Mode = "target")
 ASSUME ReaderMode \in {"rlock", "atomic"}
 
 \* In English: "The goroutines with a fixed name."
@@ -246,6 +270,7 @@ VARIABLES
     okPostCom, \* post-commit steps ran only after their commit
     okSets,    \* the live set held a block before its Apply event
     okExcl,    \* no rollback acted inside a chunk's check..post window
+    ro,        \* machine: the rollover's state: none, live or done
     stage,     \* machine: stage of the write turn's transaction
     waitq,     \* machine: tickets waiting for a turn, oldest first
     mi,        \* machine: process -> post-commit steps it has run
@@ -257,7 +282,7 @@ vars == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
           rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
           applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj, rres,
           rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
-          okExcl, stage, waitq, mi, ms>>
+          okExcl, ro, stage, waitq, mi, ms>>
 
 \* In English: "The machine's own variables: the stage of the write turn's
 \* transaction, the queue of tickets, and the per-process step cursor and
@@ -346,6 +371,30 @@ WriterWaiting ==
 \* Literally: "PinIgnoresWriters is a mutation."
 RefuseIgnored == "PinIgnoresWriters" \in Mut
 
+\* In English: "The Seal feature is on: Close starts by sealing the ledger
+\* under the boundary turn, and the chain-sync rollback is a fork switch
+\* whose preflight reads the sealed flag."
+\* Literally: "Machine and Seal is a feature."
+SealOn == Machine /\ "Seal" \in Mut
+
+\* In English: "The chain-sync rollback is a fork switch that checks the
+\* sealed flag in its preflight (fork_candidate.go 104)."
+\* Literally: "SealOn and PeerKind is peer."
+ForkOn == SealOn /\ PeerKind = "peer"
+
+\* In English: "The steps from a rollover's admission (the boundary grant)
+\* to its publication's end."
+\* Literally: "the set of the apply goroutine's labels a_rg through a_pub2 on
+\*   the chunk path."
+RoFlight == {"a_rg", "a_begin", "a_lockW", "a_check", "a_prepub", "a_submit",
+             "a_wait", "a_step", "a_leave", "a_pub1", "a_pub2"}
+
+\* In English: "The ledger is sealed: Close has begun (markClosed stored the
+\* closed flag, state.go 4508-4512). The flag is not a variable: it is true
+\* exactly from the closer's sealing step on."
+\* Literally: "the closer is at c_held, c_sealed, c_wait or done."
+Sealed == pc["closer"] \in {"c_held", "c_sealed", "c_wait", "done"}
+
 \* In English: "The boundary turn, which was rollbackMutex: who holds it. The
 \* machine keeps the holder in the same map as the locks, so the owner plan
 \* and the machine plan share every lock program."
@@ -363,28 +412,85 @@ write == owner["tem"]
 \* Literally: "PublishInWriter is a mutation."
 Fix == "PublishInWriter" \in Mut
 
-\* In English: "The post-commit steps each kind of job must run, in order
-\* [D7]: a chunk applies the live set, then publishes its events; a
-\* truncation applies the live set; a background job settles its fence and
-\* queues compaction."
-\* Literally: "Canon(k) is <<sets, txEvents>> for a chunk, <<sets>> for a
-\*   truncation, <<settle, compaction>> otherwise."
-Canon(k) == CASE k = "chunk" -> <<"finish", "markers", "sets", "txEvents">>
-              [] k = "trunc" -> <<"finish", "sets">>
-              [] OTHER       -> <<"finish", "settle", "compaction">>
+\* In English: "The blocks a chunk of at most BatchMax takes: one, unless
+\* the MultiBlock feature is on."
+\* Literally: "BatchMax if MultiBlock is a feature, else 1."
+ChunkMax == IF "MultiBlock" \in Mut THEN BatchMax ELSE 1
 
-\* In English: "The list a job actually carries: the canonical one, except
-\* for the order mutation."
-\* Literally: "if k is chunk and PostOrderSwapped is a mutation then
-\*   <<txEvents, sets>> else Canon(k)."
-Steps(k) ==
-    CASE k = "chunk" /\ "PostOrderSwapped" \in Mut
-           -> <<"finish", "markers", "txEvents", "sets">>
-      [] k = "chunk" /\ "MarkersLast" \in Mut
-           -> <<"finish", "sets", "txEvents", "markers">>
-      [] k = "chunk" /\ "StepSkipped" \in Mut
-           -> SubSeq(Canon(k), 1, Len(Canon(k)) - 1)
-      [] OTHER -> Canon(k)
+\* In English: "The tail of a chunk's recorded step list for blocks 2..n: each
+\* later block registers its marker delete and then its transaction events
+\* (the live-set apply registers once, at the first staging call)."
+\* Literally: "a sequence of 2(n-1) steps alternating markers, txEvents."
+RecTail(n) == [j \in 1..(2 * (n - 1)) |-> IF j % 2 = 1 THEN "markers"
+                                                         ELSE "txEvents"]
+
+\* In English: "n copies of step x."
+\* Literally: "the sequence of length n whose every element is x."
+Rep(x, n) == [i \in 1..n |-> x]
+
+\* In English: "The recorded post-commit order of a chunk of n blocks [D7]:
+\* OnFinish callbacks first, then in registration order marker(b1), the
+\* live-set apply, events(b1), marker(b2), events(b2) ... A rollover (n = 0)
+\* registers a boundary row and no events."
+\* Literally: "<<finish, markers, sets, txEvents>> followed by RecTail(n); for
+\*   n = 0, <<finish, sets>>."
+Rec(n) == IF n = 0 THEN <<"finish", "sets">>
+          ELSE <<"finish", "markers", "sets", "txEvents">> \o RecTail(n)
+
+\* In English: "The flat order a one-block model would generalise to: every
+\* marker, then the sets, then every event."
+\* Literally: "<<finish>>, n markers, sets, n txEvents."
+Flat(n) == <<"finish">> \o Rep("markers", n) \o <<"sets">>
+           \o Rep("txEvents", n)
+
+\* In English: "The post-commit steps each kind of job must run, in order
+\* [D7]: a chunk of n blocks runs Rec(n); a truncation applies the live set;
+\* a background job settles its fence and queues compaction."
+\* Literally: "CanonN(k, n) is Rec(n) for a chunk, <<finish, sets>> for a
+\*   truncation, <<finish, settle, compaction>> otherwise."
+CanonN(k, n) == CASE k = "chunk" -> Rec(n)
+                  [] k = "trunc" -> <<"finish", "sets">>
+                  [] OTHER       -> <<"finish", "settle", "compaction">>
+
+\* In English: "The canonical list of a one-block chunk or another kind."
+\* Literally: "CanonN(k, 1)."
+Canon(k) == CanonN(k, 1)
+
+\* In English: "The list a job of kind k with n blocks actually carries: the
+\* canonical one, except for the order mutations."
+\* Literally: "for a chunk of at least one block: the swapped, markers-last,
+\*   skipped-step or flat list under its mutation; otherwise CanonN(k, n)."
+StepsN(k, n) ==
+    CASE k = "chunk" /\ n >= 1 /\ "PostOrderSwapped" \in Mut
+           -> <<"finish", "markers", "txEvents", "sets">> \o RecTail(n)
+      [] k = "chunk" /\ n >= 1 /\ "MarkersLast" \in Mut
+           -> <<"finish", "sets">> \o Rep("txEvents", n) \o Rep("markers", n)
+      [] k = "chunk" /\ n >= 1 /\ "StepSkipped" \in Mut
+           -> SubSeq(Rec(n), 1, Len(Rec(n)) - 1)
+      [] k = "chunk" /\ n >= 1 /\ "FlatOrder" \in Mut
+           -> Flat(n)
+      [] OTHER -> CanonN(k, n)
+
+\* In English: "The list a one-block job or a non-chunk job carries."
+\* Literally: "StepsN(k, 1)."
+Steps(k) == StepsN(k, 1)
+
+\* In English: "The number of blocks a job of kind k with block list b
+\* carries: a chunk's length, one for any other kind."
+\* Literally: "Len(b) for a chunk, else 1."
+NBlk(k, b) == IF k = "chunk" THEN Len(b) ELSE 1
+
+\* In English: "The step list and canonical list of a pool job."
+\* Literally: "StepsN and CanonN at the job's kind and block count."
+JobSteps(j) == StepsN(j.kind, NBlk(j.kind, IF j.kind = "chunk" THEN j.blk
+                                              ELSE <<>>))
+JobCanon(j) == CanonN(j.kind, NBlk(j.kind, IF j.kind = "chunk" THEN j.blk
+                                              ELSE <<>>))
+
+\* In English: "How many transaction-event steps the first i steps of list l
+\* contain: the block (1-based) whose events step is the i-th."
+\* Literally: "the number of j up to i with l[j] = txEvents."
+TxIdx(l, i) == Cardinality({j \in 1..i : l[j] = "txEvents"})
 
 \* In English: "The locks a goroutine holds."
 \* Literally: "the set of locks l whose owner is p."
@@ -480,6 +586,9 @@ NeedTurns(p) ==
     CASE ~Machine -> {}
       [] p = "apply" /\ pc[p] = "a_lockW" -> {"w"}
       [] p = "apply" /\ pc[p] = "a_hq" -> {"b"}
+      [] p = "apply" /\ pc[p] = "a_rq" /\ "RolloverNoBoundary" \notin Mut
+           -> {"b"}
+      [] p = "closer" /\ pc[p] = "c_bq" -> {"b"}
       [] p = "apply" /\ pc[p] = "a_hw" -> {"w"}
       [] p = "peer" /\ pc[p] = "p_bq" /\ "NoBoundary" \notin Mut -> {"b"}
       [] p = "peer" /\ pc[p] = "p_lockW" /\ "UndoOutsideTurn" \notin Mut -> {"w"}
@@ -517,10 +626,16 @@ NoteRollbackAct == okExcl' = (okExcl /\ pc["apply"] \notin InFlight)
 \* Literally: "PeerKind is replay and peer is neither idle nor done."
 ReplayBusy == PeerKind = "replay" /\ pc["peer"] \notin {"p_idle", "done"}
 
-\* In English: "Where the rollback goes once it holds its locks: to finish a
-\* pending rollback intent first, or straight to its undo events."
+\* In English: "Where the rollback goes once its preflight accepted it."
 \* Literally: "p_intent if IntentPending, else p_undo."
-AfterLocks == IF IntentPending THEN "p_intent" ELSE "p_undo"
+AfterChk == IF IntentPending THEN "p_intent" ELSE "p_undo"
+
+\* In English: "Where the rollback goes once it holds its locks: to the fork
+\* switch's sealed check (Seal feature), else to finish a pending rollback
+\* intent first, or straight to its undo events."
+\* Literally: "p_sealchk if ForkOn, else AfterChk."
+AfterLocks == IF ForkOn THEN "p_sealchk" ELSE AfterChk
+
 
 \* In English: "The first of the two locks the rollback takes before its
 \* chain truncation: blockInsertMutex, then the writer mutex; reversed under
@@ -600,7 +715,8 @@ Init ==
     /\ setHas = {}
     /\ batch = <<>>
     /\ snap = <<>>
-    /\ cand = 0
+    /\ cand = <<>>
+    /\ ro = "none"
     /\ rbP = [p \in {"peer", "recov"} |-> 0]
     /\ rbTip = <<>>
     /\ undoQ = [p \in {"apply", "peer", "recov"} |-> <<>>]
@@ -719,13 +835,17 @@ ExtDone ==
 \*   and appends the Apply event to lane and evHist, checking blk is in
 \*   setHas; sets applies ms[p] to setHas (or only marks it pending under the
 \*   mutation); okPost checks the step against Canon; the cursor mi[p] rises."
-StepEffect(p, k, blk) ==
-    LET step == Steps(k)[mi[p] + 1] IN
+StepEffect(p, k, blks) ==
+    LET lst  == StepsN(k, NBlk(k, blks))
+        step == lst[mi[p] + 1]
+    IN
     /\ IF step = "txEvents"
        THEN /\ Len(lane) < LaneCap
-            /\ lane' = Append(lane, [k |-> "apply", b |-> blk])
-            /\ evHist' = Append(evHist, [k |-> "apply", b |-> blk])
-            /\ okSets' = (okSets /\ blk \in setHas)
+            /\ lane' = Append(lane, [k |-> "apply",
+                                     b |-> blks[TxIdx(lst, mi[p] + 1)]])
+            /\ evHist' = Append(evHist, [k |-> "apply",
+                                         b |-> blks[TxIdx(lst, mi[p] + 1)]])
+            /\ okSets' = (okSets /\ blks[TxIdx(lst, mi[p] + 1)] \in setHas)
             /\ UNCHANGED <<setHas, ms>>
        ELSE IF step = "sets"
        THEN /\ IF "StepsUnacked" \in Mut
@@ -735,7 +855,7 @@ StepEffect(p, k, blk) ==
                     /\ UNCHANGED ms
             /\ UNCHANGED <<lane, evHist, okSets>>
        ELSE UNCHANGED <<lane, evHist, okSets, setHas, ms>>
-    /\ okPost' = (okPost /\ step = Canon(k)[mi[p] + 1])
+    /\ okPost' = (okPost /\ step = CanonN(k, NBlk(k, blks))[mi[p] + 1])
     /\ mi' = [mi EXCEPT ![p] = mi[p] + 1]
 
 -----------------------------------------------------------------------------
@@ -767,17 +887,20 @@ ApplyGather ==
                    okPost, okPostCom, okSets, okExcl>>
     /\ UNCHANGED turn
 
-\* In English: "Start a chunk with the next gathered block: copy the tip."
+\* In English: "Start a chunk with the next gathered blocks (one, or up to
+\* BatchMax under MultiBlock): copy the tip."
 \* Literally: "apply is idle with a non-empty batch and cur equal to dur;
-\*   snap next is cur, cand next is the batch head, batch next its tail;
-\*   apply goes to a_begin."
+\*   snap next is cur; for some n from 1 to the smaller of ChunkMax and the
+\*   batch length, cand next is the batch's first n blocks and batch next the
+\*   rest; apply goes to a_begin."
 ApplyStart ==
     /\ pc["apply"] = "a_idle"
     /\ batch # <<>>
     /\ cur = dur
     /\ snap' = cur
-    /\ cand' = Head(batch)
-    /\ batch' = Tail(batch)
+    /\ \E n \in 1..Min(ChunkMax, Len(batch)) :
+          /\ cand' = SubSeq(batch, 1, n)
+          /\ batch' = SubSeq(batch, n + 1, Len(batch))
     /\ Goto("apply", "a_begin")
     /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
                    rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane,
@@ -785,6 +908,61 @@ ApplyStart ==
                    closed, okDurable, okMono, okChunk, okPost, okPostCom,
                    okSets, okExcl>>
     /\ UNCHANGED turn
+
+\* In English: "Rollover feature: the epoch rollover's job starts before the
+\* next gathered block (a boundary-crossing batch deferred its remainder):
+\* it copies the tip and has no block. It happens once, when exactly one block
+\* is on the ledger (the epoch boundary sits between block 1 and block 2);
+\* RoTrack marks it live."
+\* Literally: "apply is idle with a non-empty batch, cur equal to dur and of
+\*   length 1, and no rollover yet; snap next is cur, cand next is empty;
+\*   apply goes to a_rq."
+ApplyStartRo ==
+    /\ "Rollover" \in Mut
+    /\ pc["apply"] = "a_idle"
+    /\ ro = "none"
+    /\ batch # <<>>
+    /\ cur = dur /\ Len(cur) = 1
+    /\ snap' = cur
+    /\ cand' = <<>>
+    /\ Goto("apply", "a_rq")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
+                   rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane,
+                   evHist, applyLog, setHas, batch, rbP, rbTip, undoQ, sj,
+                   rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                   okPostCom, okSets, okExcl>>
+    /\ UNCHANGED turn
+
+\* In English: "The rollover is granted the boundary turn
+\* (withRollbackBoundary, state.go 8870-8872: its ticket is the oldest of the
+\* level and the turn is free). Mutation RolloverNoBoundary: it proceeds
+\* without the turn (the code before the rollover held the boundary, F-B1)."
+\* Literally: "apply is at a_rq; TakeT gives apply the boundary turn (or
+\*   nothing under the mutation); apply goes to a_rg."
+ApplyRoGrant ==
+    /\ pc["apply"] = "a_rq"
+    /\ IF "RolloverNoBoundary" \in Mut
+       THEN UNCHANGED <<owner, turn>>
+       ELSE TakeT("apply", "rbm", {})
+    /\ Goto("apply", "a_rg")
+    /\ UNCHANGED <<cur, batch, snap, cand, res>> /\ UNCHANGED ApplyVars
+
+\* In English: "The gate opts.gated (state.go 8870-8882): inside the boundary
+\* the rollover checks that its base is still on the primary chain, and
+\* otherwise is stale (staleRollover): the boundary is left and the batch is
+\* dropped. Mutation RolloverUngated: no check."
+\* Literally: "apply is at a_rg; if snap is a prefix of chain (or under the
+\*   mutation) apply goes to a_begin; otherwise it releases the boundary,
+\*   empties the batch and goes to a_idle."
+ApplyRoGate ==
+    /\ pc["apply"] = "a_rg"
+    /\ IF "RolloverUngated" \in Mut \/ IsPrefix(snap, chain)
+       THEN /\ Goto("apply", "a_begin")
+            /\ UNCHANGED <<owner, batch, turn>>
+       ELSE /\ ReleaseT({"rbm"} \cap Holds("apply"))
+            /\ batch' = <<>>
+            /\ Goto("apply", "a_idle")
+    /\ UNCHANGED <<cur, snap, cand, res>> /\ UNCHANGED ApplyVars
 
 \* In English: "Begin the durable transition (fence.Begin, state.go 15219):
 \* the generation fence's write side is taken and dropped at once, which
@@ -813,11 +991,11 @@ ApplyLockW ==
 \*   release tem, empty the batch and go to a_idle."
 ApplyCheck ==
     /\ pc["apply"] = "a_check"
-    /\ IF cur = snap /\ dur = snap /\ cand \in Range(chain)
+    /\ IF cur = snap /\ dur = snap /\ Range(cand) \subseteq Range(chain)
        THEN /\ Goto("apply", IF "PublishBeforeCommit" \in Mut
                              THEN "a_prepub" ELSE "a_submit")
             /\ UNCHANGED <<owner, batch, turn>>
-       ELSE /\ ReleaseT({"tem"})
+       ELSE /\ ReleaseT({"tem", "rbm"} \cap Holds("apply"))
             /\ batch' = <<>>
             /\ Goto("apply", "a_idle")
     /\ UNCHANGED <<cur, snap, cand, res>> /\ UNCHANGED ApplyVars
@@ -830,7 +1008,7 @@ ApplyCheck ==
 ApplyPrePub ==
     /\ pc["apply"] = "a_prepub"
     /\ Free("ls") /\ rlocks = {}
-    /\ LET t == Append(snap, cand) IN
+    /\ LET t == snap \o cand IN
        /\ cur' = t
        /\ gen' = gen + 1
        /\ csnap' = gen + 1
@@ -838,7 +1016,7 @@ ApplyPrePub ==
        /\ pubSet' = pubSet \cup {t}
        /\ okDurable' = (okDurable /\ t = dur)
        /\ okMono' = (okMono /\ Len(t) >= Len(tsnap.tip))
-    /\ okChunk' = (okChunk /\ cand \in Range(applyLog))
+    /\ okChunk' = (okChunk /\ Range(cand) \subseteq Range(applyLog))
     /\ Goto("apply", "a_submit")
     /\ UNCHANGED <<chain, nextId, dur, owner, rlocks, queue, res, out, wjob,
                    wi, wcom, wset, open, lane, evHist, applyLog, setHas, batch,
@@ -862,8 +1040,10 @@ ApplySubmit ==
                ELSE UNCHANGED owner
             /\ IF "EventsBeforeCommit" \in Mut
                THEN /\ Len(lane) < LaneCap
-                    /\ lane' = Append(lane, [k |-> "apply", b |-> cand])
-                    /\ evHist' = Append(evHist, [k |-> "apply", b |-> cand])
+                    /\ cand # <<>>
+                    /\ lane' = Append(lane, [k |-> "apply", b |-> Head(cand)])
+                    /\ evHist' = Append(evHist,
+                                        [k |-> "apply", b |-> Head(cand)])
                ELSE UNCHANGED <<lane, evHist>>
        ELSE UNCHANGED <<turn, owner, lane, evHist>>
     /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet,
@@ -884,7 +1064,8 @@ ApplyResult ==
     /\ res["apply"] # "none"
     /\ res' = [res EXCEPT !["apply"] = "none"]
     /\ IF res["apply"] = "stale"
-       THEN /\ ReleaseT({"tem"}) /\ batch' = <<>> /\ Goto("apply", "a_idle")
+       THEN /\ ReleaseT({"tem", "rbm"} \cap Holds("apply"))
+            /\ batch' = <<>> /\ Goto("apply", "a_idle")
        ELSE /\ IF Machine
                THEN /\ Goto("apply", "a_step")
                     /\ mi' = [mi EXCEPT !["apply"] = 0]
@@ -907,8 +1088,8 @@ ApplyResult ==
 \*   apply; okChunk next requires cand in applyLog; apply goes to a_pub2."
 ApplyPub1 ==
     /\ pc["apply"] = "a_pub1"
-    /\ Pub1("apply", Append(snap, cand), "apply")
-    /\ okChunk' = (okChunk /\ cand \in Range(applyLog))
+    /\ Pub1("apply", snap \o cand, "apply")
+    /\ okChunk' = (okChunk /\ Range(cand) \subseteq Range(applyLog))
     /\ Goto("apply", "a_pub2")
     /\ UNCHANGED <<chain, nextId, dur, tsnap, pubSet, rlocks, queue, res, out,
                    wjob, wi, wcom, wset, open, lane, evHist, applyLog, setHas,
@@ -992,9 +1173,9 @@ ApplyHealGrantW ==
 ApplyStep ==
     /\ Machine
     /\ pc["apply"] = "a_step"
-    /\ mi["apply"] < Len(Steps("chunk"))
+    /\ mi["apply"] < Len(StepsN("chunk", Len(cand)))
     /\ StepEffect("apply", "chunk", cand)
-    /\ IF mi["apply"] + 1 = Len(Steps("chunk"))
+    /\ IF mi["apply"] + 1 = Len(StepsN("chunk", Len(cand)))
        THEN /\ Goto("apply", IF "LeaveBeforeSteps" \in Mut
                              THEN "a_pub1" ELSE "a_leave")
             /\ IF write = "apply" THEN stage' = "stepped"
@@ -1110,7 +1291,8 @@ Apply == ~ReplayBusy /\
           \/ ApplyPrePub \/ ApplySubmit \/ ApplyResult \/ ApplyPub1
           \/ ApplyPub2 \/ ApplyHeal \/ ApplyHealTrunc \/ ApplyHealUndo
           \/ ApplyHeal1 \/ ApplyDone
-          \/ ApplyHealGrantB \/ ApplyHealGrantW \/ ApplyHealSkip \/ ApplyStep \/ ApplyLeave \/ TurnReq("apply"))
+          \/ ApplyHealGrantB \/ ApplyHealGrantW \/ ApplyHealSkip \/ ApplyStep \/ ApplyLeave \/ TurnReq("apply")
+          \/ ApplyStartRo \/ ApplyRoGrant \/ ApplyRoGate)
 
 -----------------------------------------------------------------------------
 (* The peer-driven rollback [D4] *)
@@ -1261,6 +1443,24 @@ PeerLockW ==
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, okExcl>>
     /\ UNCHANGED PeerVars
 
+\* In English: "The fork switch's preflight (fork_candidate.go 98-106): inside
+\* the boundary, with the write turn held, it refuses when the ledger is
+\* sealed. A refusal happens before any chain truncation: it gives back every
+\* turn and lock and ends the rollback."
+\* Literally: "peer is at p_sealchk; if Sealed, peer releases everything it
+\*   holds, clears its undo queue and goes to done; otherwise it goes to
+\*   AfterChk."
+PeerSealCheck ==
+    /\ pc["peer"] = "p_sealchk"
+    /\ IF Sealed
+       THEN /\ ReleaseT(Holds("peer"))
+            /\ undoQ' = [undoQ EXCEPT !["peer"] = <<>>]
+            /\ Goto("peer", "done")
+       ELSE /\ Goto("peer", AfterChk)
+            /\ UNCHANGED <<owner, undoQ, turn>>
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, okExcl>>
+    /\ UNCHANGED PeerVars
+
 \* In English: "The preflight finishes a pending rollback intent first
 \* (recoverRollbackIntentLocked, rollback_intent.go 475-552), which runs a
 \* ledger rollback of its own: it waits for ls and the fence's write side
@@ -1372,7 +1572,7 @@ PeerStep ==
     /\ Machine
     /\ pc["peer"] = "p_step"
     /\ mi["peer"] < Len(Steps("trunc"))
-    /\ StepEffect("peer", "trunc", 0)
+    /\ StepEffect("peer", "trunc", <<>>)
     /\ IF mi["peer"] + 1 = Len(Steps("trunc"))
        THEN Goto("peer", "p_pub1") ELSE UNCHANGED pc
     /\ UNCHANGED <<waitq, stage, owner, chain, cur, queue, res, rbP, rbTip,
@@ -1414,7 +1614,7 @@ Peer == PeerStart \/ PeerBegin \/ PeerGather \/ PeerLockF \/ PeerLockW
         \/ PeerIntent \/ PeerUndo \/ PeerRead
         \/ PeerLockW2 \/ PeerSub \/ PeerResult \/ PeerPub1 \/ PeerPub2
         \/ PeerStartM \/ PeerGrantB \/ PeerAbandon \/ PeerStep
-        \/ TurnReq("peer")
+        \/ PeerSealCheck \/ TurnReq("peer")
 
 -----------------------------------------------------------------------------
 (* The applied-state rollback [D5]: the mutex is held throughout. *)
@@ -1602,7 +1802,7 @@ RecovStep ==
     /\ Machine
     /\ pc["recov"] = "q_step"
     /\ mi["recov"] < Len(Steps("trunc"))
-    /\ StepEffect("recov", "trunc", 0)
+    /\ StepEffect("recov", "trunc", <<>>)
     /\ IF mi["recov"] + 1 = Len(Steps("trunc"))
        THEN /\ Goto("recov", "q_undo")
             /\ IF write = "recov" THEN stage' = "stepped"
@@ -1787,7 +1987,9 @@ WorkVars == <<chain, nextId, cur, gen, csnap, tsnap, pubSet, rlocks, batch,
 \* GetTip check and the prev-hash check)?"
 \* Literally: "dur is the job's base, and the base extended by its block is
 \*   a prefix of chain."
-ChunkValid(j) == dur = j.base /\ IsPrefix(Append(j.base, j.blk), chain)
+ChunkValid(j) ==
+    /\ dur = j.base
+    /\ (j.blk = <<>> \/ IsPrefix(j.base \o j.blk, chain))
 
 \* In English: "An idle worker takes the next job from the queue."
 \* Literally: "w is idle and the queue is not empty; w's job next is the
@@ -1856,20 +2058,21 @@ WorkCommit(w) ==
               /\ Goto(w, "w_idle")
               /\ UNCHANGED <<dur, out, wcom, wset, applyLog, ms>>
          [] j.kind = "chunk" ->
-              /\ dur' = Append(dur, j.blk)
-              /\ applyLog' = Append(applyLog, j.blk)
+              /\ dur' = dur \o j.blk
+              /\ applyLog' = applyLog \o j.blk
               /\ IF Machine
                  THEN /\ ms' = [ms EXCEPT ![j.own] =
-                                   [add |-> {j.blk}, del |-> {}, pend |-> FALSE]]
+                                   [add |-> Range(j.blk), del |-> {},
+                                    pend |-> FALSE]]
                       /\ UNCHANGED wset
                  ELSE /\ wset' = [wset EXCEPT ![w] =
-                                     [add |-> {j.blk}, del |-> {}]]
+                                     [add |-> Range(j.blk), del |-> {}]]
                       /\ UNCHANGED ms
               /\ open' = open \ {j.own}
               /\ wcom' = [wcom EXCEPT ![w] = TRUE]
               /\ res' = IF "PostAfterRelease" \in Mut
                         THEN [res EXCEPT ![j.own] = "ok"] ELSE res
-              /\ Goto(w, IF Machine \/ wi[w] = Len(Steps(j.kind)) THEN "w_res"
+              /\ Goto(w, IF Machine \/ wi[w] = Len(JobSteps(j)) THEN "w_res"
                          ELSE "w_post")
               /\ UNCHANGED wjob /\ UNCHANGED out
          [] j.kind = "trunc" ->
@@ -1919,20 +2122,25 @@ WorkCommit(w) ==
 WorkPost(w) ==
     /\ pc[w] = "w_post"
     /\ LET j    == wjob[w]
-           step == Steps(j.kind)[wi[w] + 1]
-           last == wi[w] + 1 = Len(Steps(j.kind))
+           step == JobSteps(j)[wi[w] + 1]
+           last == wi[w] + 1 = Len(JobSteps(j))
        IN
        /\ IF step = "txEvents"
           THEN /\ Len(lane) < LaneCap
-               /\ lane' = Append(lane, [k |-> "apply", b |-> j.blk])
-               /\ evHist' = Append(evHist, [k |-> "apply", b |-> j.blk])
-               /\ okSets' = (okSets /\ j.blk \in setHas)
+               /\ lane' = Append(lane, [k |-> "apply",
+                                       b |-> j.blk[TxIdx(JobSteps(j),
+                                                         wi[w] + 1)]])
+               /\ evHist' = Append(evHist, [k |-> "apply",
+                                           b |-> j.blk[TxIdx(JobSteps(j),
+                                                             wi[w] + 1)]])
+               /\ okSets' = (okSets /\ j.blk[TxIdx(JobSteps(j), wi[w] + 1)]
+                                        \in setHas)
                /\ UNCHANGED setHas
           ELSE /\ setHas' = IF step = "sets"
                              THEN (setHas \ wset[w].del) \cup wset[w].add
                              ELSE setHas
                /\ UNCHANGED <<lane, evHist, okSets>>
-       /\ okPost' = (okPost /\ step = Canon(j.kind)[wi[w] + 1])
+       /\ okPost' = (okPost /\ step = JobCanon(j)[wi[w] + 1])
        /\ okPostCom' = (okPostCom /\ wcom[w])
        /\ wi' = [wi EXCEPT ![w] = wi[w] + 1]
        /\ Goto(w, IF ~last THEN "w_post"
@@ -2128,12 +2336,56 @@ SubscriberDone ==
 \* Literally: "closer is idle and WritersDone holds; closed next is TRUE;
 \*   closer goes to c_wait."
 CloseShut ==
-    /\ pc["closer"] = "c_idle"
+    /\ pc["closer"] = IF SealOn THEN "c_sealed" ELSE "c_idle"
     /\ WritersDone
     /\ closed' = TRUE
     /\ Goto("closer", "c_wait")
     /\ UNCHANGED <<lane, rlocks, rres, rcg>> /\ UNCHANGED OtherVars
     /\ UNCHANGED turn
+
+\* In English: "OtherVars without the lock owner, for the sealing steps that
+\* take or give back the boundary turn."
+\* Literally: "OtherVars minus owner."
+SealVars == <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, queue, res,
+              out, wjob, wi, wcom, wset, open, evHist, applyLog, setHas, batch,
+              snap, cand, rbP, rbTip, undoQ, sj, okDurable, okMono, okChunk,
+              okPost, okPostCom, okSets, okExcl>>
+
+\* In English: "Seal feature: Close starts (markClosed, state.go 4508-4512) by
+\* asking for the boundary turn, in step with the rollbacks. Mutation
+\* SealNoBoundary: it stores the flag without the turn."
+\* Literally: "closer is idle; it goes to c_bq, or to c_sealed under the
+\*   mutation."
+CloseSealReq ==
+    /\ SealOn
+    /\ pc["closer"] = "c_idle"
+    /\ Goto("closer", IF "SealNoBoundary" \in Mut THEN "c_sealed" ELSE "c_bq")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
+    /\ UNCHANGED turn
+
+\* In English: "The closer is granted the boundary turn; the flag is stored
+\* while it holds it (Lock, Store, Unlock)."
+\* Literally: "closer is at c_bq; TakeT gives it the boundary turn; it goes to
+\*   c_held, where Sealed is true."
+CloseSealGrant ==
+    /\ pc["closer"] = "c_bq"
+    /\ TakeT("closer", "rbm", {})
+    /\ Goto("closer", "c_held")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED SealVars
+
+\* In English: "markClosed returns: the boundary turn is left."
+\* Literally: "closer is at c_held; it releases the boundary turn and goes to
+\*   c_sealed."
+CloseSealRel ==
+    /\ pc["closer"] = "c_held"
+    /\ ReleaseT({"rbm"})
+    /\ Goto("closer", "c_sealed")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED SealVars
+
+\* In English: "Any sealing step of Close."
+\* Literally: "the disjunction of its actions and its ticket request."
+CloseSeal == CloseSealReq \/ CloseSealGrant \/ CloseSealRel
+             \/ TurnReq("closer")
 
 \* In English: "Close returns once every worker has exited."
 \* Literally: "closer is at c_wait and every worker is done; closer goes to
@@ -2174,18 +2426,35 @@ Terminated ==
     /\ \A p \in Procs \ Readers : pc[p] = "done" \/ (p = "hdr" /\ pc[p] = "h_failed")
     /\ \A r \in Readers : pc[r] = "rd_idle"
 
-\* In English: "Some goroutine takes a step, or everything has ended and
-\*   the state stutters."
-\* Literally: "the disjunction of every action, and Terminated with vars
-\*   unchanged."
-Next ==
+\* In English: "Some goroutine takes a step."
+\* Literally: "the disjunction of every action of every goroutine."
+Core ==
     \/ ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU \/ ExtDone \/ Apply \/ Peer
     \/ Recov \/ Hdr
     \/ \E s \in Submitters : Sub(s)
     \/ \E w \in Workers : Work(w)
     \/ \E r \in Readers : ReadStart(r) \/ ReadEnd(r)
     \/ SubscriberTake \/ SubscriberDone \/ CloseShut \/ CloseJoin
+    \/ CloseSeal
     \/ AsyncSets
+
+\* In English: "The rollover's state follows the apply goroutine's step, so no
+\* action needs to mention it: it becomes live when the apply goroutine
+\* starts the rollover (label a_rq), and done when the apply goroutine is idle
+\* or done again; otherwise it keeps its value."
+\* Literally: "ro next is live if apply next is at a_rq; done if apply next
+\*   is at a_idle or done and ro is live; else ro."
+RoTrack ==
+    ro' = CASE pc'["apply"] = "a_rq" -> "live"
+            [] pc'["apply"] \in {"a_idle", "done"} /\ ro = "live" -> "done"
+            [] OTHER -> ro
+
+\* In English: "Some goroutine takes a step, or everything has ended and
+\*   the state stutters."
+\* Literally: "the disjunction of every action, and Terminated with vars
+\*   unchanged."
+Next ==
+    \/ (Core /\ RoTrack)
     \/ (Terminated /\ UNCHANGED vars)
 
 \* In English: "Start in Init; every step is a Next step or changes
@@ -2196,15 +2465,17 @@ Spec == Init /\ [][Next]_vars
 \* In English: "Every goroutine but the readers keeps taking an enabled
 \* step (weak fairness); readers are not required to run."
 \* Literally: "Spec, and weak fairness for the chain, apply, peer, recov,
-\*   each submitter, each worker, the subscriber and Close."
-FairSpec == Spec /\ WF_vars(ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU
-                           \/ ExtDone)
-            /\ WF_vars(Hdr) /\ WF_vars(Apply)
-            /\ WF_vars(Peer) /\ WF_vars(Recov)
-            /\ \A s \in Submitters : WF_vars(Sub(s))
-            /\ \A w \in Workers : WF_vars(Work(w))
-            /\ WF_vars(SubscriberTake \/ SubscriberDone)
-            /\ WF_vars(CloseShut \/ CloseJoin)
+\*   each submitter, each worker, the subscriber and Close." Each fair action is
+\*   conjoined with RoTrack so that its next-state relation assigns every
+\*   variable (the rollover's state is set only there).
+FairSpec == Spec /\ WF_vars((ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU
+                           \/ ExtDone) /\ RoTrack)
+            /\ WF_vars(Hdr /\ RoTrack) /\ WF_vars(Apply /\ RoTrack)
+            /\ WF_vars(Peer /\ RoTrack) /\ WF_vars(Recov /\ RoTrack)
+            /\ \A s \in Submitters : WF_vars(Sub(s) /\ RoTrack)
+            /\ \A w \in Workers : WF_vars(Work(w) /\ RoTrack)
+            /\ WF_vars((SubscriberTake \/ SubscriberDone) /\ RoTrack)
+            /\ WF_vars((CloseShut \/ CloseJoin \/ CloseSeal) /\ RoTrack)
 
 -----------------------------------------------------------------------------
 (* Properties *)
@@ -2222,6 +2493,7 @@ Perms == Permutations(Submitters) \cup Permutations(Workers)
 \*   of Procs; the lane's length is at most LaneCap."
 TypeOK ==
     /\ \A l \in Locks : owner[l] \in Procs \cup {"none"}
+    /\ ro \in {"none", "live", "done"}
     /\ open \subseteq Procs
     /\ Len(lane) <= LaneCap
     /\ stage \in {"none", "entered", "committing", "stepping", "stepped"}
@@ -2321,7 +2593,7 @@ Wants(p) ==
                     "x_lockW"} -> "tem"
       [] pc[p] = "a_idle" /\ (cur # dur \/ ~IsPrefix(dur, chain)) -> "tem"
       [] pc[p] = "q_sub" /\ "NoReentry" \in Mut              -> "tem"
-      [] pc[p] \in {"a_hq", "p_bq", "q_bq"}                    -> "rbm"
+      [] pc[p] \in {"a_hq", "p_bq", "q_bq", "a_rq", "c_bq"}   -> "rbm"
       [] pc[p] = "a_hw"                                        -> "tem"
       [] pc[p] \in {"a_wait", "p_wait", "q_wait", "s_wait"}    -> "db"
       [] pc[p] \in {"a_pub1", "a_prepub", "a_heal1", "p_pub1",
@@ -2356,9 +2628,10 @@ BlockedOnLane(p) ==
        \/ pc[p] = "q_undo" /\ undoQ["recov"] # <<>>
        \/ pc[p] = "a_healU" /\ undoQ["apply"] # <<>>
        \/ p \in Workers /\ pc[p] = "w_post"
-          /\ Steps(wjob[p].kind)[wi[p] + 1] = "txEvents"
-       \/ p = "apply" /\ pc[p] = "a_step" /\ mi[p] < Len(Steps("chunk"))
-          /\ Steps("chunk")[mi[p] + 1] = "txEvents"
+          /\ JobSteps(wjob[p])[wi[p] + 1] = "txEvents"
+       \/ p = "apply" /\ pc[p] = "a_step"
+          /\ mi[p] < Len(StepsN("chunk", Len(cand)))
+          /\ StepsN("chunk", Len(cand))[mi[p] + 1] = "txEvents"
 \* In English: "No goroutine blocks on a full ordered lane while it, or the
 \*   submitter waiting for its job, holds a lock."
 \* Literally: "for every goroutine p blocked on the lane: p holds no lock
@@ -2401,9 +2674,9 @@ ReentryKeepsLock ==
 \*   the canonical list."
 StepsComplete ==
     /\ \A w \in Workers :
-          (pc[w] = "w_res" /\ ~Machine) => wi[w] = Len(Canon(wjob[w].kind))
+          (pc[w] = "w_res" /\ ~Machine) => wi[w] = Len(JobCanon(wjob[w]))
     /\ Machine =>
-         /\ (pc["apply"] = "a_leave" => mi["apply"] = Len(Canon("chunk")))
+         /\ (pc["apply"] = "a_leave" => mi["apply"] = Len(Rec(Len(cand))))
          /\ (pc["recov"] \in {"q_undo", "q_pub1", "q_pub2"}
                => mi["recov"] = Len(Canon("trunc")))
          /\ (pc["peer"] \in {"p_pub1", "p_pub2"}
@@ -2509,7 +2782,8 @@ WriteMatchesProgram ==
         /\ (pc["apply"] \in {"a_check", "a_submit", "a_wait", "a_step",
                               "a_leave", "a_heal", "a_healU", "a_heal1"}
               => write = "apply")
-        /\ (write = "peer" <=> pc["peer"] \in {"p_intent", "p_undo"})
+        /\ (write = "peer" <=> pc["peer"] \in {"p_sealchk", "p_intent",
+                                              "p_undo"})
         /\ (write = "recov" <=>
                pc["recov"] \in {"q_view", "q_fence", "q_sub", "q_wait",
                                 "q_step", "q_undo", "q_pub1", "q_pub2"})
@@ -2523,9 +2797,12 @@ BoundaryMatchesProgram ==
     Machine =>
         /\ (boundary = "peer" <=> pc["peer"] \notin {"p_idle", "p_bq", "done"})
         /\ (boundary = "recov" <=> pc["recov"] \notin {"q_idle", "q_bq", "done"})
+        /\ (boundary = "closer" <=> pc["closer"] = "c_held")
         /\ (boundary = "apply" =>
                pc["apply"] \in {"a_hw", "a_heal", "a_healU", "a_heal1",
-                                "a_pub2"})
+                                "a_pub2"}
+                               \cup (IF ro = "live" THEN RoFlight ELSE {}))
+        /\ (ro = "live" /\ pc["apply"] \in RoFlight => boundary = "apply")
         /\ (pc["apply"] \in {"a_hw", "a_heal", "a_healU", "a_heal1"}
               => boundary = "apply")
 
@@ -2537,6 +2814,67 @@ BoundaryMatchesProgram ==
 \* Begin or Publish step."
 RefuseKeepsOut ==
     [][(pc["hdr"] = "h_pin" /\ pc'["hdr"] = "h_inner") => ~WriterWaiting]_vars
+
+\* In English: "Rollover feature: no rollback is inside its boundary section
+\* while a rollover is between its admission and its publication (a rollback
+\* either precedes the admission or follows the publication, state.go
+\* 8869-8872). Go check: check.Pre in the boundary grant that the grant is
+\* free, and check.Held(boundary) in the rollover's transaction and
+\* publication."
+\* Literally: "if the rollover is live and the apply goroutine is in
+\*   RoFlight, the peer is before its boundary grant or done, and so is
+\*   reconciliation."
+RolloverExcludesRollback ==
+    Machine =>
+        (ro = "live" /\ pc["apply"] \in RoFlight =>
+            /\ pc["peer"] \in {"p_idle", "p_bq", "done"}
+            /\ pc["recov"] \in {"q_idle", "q_bq", "done"})
+
+\* In English: "Rollover feature: a committed rollover's base is on the
+\* primary chain (the boundary row sits on durable blocks that the chain
+\* still has). Go check: check.Pre in the rollover's post-commit step that
+\* the base point is on chain (the gate's predicate); the runner's
+\* BoundaryOnDurable is the same property in the rollback spec."
+\* Literally: "if the rollover is live and past its commit, snap is a prefix
+\*   of chain."
+RolloverOnChain ==
+    Machine =>
+        (ro = "live" /\ pc["apply"] \in {"a_step", "a_leave", "a_pub1",
+                                          "a_pub2"}
+           => IsPrefix(snap, chain))
+
+\* In English: "Seal feature: no fork switch is inside its rollback (past its
+\* preflight, up to the end of its ledger half) while the ledger is sealed.
+\* The preflight reads the flag under the boundary and the seal needs the
+\* boundary, so a switch is refused whole or runs whole: it is never split
+\* into a rollback with no install by the seal. Go check: check.Held(boundary)
+\* in markClosed's store, and check.Pre(!sealed) at the first chain
+\* truncation of a fork switch."
+\* Literally: "when ForkOn and the ledger is sealed, peer is not at
+\*   p_intent, p_undo, p_read, p_lockW2, p_sub, p_wait, p_step, p_pub1,
+\*   p_pub2."
+SealExcludesSwitch ==
+    ForkOn =>
+        (Sealed => pc["peer"] \notin {"p_intent", "p_undo", "p_read",
+                                      "p_lockW2", "p_sub", "p_wait",
+                                      "p_step", "p_pub1", "p_pub2"})
+
+\* In English: "Probe, not a rule (a Bug config): the fork switch's preflight
+\* never refuses. It fails when a switch reaches its check with the ledger
+\* sealed, which shows SealExcludesSwitch is not vacuous."
+\* Literally: "peer is not at p_sealchk while Sealed."
+SealNeverRefuses == ~(pc["peer"] = "p_sealchk" /\ Sealed)
+
+\* In English: "Probe, not a rule (a Bug config): no rollover reaches its
+\* publication. It fails when one does, which shows RolloverExcludesRollback
+\* and RolloverOnChain are not vacuous."
+\* Literally: "no state has a live rollover at a_pub2."
+RolloverNeverPublishes == ~(ro = "live" /\ pc["apply"] = "a_pub2")
+
+\* In English: "Probe, not a rule (a Bug config): no chunk runs its steps with
+\* two blocks. It fails when one does."
+\* Literally: "apply is not at a_step with two blocks."
+BatchNeverTwoBlocks == ~(pc["apply"] = "a_step" /\ Len(cand) = 2)
 
 \* In English: "Probe, not a rule (a Bug config): the iterator rollback runs
 \* although the ledger needs no rollback (a stale decision: a rollback holding

@@ -651,11 +651,9 @@ the property.
 
 ### Not reached, contradictions and gaps
 
-- Not reached (the budget ran out, see "Follow-up work"): the rollover under
-  the boundary (`RolloverExcludesRollback`, `MachineRolloverNoBoundaryBug`), the
-  seal (`SealPermanent`, `SealExcludesSwitch`, `MachineSealNoBoundaryBug`) and a
-  multi-block chunk with the recorded step order (`MachineFlatOrderBug`;
-  `BatchMax = 2` is the gather size, a chunk is still one block).
+- Reached since (see "The rollover, the seal and the multi-block chunk"): the
+  rollover under the boundary, the seal and a multi-block chunk with the
+  recorded step order. `SealPermanent` is not modelled (see there).
   `MachineDbFirst` is answered in `TruncateCallbacks.tla` (below), not in
   `LedgerWrite.tla`.
 - Contradicts the design's table: `ApplyInCommitOrder` cannot detect the early
@@ -792,13 +790,221 @@ the bound, the metadata/blob split, panics in callbacks, the orphan counter
 
 ### Follow-up work
 
-Not done: the rollover under the boundary (`RolloverExcludesRollback`,
-`MachineRolloverNoBoundaryBug`), the seal (`SealExcludesSwitch`,
-`MachineSealNoBoundaryBug`) and `BatchMax = 2` with the recorded step order
-(`MachineFlatOrderBug`). Each needs new processes in `LedgerWrite.tla` (a
-rollover job holding the boundary, a fork switch with a sealed phase, a
-multi-block chunk's step list); the rollback spec's `RolloverExcludesRollback`
-work (`RollbackRunnerMachineRollover*`) is the sibling check for the runner.
+Done in the next section: the rollover under the boundary, the seal and
+`BatchMax = 2` with the recorded step order. The rollback spec's
+`RollbackRunnerMachineRollover*` configs are the sibling check for the runner.
+
+## The rollover, the seal and the multi-block chunk
+
+Code `9963ede29`, the line numbers below are that commit's (`ad26505b0` differs
+in `ledger/state.go` in comments only, one line earlier; the worktree has since
+moved to `3706e478b`, which was not re-read). Three
+features of `Plan = "machine"`, switched on in `Mut` (they are not mutations;
+the module header says so): `Rollover`, `Seal`, `MultiBlock`. All runs
+`-workers 12`, TLC 2.19, symmetry over `Workers` and `Submitters`, no other TLC
+running, no heavy-run on this host.
+
+### The rollover (`Rollover`)
+
+`state.go` 8869-8896: `withRollbackBoundary` (takes `rollbackMutex`), then the
+gate `opts.gated` (8870-8882: `primaryChainContainsPoint(boundaryPoint)`, else
+`errStaleChainIterator`), `submitBlockApplyDBTxn(snapshotTip, boundaryPoint,
+rolloverTxn)` (which takes the write turn, runs the tip check and commits a
+boundary row), then `publishEpochRollover`, all inside the boundary. Modelled
+as the apply goroutine's chunk with no block (`cand = <<>>`):
+
+| Label | Action | Code |
+| --- | --- | --- |
+| `a_rq` (`ApplyStartRo`) | the rollover starts: copies the tip; once per run, when exactly one block is on the ledger (so the epoch boundary sits between block 1 and block 2) | `state.go` 8780-8866 (the pass after a boundary-crossing batch) |
+| `a_rq` -> `a_rg` (`ApplyRoGrant`) | the boundary turn is granted in request order | `withRollbackBoundary`, 8870 |
+| `a_rg` (`ApplyRoGate`) | `IsPrefix(snap, chain)`, else stale: leave the boundary, drop the batch | `opts.gated`, 8870-8882 |
+| `a_begin` ... `a_pub2` | the chunk path with an empty block list: `Begin`, write turn, tip check, commit, the steps `finish`, `sets`, leave, publish | `submitBlockApplyDBTxn`, `publishEpochRollover` |
+| `a_pub2` | the boundary is left with the last publish | end of the closure, 8896 |
+
+The chunk's commit does not look at the chain (`ChunkValid` accepts an empty
+block list on a durable base): the rollover's transaction checks the durable
+tip, and the chain check is the gate's. `ro` (`none`, `live`, `done`) is a
+variable that follows the apply goroutine's label (`RoTrack`, one conjunct of
+`Next`), so no other action mentions it; the sealed flag is likewise read off
+the closer's step.
+
+| Property | Meaning | Mutation (config) | Go runtime check (R1-R5) |
+| --- | --- | --- | --- |
+| `RolloverExcludesRollback` | from admission to publication no rollback (peer or reconciliation) is inside its boundary section | `RolloverNoBoundary` (`MachineRolloverNoBoundaryBug`) | `check.Pre` in the boundary grant (the turn is free); `check.Held` on the boundary view in the rollover closure's transaction and in `publishEpochRollover` |
+| `RolloverOnChain` | a committed rollover's base is a prefix of the primary chain | `RolloverUngated` (`MachineRolloverUngatedBug`); `RolloverNoBoundary` (`MachineRolloverNoBoundaryOnChainBug`) | `check.Pre` after the rollover's commit: the base point is on the chain (the gate's predicate, debug builds only: it reads the chain) |
+| `BoundaryMatchesProgram` (extended) | the boundary is held at exactly the rollover's steps `a_rg` .. `a_pub2` | `RolloverNoBoundary` (`MachineRolloverNoBoundaryProgramBug`) | as `RolloverExcludesRollback` |
+
+`MachineRolloverUngatedBug` is a surprise against my first guess. I expected the
+write turn's tip check to make the gate redundant here (so the ungated variant
+would pass, as a control). TLC found a trace: a chain-sync truncation reads the
+tip before a chunk has published (the kept defect `MachinePeerTruncateBug`, F-W4),
+so its ledger half does nothing; the chunk then commits and publishes block 1
+(F-W1) on a chain that no longer holds it, which makes `current = durable =
+snapshot`; the tip check passes and the ungated rollover commits its boundary on
+a base that is not on the chain. With the gate it is stale. So the gate (8870) is
+live code protecting against the two kept defects, and it must stay when they are
+fixed only if the stale publish is still possible.
+
+### The seal (`Seal`)
+
+`markClosed` (`state.go` 4508-4512) is the first thing `Close` does (3500): it
+takes `rollbackMutex`, stores `closed`, releases. The fork switch
+(`fork_candidate.go` 98-130) runs `rollbackChainAndStateDeferredIf` with a
+preflight that reads `closed` (104) inside the boundary and the write turn,
+before any chain truncation, and installs the suffix afterwards.
+
+Modelled: the closer's `c_idle` -> `c_bq` (`CloseSealReq`, ticket for the
+boundary) -> `c_held` (`CloseSealGrant`, the flag is stored while the turn is
+held; `Sealed` is true from here on) -> `c_sealed` (`CloseSealRel`), then the
+existing `CloseShut`. The chain-sync rollback (`PeerKind = "peer"`) gets a step
+`p_sealchk` (`PeerSealCheck`) right after the write turn: sealed means release
+everything and end, with the chain untouched.
+
+| Property | Meaning | Mutation (config) | Go runtime check (R1-R5) |
+| --- | --- | --- | --- |
+| `SealExcludesSwitch` | no fork switch is past its preflight (inside its rollback) while the ledger is sealed: it is refused whole or runs whole, and the seal never lands inside it | `SealNoBoundary` (`MachineSealNoBoundaryBug`: the flag is stored without the turn) | `check.Held(boundary)` in `markClosed`'s store; a debug `check.Pre(!closed)` at the first chain truncation of a fork switch (the preflight itself is the check) |
+| `BoundaryMatchesProgram` (extended) | the closer holds the boundary exactly at `c_held` | none of its own (`SealNoBoundary` skips `c_held`) | as above |
+| `WriteMatchesProgram` (extended) | the peer holds the write turn at `p_sealchk` too | none (a mutation would need a second variant of the peer) | `check.Held` on the turn view in the preflight |
+
+The probe `MachineSealProbeBug` (`SealNeverRefuses`) shows the refusal path is
+reachable, so `SealExcludesSwitch` is not vacuous in `MachineSeal`.
+
+What the model does not show, and what the dispatch's wording ("never split into
+a rollback with no install") reaches for: the install is outside the boundary.
+`installForkCandidate` (`fork_candidate.go` 122) runs after
+`rollbackChainAndStateDeferredIf` returned, so the boundary is already free, and
+it does not read `closed`. The seal therefore cannot refuse an install, and the
+only way `Close` can split a switch is the teardown that follows `markClosed`
+(cancelling `ls.lifecycleContext()`, which `blockfetch.Install` receives). I read
+that from the code; the model does not have the install or the context. The
+code's comment on `markClosed` ("a fork switch is never split by Close into a
+rollback with no install") is true of the flag, not of the context. See "Not
+reached".
+
+`SealPermanent` (the design's list: sealed never goes back) is not a property
+here: in this model sealed is a function of the closer's step, which never goes
+back, so the property would hold by construction and have no mutation.
+
+### The multi-block chunk (`MultiBlock`)
+
+`cand` and the chunk job's `blk` are now block sequences; a one-block chunk is a
+sequence of length one, so the other plans' state counts are unchanged
+(identical, see the table). With `MultiBlock` a chunk takes `1..BatchMax`
+blocks of the gathered batch. Its post-commit list is the recorded order
+(`utxo_set.go` 490 and `delta.go` 341, 425; D7): `finish`, `markers`(b1), `sets`
+(registered once, at the first staging call), `txEvents`(b1), `markers`(b2),
+`txEvents`(b2). `Canon(k)` is now `CanonN(k, n)`; `StepEffect` takes the block
+list and the n-th `txEvents` step enqueues block n's Apply event.
+
+The flat order (every marker, then `sets`, then every event, `FlatOrder`) is
+**not observably different** in this model. `MachineBatchFlatOrder` holds every
+invariant except `PostOrder` (which is the recorded order itself): events,
+live-set-before-events, lane order, tips and convergence. The marker delete is
+blob-only (`chainsync.go` 1085) and nothing modelled reads it, so where it sits
+between `sets` and the events changes nothing the subscriber, the live set or a
+reader can see. That is why there is no `MachineFlatOrderBug`:
+`MachineBatchPostOrderBug` is the flat order checked against the recorded one
+(fails `PostOrder`), which documents that the recorded order is a rule of the
+list, not an observable. If a marker's deletion ever gets an effect (a reader of
+header markers), this changes. The observable ordering the list does protect,
+`sets` before every event, is caught by `MachineBatchEventsSwappedBug`.
+
+| Property | Mutation (config) | Go runtime check |
+| --- | --- | --- |
+| `PostOrder` (multi-block) | `FlatOrder` (`MachineBatchPostOrderBug`) | `check.Post` after each step: the step equals the recorded list's entry |
+| `SetsBeforeEvents` (multi-block) | `PostOrderSwapped` (`MachineBatchEventsSwappedBug`) | `check.Pre` in the events step: the block is in the live set |
+| `StepsComplete` (multi-block) | `StepSkipped` (`MachineBatchStepSkippedBug`) | `check.Post` in `Leave`: cursor equals the list's length for the chunk |
+
+The probe `MachineBatchProbeBug` (`BatchNeverTwoBlocks`) shows a two-block chunk
+reaches its steps.
+
+### Results
+
+`-workers 12`; a `Bug` config's states are those found before the violation
+(parallel BFS, so they differ between runs). Pass configs check the
+invariants listed in the config (the machine list plus
+`RolloverExcludesRollback RolloverOnChain SealExcludesSwitch`) and the action
+properties `InsertExcluded NoGrantWhileHeld FifoGrant`.
+
+| Config | Expected | Result | States | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `MachineRollover` | pass | ok | 9,632,224 | 157 | 93s |
+| `MachineSeal` (no submitter) | pass | ok | 3,880,172 | 138 | 51s |
+| `MachineBatch` | pass | ok | 7,525,050 | 138 | 91s |
+| `MachineBatchFlatOrder` (no `PostOrder`) | pass | ok | 7,602,788 | 138 | 132s |
+| `MachineRolloverNoBoundaryBug` | Bug | fails `RolloverExcludesRollback` | 5,062 | 29 | 1s |
+| `MachineRolloverNoBoundaryOnChainBug` | Bug | fails `RolloverOnChain` | 48,205 | 49 | 2s |
+| `MachineRolloverNoBoundaryProgramBug` | Bug | fails `BoundaryMatchesProgram` | 4,055 | 27 | 2s |
+| `MachineRolloverUngatedBug` | Bug | fails `RolloverOnChain` | 1,088,466 | 49 | 14s |
+| `MachineRolloverProbeBug` | probe | fails `RolloverNeverPublishes` | 106,184 | 41 | 2s |
+| `MachineSealNoBoundaryBug` | Bug | fails `SealExcludesSwitch` | 1,618 | 16 | 1s |
+| `MachineSealProbeBug` | probe | fails `SealNeverRefuses` | 7,997 | 17 | 1s |
+| `MachineBatchPostOrderBug` | Bug | fails `PostOrder` | 2,773 | 21 | 0s |
+| `MachineBatchEventsSwappedBug` | Bug | fails `SetsBeforeEvents` | 2,587 | 21 | 1s |
+| `MachineBatchStepSkippedBug` | Bug | fails `StepsComplete` | 2,572 | 20 | 1s |
+| `MachineBatchProbeBug` | probe | fails `BatchNeverTwoBlocks` | 3,494 | 18 | 0s |
+
+The pass rows were measured before the last edits to the module (comments and
+`FairSpec`; `Next` did not change); the Bug and probe rows were run again on the
+final file with the same verdicts. `MachineSeal` first ran with the background submitter (23,138,662 states, over
+the 20 million budget); the submitter is orthogonal to the seal, so the config
+leaves it out. Two mistakes found while building: a deadlock in the first
+`MachineSeal` (the sealing steps listed `owner` in their frame while taking the
+turn), and the expectation about `RolloverUngated` above.
+
+**The existing configs after the change.** The 63 existing `LedgerWrite*Bug`
+configs fail on the same property as before (compared with a copy of the spec at
+`dbb1d18`; their state counts differ run to run). The pass configs'
+distinct states:
+
+| Config | Distinct states, `dbb1d18` | Distinct states, after | Verdict |
+| --- | --- | --- | --- |
+| `Machine` | 5,339,534 | 5,339,534 | ok |
+| `MachineAppliedOnly` | 38,378 | 38,378 | ok |
+| `MachineLeaveBeforeStepsOrder` | 598 | 598 | ok |
+| `MachineHealRecheck` | 4,658,896 | 4,658,896 | ok |
+| `MachineRecovIns` | 5,018,498 | 5,018,498 | ok |
+| `MachineReplay` | 7,865,436 | 7,865,436 | ok |
+| `MachineLive` (`FairSpec`; `JobsComplete CloseJoins HdrAdmits`) | 2,364,300, depth 111 | 2,364,300, depth 111 | ok |
+| `MachinePin` | 24,850,800 | not finished | killed at 16.4 million states after 13 minutes (see below) |
+| `Current`, `CurrentPeer`, `Fixed`, `Owner`, `Target`, `TargetReaders` | 1,705,428; 3,481,416; 962,774; 3,481,416; 4,710,822; 4,013,912 (the main table) | 1,705,428; 3,481,416; 962,774; 3,481,416; 4,710,822; 4,013,912 | ok |
+
+The counts of `MachineReplay` and `MachinePin` in "Results of the machine plan"
+(6,568,950 and 19,551,646) predate the refuse follow-up commit; the `dbb1d18`
+column was measured here with a copy of the spec before the edit. `MachinePin`
+was not completed after the change: the host was under memory pressure from
+other processes (TLC at 7 percent CPU, 160,000 distinct states a minute against
+the first run's 24.8 million in 211 s), and I stopped it; its verdict is not
+established after this change. The eight heaviest older configs
+(`CurrentPin`, `CurrentReplay`, `CurrentReplayLive`, `CurrentLive`, `OwnerPin`,
+`OwnerReplay`, `OwnerLive`, `TargetLive`) were not re-run either.
+
+**Liveness.** `FairSpec` now conjoins each fair action with `RoTrack` (the
+rollover's state is set only there; without it `MachineLive` threw "identifier
+ro is not defined" when TLC evaluated a fairness action). No liveness config
+exists for the new features: `Rollover` and `Seal` with the `MachineLive`
+constants were started and stopped after more than 15 minutes (the Seal run at
+1.5 million distinct states and rising), and the variants without a submitter
+fail liveness already on `dbb1d18` (checked with a copy of the spec and
+`MachineLive` with `Submitters = {}`: temporal properties violated, a
+stuttering state with the apply goroutine at `a_wait`). That pre-existing
+failure is not explained here.
+
+### Not reached in this change
+
+- The install of a fork switch and the teardown that follows `markClosed`:
+  see the seal. `specs/ledgerstate-net` models it (D63, DC45: `Client.Close`
+  refuses a switch's `Install`, leaving the chain at the ancestor), so the
+  seal's claim in the comment holds for the flag and fails for the install.
+- One rollover per run, at one height; a rollback below the boundary followed by
+  a second rollover is not explored. The rollover's block is not consumed, so the
+  boundary-crossing block's own chunk follows it unchanged.
+- The rollover's real transaction (the epoch-boundary state, rewards, the era
+  transition): only its commit and publish are steps. `beginRewardPrecomputeBoundary`
+  and `beginTxValidationTransition` (8884-8890) take locks and flags that are not
+  modelled.
+- The multi-block chunk's blocks are contiguous and all-or-nothing; a chunk that
+  the pool splits by transaction size is one chunk here.
 
 ## Refinement
 
@@ -848,6 +1054,9 @@ ledger locks (F-W5) was not traced.
 
 ## Rows for the root documents
 
-Applied to `DRIFT.md` (D56-D59), `COVERAGE.md` and `CONCURRENCY.md` (DC42,
-DC43). The ids D55 and DC41 that the first machine commit proposed were taken
-by the leaf fold, so these continue after them.
+Applied to `DRIFT.md` (D56-D59, then D64 and D65), `COVERAGE.md` and
+`CONCURRENCY.md` (DC42, DC43, then DC46 and DC47). The ids D55 and DC41 that the
+first machine commit proposed were taken by the leaf fold, so these continue
+after them. D64 and DC46 are the rollback README's pending rows (that README
+proposed no id; the branch's `ledgerstate-net` rows took D60-D63 and DC44-DC45
+first); D65 and DC47 are this change's.
