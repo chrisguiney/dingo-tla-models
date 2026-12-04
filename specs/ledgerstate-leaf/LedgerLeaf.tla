@@ -59,6 +59,19 @@
 (*   "park"   the same, but a held-back request waits and re-checks its   *)
 (*            generation on wake, as Fence.Hold does (RLock, then current).*)
 (* Fold actions are the F* definitions below; each cites its Go source.    *)
+(*                                                                         *)
+(* Wake (added at e6f96e352, ledger/internal/tip/shell.go apply 301, eval  *)
+(* 314, broadcast 341, swap 346, pending 356, awaitWriter 367):            *)
+(*   "hold"      (Mut without "Broadcast") the wake of a parked writer and *)
+(*               the settle swap are part of the step that causes them;    *)
+(*               each waiter is woken by a condition on the machine.       *)
+(*   "broadcast" (Mut has "Broadcast") the protocol of shell.go: the input *)
+(*               step only steps the machine; a SEPARATE shell step per    *)
+(*               emitted wake effect swaps the channel (closing the old    *)
+(*               one); a parked writer rechecks the machine and takes the  *)
+(*               current channel in ONE step, then sleeps until it closes. *)
+(*               Mutations WakeTakeLate, WakeBeforeGrant, WakeDropped (changed),  *)
+(*               SettleDropped (the settle channel).                       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -88,7 +101,8 @@ VARIABLES
     pins,               \* Fold only: pins held (the machine's count)
     pub,                \* Fold only: the writer whose publish is admitted, or NONE
     queue,              \* Fold only: writers parked on a Park effect, in order
-    want                \* Fold only: the generation a pinner asked to pin
+    want,               \* Fold only: the generation a pinner asked to pin
+    wk                  \* Wake = "broadcast" only: the channel protocol (WkInit)
 
 \* The machine's variables; constant when Fold = "fence".
 fv == <<pins, pub, queue, want>>
@@ -96,7 +110,25 @@ fv == <<pins, pub, queue, want>>
 vars == <<wpc, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
           pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
 
+\* vars and the wake variable. Specs and fairness use this subscript.
+allv == <<vars, wk>>
+
 Has(m) == m \in Mut
+
+\* ---- Wake = "broadcast": see the section before Terminated ----
+Bc == Has("Broadcast")
+Wake == IF Bc THEN "broadcast" ELSE "hold"
+
+WkInit == [st |-> [w \in Writers |-> "none"], cb |-> 0, sb |-> 0, tk |-> 0]
+
+Parked(w) == wpc[w] \in {"ParkB", "ParkP"}
+Woken(w) == wpc[w] \in {"WokenB", "WokenP"}
+
+\* In English: the settle channel's generation after an input that emitted a
+\* Settle effect. Under "hold" the input bumps it; under "broadcast" only the
+\* shell's later swap (BSwapS) does.
+SeqAfter == IF Bc THEN seq ELSE seq + 1
+
 
 \* ---- writers: Begin, commit, publish (ls and fence), finish ----
 \* pc: Idle, Begin, Commit, P1, P2, Finish0, Finish, Notify, Done
@@ -182,7 +214,7 @@ WFinish(w) ==
 \* NotifyEarly: before the finish's decrement.
 WNotify(w) ==
     /\ wpc[w] = "Notify"
-    /\ seq' = seq + 1
+    /\ seq' = SeqAfter
     /\ wpc' = [wpc EXCEPT ![w] =
                   IF Has("NotifyEarly") /\ ~Has("EndBeforePublish")
                     THEN "Finish" ELSE Idle(w)]
@@ -437,7 +469,7 @@ FPubStore(w) ==
                   THEN "Notify" ELSE "Finish"])
     /\ gen' = gen + 1
     /\ pubDur' = durable
-    /\ seq' = seq + 1
+    /\ seq' = SeqAfter
     /\ lw' = NONE
     /\ UNCHANGED <<spc, ppc, durable, fw, fr, lr, pseq, snapGen, snapDur,
                    pinGen, rounds, pins, want>>
@@ -445,6 +477,7 @@ FPubStore(w) ==
 \* Wake: the shell unblocks a writer the machine already counted in.
 FWake(w) ==
     /\ Fold # "fence" /\ wpc[w] \in {"WokenB", "WokenP"}
+    /\ (~Bc \/ wk.st[w] \in {"none", "closed"})   \* not asleep on an open channel
     /\ wpc' = [wpc EXCEPT ![w] = IF @ = "WokenB" THEN "Commit" ELSE "PubStore"]
     /\ UNCHANGED <<spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
                    pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
@@ -536,6 +569,94 @@ FPLater(p) ==
     /\ UNCHANGED <<spc, durable, gen, pubDur, fw, fr, lw, lr, seq, pseq,
                    snapGen, snapDur, pinGen, rounds, want>>
 
+\* ======================================================================
+\* Wake = "broadcast": the shell's wake protocol (tip/shell.go e6f96e352).
+\*   apply 301     one lock hold: step the machine, copy the view, no
+\*                 channel work. Every F* action above is that hold.
+\*   eval 314      after the unlock, per emitted effect: TurnGranted and
+\*                 WriterWoken broadcast(&changed); Settle broadcast(&settled).
+\*   broadcast 341 swap (a lock hold of its own) then close the old channel.
+\*   pending 356   a parked caller: in ONE hold ask the machine whether it
+\*                 is admitted; if not, take the current channel.
+\*   awaitWriter 367  sleep until that channel closes, then pending again.
+\* State, all in wk: st[w] is a parked writer's relation to the channel it
+\* last took ("open": asleep on the current channel; "closed": the channel
+\* it took was swapped out and closed; "checked": WakeTakeLate only, it
+\* rechecked and has not yet taken a channel), cb the changed-swaps the
+\* inputs emitted and the shell has not yet done, sb the same for the settle
+\* channel, tk WakeBeforeGrant's swaps that ran ahead of a grant. A channel
+\* is not numbered: "open" means "the channel that the next swap closes".
+\* ======================================================================
+\* In English: the writers an input moved from parked to counted in; each is
+\* a WriterWoken or TurnGranted effect that eval broadcasts. (Primed: read
+\* in the step that does it.)
+Granted == {w \in Writers : Parked(w) /\ wpc'[w] \in {"WokenB", "WokenP"}}
+
+\* In English: the writers whose input emitted a Settle effect: the publish
+\* store (FPubStore) and the notify step.
+Settles == {w \in Writers :
+              \/ (wpc[w] = "PubStore" /\ wpc'[w] # "PubStore")
+              \/ (wpc[w] = "Notify" /\ wpc'[w] # "Notify")}
+
+\* In English: what every input step adds to the wake state: the effects eval
+\* has still to broadcast, and the reset of a writer that returned from its
+\* wait. WakeDropped: a grant emits no broadcast. WakeBeforeGrant: the grant
+\* needs a swap that ran ahead of it, and emits none after.
+\* Literally: wk' is wk with st[w] back to "none" for a writer that left the
+\* Woken pc, cb raised by the grants, sb by the settles, and tk lowered by one
+\* when a grant used a pre-swap; a grant without a pre-swap is not allowed.
+WkTrack ==
+    /\ (Bc /\ Has("WakeBeforeGrant") /\ Granted # {}) => wk.tk > 0
+    /\ wk' = IF ~Bc THEN wk ELSE
+         [st |-> [w \in Writers |->
+                    IF Woken(w) /\ ~(wpc'[w] \in {"WokenB", "WokenP"})
+                      THEN "none" ELSE wk.st[w]],
+          cb |-> wk.cb + (IF Has("WakeDropped") \/ Has("WakeBeforeGrant")
+                            THEN 0 ELSE Cardinality(Granted)),
+          sb |-> wk.sb + (IF Has("SettleDropped") THEN 0 ELSE Cardinality(Settles)),
+          tk |-> IF Has("WakeBeforeGrant") /\ Granted # {}
+                   THEN wk.tk - 1 ELSE wk.tk]
+
+CloseOpen == [w \in Writers |-> IF wk.st[w] = "open" THEN "closed" ELSE wk.st[w]]
+
+\* In English: the shell does one pending changed-swap: new channel, old one
+\* closed, every writer asleep on it wakes.
+BSwapC ==
+    /\ Bc /\ wk.cb > 0
+    /\ wk' = [wk EXCEPT !.cb = @ - 1, !.st = CloseOpen]
+    /\ UNCHANGED vars
+
+\* In English: the shell does one pending settle swap; a pinner waiting on
+\* the old settle channel sees a newer seq.
+BSwapS ==
+    /\ Bc /\ wk.sb > 0
+    /\ seq' = seq + 1
+    /\ wk' = [wk EXCEPT !.sb = @ - 1]
+    /\ UNCHANGED <<wpc, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr,
+                   pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue,
+                   want>>
+
+\* In English: pending, for a parked writer: ask the machine and, because it
+\* is not yet admitted, take the current channel, in one lock hold.
+\* WakeTakeLate: the channel is taken in a later hold (WTake).
+WRecheck(w) ==
+    /\ Bc /\ Parked(w) /\ wk.st[w] \in {"none", "closed"}
+    /\ wk' = [wk EXCEPT !.st[w] = IF Has("WakeTakeLate") THEN "checked" ELSE "open"]
+    /\ UNCHANGED vars
+
+WTake(w) ==
+    /\ Bc /\ wk.st[w] = "checked"
+    /\ wk' = [wk EXCEPT !.st[w] = "open"]
+    /\ UNCHANGED vars
+
+\* WakeBeforeGrant: the broadcast runs before the hold that grants.
+BPre ==
+    /\ Bc /\ Has("WakeBeforeGrant") /\ wk.tk = 0 /\ \E w \in Writers : Parked(w)
+    /\ wk' = [wk EXCEPT !.tk = 1, !.st = CloseOpen]
+    /\ UNCHANGED vars
+
+WkStep == BSwapC \/ BSwapS \/ BPre \/ \E w \in Writers : WRecheck(w) \/ WTake(w)
+
 Terminated ==
     /\ \A w \in Writers : wpc[w] = "Done"
     /\ \A s \in Sessions : spc[s] = "Done"
@@ -555,6 +676,7 @@ Init ==
     /\ rounds = [w \in Writers |-> Rounds]
     /\ pins = 0 /\ pub = NONE /\ queue = <<>>
     /\ want = [p \in Pinners |-> 0]
+    /\ wk = WkInit
 
 \* In English: every step one process can take. Fairness is per process.
 WAny(w) == WStart(w) \/ WBegin(w) \/ WCommit(w) \/ WP1(w) \/ WP2(w)
@@ -566,23 +688,31 @@ PAny(p) == PTry(p) \/ PAwait(p) \/ PCheck(p) \/ PWake(p) \/ PHeld(p)
            \/ PLater(p) \/ FPTry(p) \/ FPReq(p) \/ FPWake(p) \/ FPHeld(p)
            \/ FPLater(p)
 
-Next ==
+Core ==
     \/ \E w \in Writers : WAny(w)
     \/ \E s \in Sessions : SAny(s)
     \/ \E p \in Pinners : PAny(p)
-    \/ Terminated
 
-Spec == Init /\ [][Next]_vars
-FairSpec == Spec /\ WF_vars(Next)
+Next ==
+    \/ (Core /\ WkTrack)
+    \/ WkStep
+    \/ (Terminated /\ UNCHANGED wk)
+
+Spec == Init /\ [][Next]_allv
+FairSpec == Spec /\ WF_allv(Next)
 
 \* In English: weak fairness for each process separately, so a process that
 \* is continuously able to move eventually does (a writer's park request,
 \* a pinner's retry). WF on all of Next lets pinners loop and starve a writer
 \* by never scheduling it, which is not a finding.
 FoldFair == Spec
-    /\ \A w \in Writers : WF_vars(WAny(w))
-    /\ \A s \in Sessions : WF_vars(SAny(s))
-    /\ \A p \in Pinners : WF_vars(PAny(p))
+    /\ \A w \in Writers : WF_allv(WAny(w) /\ WkTrack)
+    /\ \A s \in Sessions : WF_allv(SAny(s) /\ WkTrack)
+    /\ \A p \in Pinners : WF_allv(PAny(p) /\ WkTrack)
+    \* Wake = "broadcast": the shell steps (the swap of each emitted wake) and
+    \* each writer's recheck run when enabled. Vacuous under "hold".
+    /\ WF_allv(BSwapC) /\ WF_allv(BSwapS) /\ WF_allv(BPre)
+    /\ \A v \in Writers : WF_allv(WRecheck(v) \/ WTake(v))
 
 \* ---------------------------- properties ----------------------------
 
@@ -590,6 +720,8 @@ TypeOK ==
     /\ trans \in Nat /\ durable \in Nat /\ gen \in Nat /\ pubDur \in Nat
     /\ fr \subseteq (Sessions \cup Pinners)
     /\ pins \in Nat /\ queue \in Seq(Writers)
+    /\ wk.st \in [Writers -> {"none", "checked", "open", "closed"}]
+    /\ wk.cb \in Nat /\ wk.sb \in Nat /\ wk.tk \in 0..1
 
 \* In English: when a session mutates, the state it validated against is still
 \* the published, durable one and no transition is in flight.
@@ -619,7 +751,7 @@ IdleConsistent ==
 \* notify), every waiting pinner has seen an older seq than the current one.
 NoStrandedWaiter ==
     /\ ((\A w \in Writers : wpc[w] \in {"Idle", "Done"})
-           /\ trans = 0) =>
+           /\ trans = 0 /\ wk.sb = 0) =>
             \A p \in Pinners : ppc[p] = "Wait" => seq # pseq[p]
     \* Fold: a writer parked on a Park effect has a pin ahead of it or an
     \* admitted publish; once the last pin leaves, the machine has counted it
@@ -670,12 +802,32 @@ WaiterWoken ==
     /\ \A s \in Sessions : spc[s] = "Parked" ~> spc[s] # "Parked"
     /\ \A p \in Pinners : ppc[p] = "Parked" ~> ppc[p] # "Parked"
 
+\* In English (liveness): a writer that parks is eventually woken AND
+\* returns from its wait. WaiterWoken stops at the machine counting the writer
+\* in (Woken); under Wake = "broadcast" the writer must also learn of it, so a
+\* lost wake leaves it at Woken forever and breaks this property only.
+\* Literally: a writer at ParkB, ParkP, WokenB or WokenP leads to one at none
+\* of them.
+WriterRuns ==
+    \A w \in Writers :
+        wpc[w] \in {"ParkB", "ParkP", "WokenB", "WokenP"}
+          ~> wpc[w] \notin {"ParkB", "ParkP", "WokenB", "WokenP"}
+
 \* In English (liveness): a writer that wants to begin or publish is
 \* eventually admitted (writer preference holds new pins back).
 WriterNotStarved ==
     \A w \in Writers :
         wpc[w] \in {"Begin", "ParkB", "P2", "ParkP"}
           ~> wpc[w] \notin {"Begin", "ParkB", "P2", "ParkP"}
+
+\* In English: Wake = "broadcast". A writer the machine has counted in is not
+\* asleep on a channel unless a swap is still to come that will close it: no
+\* lost wake. WakeTakeLate, WakeBeforeGrant and WakeDropped break it.
+\* Literally: for every writer at WokenB or WokenP with st "open" or
+\* "checked" (it will take the channel), cb > 0.
+NoLostWake ==
+    \A w \in Writers :
+        (Woken(w) /\ wk.st[w] \in {"open", "checked"}) => wk.cb > 0
 
 \* In English: a lock is taken only while its holders agree.
 FenceExclusive == fw # NONE => fr = {}

@@ -32,6 +32,7 @@ stops new `RLock` calls.
 | `Owner` | `"ledger"` (9c3aae104) or `"gate"` (plan); the protocol is identical, the file records both |
 | `Order` | `"LsFirst"` (publisher takes `ls`, then the fence; today) or `"FenceFirst"` |
 | `Mut` | mutations, one per `*Bug.cfg`, and the `Await` variant (`TargetAwait`, `TargetAwaitLive`) |
+| `Mut` `Broadcast` | `Wake = "broadcast"`: the shell's channel protocol (below); without it `Wake = "hold"`, today's model |
 | `Fold` | `"fence"` (the spec above, unchanged: every `Current*` and `Target*` config) or `"refuse"` / `"park"` (the reader machine, below) |
 | `BareWriters` | writers that publish with no transition bracket (publish sites that are not between Begin and finish) |
 
@@ -156,6 +157,80 @@ Findings:
   timeout once the pins are released; a writer admitted while readers keep
   pinning), and `check.Pre(queued == 0, ...)` where a pin is admitted.
   `ParkWakeStale`: none, it is a statement about a variant not built.
+
+## The shell's wake protocol (`Wake`)
+
+Question: the shell was reshaped at `e6f96e352` (`ledger/internal/tip/shell.go`).
+Does its wake protocol lose a wake-up? Before, the channel swap ran in the hold
+that granted and each waiter had its own channel; `NoStrandedWaiter` and
+`WaiterWoken` were checked against that. Now:
+
+1. `apply` (301): one lock hold steps the machine (grant, park, admit, wake)
+   and copies the view. No channel work. Every `F*` action is that hold.
+2. `eval` (314), after the unlock, in emitted order: `TurnGranted` and
+   `WriterWoken` call `broadcast(&changed)`; `Settle` calls `broadcast(&settled)`.
+3. `broadcast` (341): a separate hold swaps the channel (346); the old one is
+   closed after the unlock.
+4. A parked caller (`pending` 356, `awaitWriter` 367): in one hold it asks the
+   machine whether it is admitted; if not it takes the current `changed`
+   channel in that hold, unlocks, waits for it to close, and asks again.
+
+`Wake` is not a TLC constant: `Wake == IF Has("Broadcast") THEN "broadcast" ELSE "hold"`,
+read from `Mut`, so the 60-odd existing configs stay untouched ("hold" is
+today's model, unchanged: same distinct states as before). With `"Broadcast"`
+in `Mut`:
+
+| Piece | Model |
+| --- | --- |
+| the grant | `FBegin`, `FPub`, `FPubStore` and the unpin actions, unchanged: they touch no channel. `WkTrack` (conjoined with every input in `Next`) sees which writers moved from parked to counted in (`Granted`) and which inputs emitted `Settle` (`Settles`) and adds one pending swap each (`wk.cb`, `wk.sb`) |
+| the swap | `BSwapC` (`changed`: every writer asleep on the old channel wakes) and `BSwapS` (`settled`: `seq` + 1), each a step of its own, enabled while a swap is owed |
+| a parked writer | `WRecheck`: at `ParkB`/`ParkP`, one step that takes the current channel (`wk.st[w] = "open"`); `FWake` (the return) is enabled only when the writer is not asleep on an open channel |
+| a channel | not numbered: `"open"` means "the channel the next swap closes", `"closed"` "the one it took was swapped out" |
+
+Properties:
+
+| Property | Meaning |
+| --- | --- |
+| `NoLostWake` | a writer the machine has counted in (`WokenB`/`WokenP`) is not asleep on an open channel, or about to take one, unless a swap is still owed |
+| `WriterRuns` | liveness: a writer that parks is woken AND returns. `WaiterWoken` stops at the machine counting it in; a lost wake leaves the writer at `WokenB` forever, so only `WriterRuns` sees it |
+| `NoStrandedWaiter` | now also requires `wk.sb = 0` (no settle swap owed) in its premise: a pinner is not stranded while the swap that wakes it is still to run |
+
+Configs (`Sessions = {s1}`, `Pinners = {p1}` for every Broadcast config: with
+two pinners `LeafFoldParkBroadcast` passed 31M distinct states and was still
+growing, so the "hold" counts below were taken again at one pinner for a fair
+comparison; the original two-pinner counts are in the table above). `-workers 12`:
+
+| Config | Expected | Checks | Distinct states, depth (hold, one pinner) |
+| --- | --- | --- | --- |
+| `LeafFoldRefuseBroadcast`, `LeafFoldParkBroadcast` | pass | the fold invariants plus `NoLostWake` | 1,208,078 / 53 and 1,685,608 / 53 (hold: 87,661 / 41 and 120,125 / 41) |
+| `LeafFoldRefuseBareBroadcast`, `LeafFoldParkBareBroadcast` | pass | the same with a bare publisher | 1,164,835 / 46 and 1,599,817 / 46 (hold: 95,564 / 35 and 130,763 / 35) |
+| `LeafFoldRefuseBroadcastLive`, `LeafFoldParkBroadcastLive` | pass | `WaiterWoken WriterNotStarved WriterRuns`, `PinLoop`, per-process fairness plus fairness of the shell's swaps | 75,178 / 34 and 101,272 / 34 (hold: 13,334 / 28 and 17,927 / 28) |
+| `LeafFoldParkWakeTakeLateBug` | fail | `NoLostWake`: the waiter rechecks in one hold and takes the channel in a later hold; the grant and its swap fall between (520 states, depth 10) |
+| `LeafFoldParkWakeBeforeGrantBug` | fail | `NoLostWake`: the swap and close run before the grant's hold; a recheck between them takes the new channel (719, depth 12) |
+| `LeafFoldParkWakeDroppedBug` | fail | `NoLostWake`: a grant emits no broadcast (384, depth 10) |
+| `LeafFoldParkWakeDroppedLiveBug` | fail | `WriterRuns` (deadlock check off, the property names it): `WaiterWoken` still holds, the writer is counted in (39,694 states) |
+| `LeafFoldParkSettleDroppedBug` | fail | `NoStrandedWaiter`: a `Settle` emits no broadcast, a pinner on the settle channel sleeps forever (629, depth 11) |
+
+Findings:
+
+- The reshaped protocol loses no wake. In every Broadcast pass config a writer
+  that parks is woken and returns, and a pinner waiting for the settle channel
+  is woken. The recheck and the channel take must be one hold
+  (`WakeTakeLate`), the swap must follow the hold that grants
+  (`WakeBeforeGrant`), and every grant and settle must broadcast
+  (`WakeDropped`, `SettleDropped`).
+- The Go comment on `broadcast` is the argument: the input's hold ends before
+  the swap's begins, so a waiter that checked before the input holds the old
+  channel and is closed by the swap, and a waiter that checks after sees the
+  grant and does not wait.
+- Runtime checks: `NoLostWake`: a test that parks a `StartTurn`, ends the
+  holder, and fails if the waiter does not return; run it with the caller
+  delayed between `apply` and `eval` (a hook or a gate on the clock). Nothing
+  in the shell can assert it at run time.
+- Not modelled: a parked reader's wake under `Fold = "park"` stays a condition
+  on the machine (`Shell.StartPin` never waits, so the variant is not built);
+  the shell's caller is not held back while its own swap is pending (see
+  `DRIFT.md` D67).
 
 ## Refinement: are refuse's reader outcomes the fence's?
 

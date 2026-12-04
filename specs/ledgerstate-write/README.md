@@ -1103,6 +1103,59 @@ new behaviour, but it is not strictly "no behaviour change"; the user's P6
 decision keeps that truncation outside the writer, which is `owner`.
 
 
+## The shell's wake protocol (`Wake`)
+
+Question: does the reshaped `tip.Shell` (`ledger/internal/tip/shell.go` at
+`e6f96e352`: `StartTurn` 164, `apply` 301, `eval` 314, `broadcast` 341, `swap`
+346, `pending` 356) lose the wake-up of a parked turn request? Before, the
+swap ran in the hold that granted and each waiter had its own channel. Now
+`apply` only steps the machine, `eval` broadcasts after the unlock in a hold
+of its own, and a parked caller rechecks and takes the current channel in one
+hold. The leaf spec (`../ledgerstate-leaf/README.md`, "The shell's wake
+protocol") models the writer parked behind pins and the settle channel; this
+section is the turn waits.
+
+`Wake` is read from `Mut`, not a constant: `Broadcast` in `Mut` is
+`"broadcast"` (plan `machine` only), otherwise `"hold"`, and every earlier
+config is `"hold"`, unchanged. In `"hold"` a grant and the waiter that learns
+of it are one action (`TakeT`). In `"broadcast"`:
+
+| Piece | Model |
+| --- | --- |
+| the grant | `TakeT`, unchanged: the apply hold, no channel work. `WkTrack` (conjoined with every action through `Track`) sees which process gained `rbm` or `tem` and puts it in `wk.gr`, owing one swap (`wk.cb`) |
+| the swap | `BSwapC`: a step of its own; every process asleep on the channel wakes |
+| the waiter | `WRecheck`: one step that, for a process with a ticket, takes the current channel; `WObs`: the call returns, possible only when the process is not asleep on an open channel. A process in `wk.gr` keeps its step, post-commit count and staged change until `WObs` (it has not yet returned from `StartTurn`) |
+
+| Property | Meaning |
+| --- | --- |
+| `NoLostWake` | a granted process is not asleep on an open channel (or about to take one) unless a swap is still owed |
+| `TurnWaitersReturn` | liveness: a granted process eventually returns from its wait; a lost wake leaves it in `wk.gr` forever |
+
+Distinct states, depth, time (`-workers 12`; the hold twins use the same
+constants, taken again because the broadcast configs are smaller than the
+usual ones):
+
+| Config | Expected | Checks | Broadcast | Hold, same constants |
+| --- | --- | --- | --- | --- |
+| `LedgerWriteMachineBroadcast` | pass | the invariants and properties of `Machine` plus `NoLostWake`, `MaxBlocks = 2` (3 is past 20M states) | 10,749,014 / 136 / 368 s | 890,294 / 116 / 18 s |
+| `LedgerWriteMachineBroadcastLive` | pass | `JobsComplete CloseJoins HdrAdmits TurnWaitersReturn`, one block, no pin, no applied-state rollback (the full `MachineLive` constants passed 118k states in 7 minutes with the queue growing, and were stopped) | 57,823 / 75 / 111 s | 9,626 / 65 / 2 s |
+| `LedgerWriteMachineWakeTakeLateBug` | fail | `NoLostWake`: recheck in one hold, take the channel in a later one | 895 / 10 / 1 s (stops at the first violation) | n/a |
+| `LedgerWriteMachineWakeBeforeGrantBug` | fail | `NoLostWake`: the swap runs before the grant | 910 / 11 / 2 s | n/a |
+| `LedgerWriteMachineWakeDroppedBug` | fail | `NoLostWake`: a grant emits no broadcast | 377 / 9 / 1 s | n/a |
+| `LedgerWriteMachineWakeDroppedLiveBug` | fail | `TurnWaitersReturn` (deadlock check off; the property names the stranded waiter) | 1,868 / - / 4 s | n/a |
+
+Only `Machine` and its liveness twin were run with `Broadcast`; the other
+machine configs (`MachinePin`, `Replay`, `Rollover`, `Seal`, `Batch`, ...)
+vary what happens inside a turn, not how a waiter learns of its grant, and
+were not duplicated (the state budget would be 10x each). The shell's
+settle channel (`Settled`) is not in this spec.
+
+Finding: the reshaped protocol loses no wake for a turn waiter. `WakeTakeLate`,
+`WakeBeforeGrant` and `WakeDropped` each strand a granted process. Go check:
+none can be asserted at run time; the regression test parks a `StartTurn`
+behind a held turn, ends the holder, and requires the waiter to return, with
+the holder's `eval` delayed until after the waiter has rechecked.
+
 ## Not modelled
 
 The epoch rollover as its own path (it is a chunk-like writer job of the
