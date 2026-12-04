@@ -2554,6 +2554,42 @@ removed; `LedgerStateBlocks`' `Base` is unchanged at 3,392,139 / 62.
     block after the primary's copy was deduplicated against it (found while
     checking this config; Dingo keeps the batch-wide pending list).
 
+### Abandon, Forget and the unanswered Start (Q3, Q19)
+
+Two standalone modules next to `LedgerStateBlockFetchPromote`, at the Dingo
+commit `6bbf055c1`. They model `batches.Machine` alone, not the whole
+coordinator; `D56` and `D57` in `DRIFT.md` list what they leave out.
+
+`LedgerStateBlockFetchAbandon` (Q3). `Route.Abandon` ends the running batch
+for a fork restart and keeps `ActiveTicket`; `ClearActive` clears the
+connection only. The restart then asks `Ranges.Fetch` to begin, which waits for
+the connection's table to go idle and may end in an error. In that window:
+
+| Config | Constants | Result |
+| --- | --- | --- |
+| `AbandonForgetBug` | the Go (`ForgetClears = FALSE`) | fails `NoTrackedOnClosed` in four steps: begin, read, `Abandon`, `Forget` |
+| `AbandonSettleBug` | `Forget` clears the ticket, the settling event does not | fails `BoundIsLive`: the abandoned request's terminal event leaves the reading not idle with nothing behind it |
+| `AbandonDoubleBug` | the Go (`AbandonGuard = "none"`), fix elsewhere | fails `DiscardNotLeaked`: read, a teardown (expiry), `Abandon` counts a request the table does not have |
+| `AbandonDoubleEventBug` | the same | fails `LiveEventKept`: the restarted batch's terminal event is absorbed by the stale latch count |
+| `Abandon` | all three fixes, two handlers | passes all four invariants, 2895 distinct states |
+
+`NoTrackedOnClosed` is `postForget`'s check. `BoundIsLive` is stronger than
+the Go's own comment ("a request still bound after a fork restart ended its
+batch counts as not idle, as it always has"): it asks that the ticket be
+cleared once its request has settled. Whether the reading should go idle then
+is a design choice; `AbandonSettleBug` shows the cost of leaving it.
+
+`LedgerStateBlockFetchStarting` (Q19). `Promote` leaves `m.starting` alone.
+The coordinator answers each `Start` in the input that emitted it, so the
+module's `Inline` mode keeps `m.starting` nil between inputs and passes
+`StartingNil`, `AnswerCurrent` and `NoPrecondPanic` (175 distinct states;
+`StartingInlineWitnessBug` reaches a promotion over a live alternative, so the
+pass is not vacuous). With the answer a later input (`StartingSplitBug`) the
+alternative's grant is bound to the promoted batch; clearing `starting` in
+`Promote` (`StartingSplitClearsBug`) turns the late answer into a `check.Pre`
+failure, so it is not the remedy. The lead is not reachable through the
+coordinator.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
