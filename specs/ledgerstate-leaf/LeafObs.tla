@@ -24,6 +24,10 @@ VARIABLES obs, ref
 
 ovars == <<vars, obs, ref>>
 
+\* In English: every variable but act, for a VIEW (see vw in LedgerLeaf).
+\* Literally: vw with the log and the refusals.
+ovw == <<vw, obs, ref>>
+
 \* In English: the sessions that took their verdict in this step, and the
 \* pinners that were granted a pin in this step. At most one process moves.
 \* Literally: spc changes into Mut or Stale; ppc changes into Held.

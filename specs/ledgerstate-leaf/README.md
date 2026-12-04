@@ -214,3 +214,17 @@ then `python3 leaf-obs.py $T/fence.dump > FenceObsSet.tla` (spec hash of
 `LedgerLeaf.tla` at the commit that adds it). The existing `LeafFold*`,
 `LedgerLeafCurrent` configs keep their verdicts and distinct states
 (`LeafFoldRefuse` 1,925,636; `LedgerLeafCurrent` 3,383,747).
+
+## Trace export: the `act` variable
+
+Every action sets `act`, the step it took (`Sh`, `WIn`, `PIn` in
+`LedgerLeaf.tla`). With `Fold = "refuse"` or `"park"` the steps that are inputs
+of the Go coordinator (`ledger/internal/tip/internal/state`, `machine.go`) are
+`{"input": {"op": ...}}`: `Begin`, `Publish` (with the next generation),
+`PublishDone`, `Finish` (all with `writer`), and `Pin`, `Unpin` (with `by` and
+`gen`). A parked request that wakes asks again, so its wake is a `Pin`. The
+old fence's steps and the session and pinner steps the coordinator never sees
+are `{"shell": name, "by": process}`. `act` is read by no action or property;
+each config carries `VIEW vw` (`ovw` for the `LeafObs*` configs), which drops
+it from the fingerprint, so the distinct states are unchanged. A process is named in `act` by `ToString` (a string): a model value in `act` made `VIEW` with `SYMMETRY` merge fewer states (`LeafFoldPark` 4,336,451 instead of 2,918,132). The vocabulary
+is in the docstring of `scripts/model-traces.py`; drift entry D67.

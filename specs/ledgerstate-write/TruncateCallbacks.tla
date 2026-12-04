@@ -68,10 +68,17 @@ VARIABLES
     live,     \* the in-memory live set: blocks
     lane,     \* the ordered lane: events queued (capacity 1)
     evs,      \* Undo events enqueued, in order
-    seen      \* what the txEvents step saw of the Leios pins: pins above dur
+    seen,     \* what the txEvents step saw of the Leios pins: pins above dur
+    act       \* the step taken, for trace export (write-only: see vw)
 
 vars == <<tpc, cbs, ci, dur, cut, bl, lp, rbk, rbs, scn, rem, rmin, rpc, rv,
-          rdpc, rdd, rda, inv, live, lane, evs, seen>>
+          rdpc, rdd, rda, inv, live, lane, evs, seen, act>>
+
+\* In English: everything but act. act is written by every step and read by
+\* nothing, so a VIEW without it merges only states that behave identically.
+\* Literally: the tuple of every variable except act.
+vw == <<tpc, cbs, ci, dur, cut, bl, lp, rbk, rbs, scn, rem, rmin, rpc, rv,
+        rdpc, rdd, rda, inv, live, lane, evs, seen>>
 
 Has(m) == m \in Mut
 All == 1..Blocks
@@ -113,6 +120,7 @@ Init ==
     /\ live = All
     /\ lane = 1                      \* the lane starts full: an earlier event waits
     /\ evs = <<>> /\ seen = {}
+    /\ act = [init |-> TRUE]
 
 \* ---- the transaction ----
 
@@ -230,9 +238,24 @@ Terminated ==
     /\ tpc = "done" /\ rpc \in {"idle", "done"} /\ rdpc \in {"idle", "ended"}
     /\ UNCHANGED vars
 
+\* In English: the step taken, for trace export: a step of the database
+\* transaction (perform), of the lane's subscriber, of the retained-bound
+\* refresher or of an as-of read (shell). The module has no coordinator.
+\* Literally: a record with the step's name and, for a callback, which one.
+Fair5 ==
+    \/ TOpen /\ act' = [perform |-> "Open"]
+    \/ TCommit /\ act' = [perform |-> "Commit"]
+    \/ TDrain /\ act' = [perform |-> "Callback",
+                         cb |-> IF ci < Len(cbs) THEN Cb ELSE "none"]
+    \/ TFinish /\ act' = [perform |-> "Finish"]
+    \/ SubDrain /\ act' = [shell |-> "LaneTake", by |-> "sub"]
+
 Next ==
-    \/ TOpen \/ TCommit \/ TDrain \/ TFinish \/ SubDrain
-    \/ RScan \/ RStore \/ RdStart \/ RdEnd
+    \/ Fair5
+    \/ RScan /\ act' = [shell |-> "Scan", by |-> "refresh"]
+    \/ RStore /\ act' = [shell |-> "Store", by |-> "refresh"]
+    \/ RdStart /\ act' = [env |-> "ReadStart"]
+    \/ RdEnd /\ act' = [env |-> "ReadEnd"]
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
@@ -281,5 +304,5 @@ GateNotHeldAcrossPublish ==
 \* Literally: eventually done.
 TxnFinishes == <>(tpc = "done")
 
-FairSpec == Spec /\ WF_vars(TOpen \/ TCommit \/ TDrain \/ TFinish \/ SubDrain)
+FairSpec == Spec /\ WF_vars(Fair5)
 =============================================================================

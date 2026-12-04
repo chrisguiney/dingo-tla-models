@@ -88,13 +88,23 @@ VARIABLES
     pins,               \* Fold only: pins held (the machine's count)
     pub,                \* Fold only: the writer whose publish is admitted, or NONE
     queue,              \* Fold only: writers parked on a Park effect, in order
-    want                \* Fold only: the generation a pinner asked to pin
+    want,               \* Fold only: the generation a pinner asked to pin
+    act                 \* the step taken, for trace export (write-only: see vw)
 
 \* The machine's variables; constant when Fold = "fence".
 fv == <<pins, pub, queue, want>>
 
 vars == <<wpc, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
-          pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
+          pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want, act>>
+
+\* In English: everything but act. act is written by every step and read by
+\* no action and no property, so a VIEW without it merges only states that
+\* behave identically: the counts of distinct states do not change, and the
+\* trace exporter still sees act on the states it prints.
+\* Literally: the tuple of every variable except act. A VIEW is the part of
+\* a state TLC fingerprints; two states with the same view count as one.
+vw == <<wpc, spc, ppc, trans, durable, gen, pubDur, fw, fr, lw, lr, seq,
+        pseq, snapGen, snapDur, pinGen, rounds, pins, pub, queue, want>>
 
 Has(m) == m \in Mut
 
@@ -555,16 +565,76 @@ Init ==
     /\ rounds = [w \in Writers |-> Rounds]
     /\ pins = 0 /\ pub = NONE /\ queue = <<>>
     /\ want = [p \in Pinners |-> 0]
+    /\ act = [init |-> TRUE]
 
-\* In English: every step one process can take. Fairness is per process.
-WAny(w) == WStart(w) \/ WBegin(w) \/ WCommit(w) \/ WP1(w) \/ WP2(w)
-           \/ WFinish(w) \/ WNotify(w)
-           \/ FBegin(w) \/ FPub(w) \/ FPubStore(w) \/ FWake(w)
-SAny(s) == SSnap(s) \/ SLock(s) \/ SLockLs(s) \/ SCheck(s) \/ SMut(s)
-           \/ SStale(s) \/ FSPin(s) \/ FSWake(s) \/ FSMut(s)
-PAny(p) == PTry(p) \/ PAwait(p) \/ PCheck(p) \/ PWake(p) \/ PHeld(p)
-           \/ PLater(p) \/ FPTry(p) \/ FPReq(p) \/ FPWake(p) \/ FPHeld(p)
-           \/ FPLater(p)
+\* ---- the step taken (act), for trace export ----
+\* scripts/model-traces.py documents the vocabulary. A step is one of:
+\*   [input |-> [op |-> ..., ...]]  an input of the Go coordinator
+\*                                  (ledger/internal/tip/internal/state,
+\*                                  machine.go), named after its method;
+\*   [shell |-> name, by |-> p]     a step of the shell or of the old fence
+\*                                  that the coordinator never sees.
+\* act names a process as a string (ToString turns the model value into
+\* "w1"). TLC's symmetry reduction rewrites the model values inside every
+\* variable and picks each state's representative from the whole state, so a
+\* model value in act makes the VIEW merge fewer states: LeafFoldPark went
+\* from 2,918,132 to 4,336,451 distinct states. Strings are not rewritten.
+\* In English: a step the coordinator never sees, made by process p.
+\* Literally: a record with the step's name and the process.
+Sh(n, p) == [shell |-> n, by |-> ToString(p)]
+
+\* In English: the coordinator input op, fed by the writer w (Begin, Finish,
+\* Publish, PublishDone); Publish also names the generation it asks for.
+\* Literally: a record whose input field is itself a record.
+WIn(op, w) == [input |-> [op |-> op, writer |-> ToString(w)]]
+
+\* In English: the coordinator input Pin or Unpin of generation g, by p.
+\* Literally: the same shape, with the process p in by and the generation in
+\* gen.
+PIn(op, p, g) == [input |-> [op |-> op, by |-> ToString(p), gen |-> g]]
+
+\* In English: every step one process can take, each with the act it sets.
+\* Fairness is per process. A step of the old fence (Fold = "fence") is a
+\* shell step: the fence is not the coordinator. In a fold, WFinish is the
+\* coordinator's Finish; a Publish asks for the next generation, which the
+\* ls lock keeps unique between the request and PublishDone.
+\* Literally: each action conjoined with the assignment of act'.
+WAny(w) ==
+    \/ WStart(w) /\ act' = Sh("Start", w)
+    \/ WBegin(w) /\ act' = Sh("FenceBegin", w)
+    \/ WCommit(w) /\ act' = Sh("Commit", w)
+    \/ WP1(w) /\ act' = Sh("LockPublish", w)
+    \/ WP2(w) /\ act' = Sh("FencePublish", w)
+    \/ WFinish(w) /\ act' = IF Fold = "fence" THEN Sh("FenceFinish", w)
+                                              ELSE WIn("Finish", w)
+    \/ WNotify(w) /\ act' = Sh("Notify", w)
+    \/ FBegin(w) /\ act' = WIn("Begin", w)
+    \/ FPub(w) /\ act' = [input |-> [op |-> "Publish", writer |-> ToString(w), gen |-> gen + 1]]
+    \/ FPubStore(w) /\ act' = WIn("PublishDone", w)
+    \/ FWake(w) /\ act' = Sh("Woken", w)
+SAny(s) ==
+    \/ SSnap(s) /\ act' = Sh("Snapshot", s)
+    \/ SLock(s) /\ act' = Sh("RLock", s)
+    \/ SLockLs(s) /\ act' = Sh("RLockLs", s)
+    \/ SCheck(s) /\ act' = Sh("Check", s)
+    \/ SMut(s) /\ act' = Sh("Mutate", s)
+    \/ SStale(s) /\ act' = Sh("Stale", s)
+    \/ FSPin(s) /\ act' = PIn("Pin", s, snapGen[s])
+    \/ FSWake(s) /\ act' = PIn("Pin", s, snapGen[s])
+    \/ FSMut(s) /\ act' = PIn("Unpin", s, snapGen[s])
+PAny(p) ==
+    \/ PTry(p) /\ act' = Sh("Try", p)
+    \/ PAwait(p) /\ act' = Sh("Await", p)
+    \/ PCheck(p) /\ act' = Sh("Recheck", p)
+    \/ PWake(p) /\ act' = Sh("Woken", p)
+    \/ PHeld(p) /\ act' = Sh("Release", p)
+    \/ PLater(p) /\ act' = Sh("ReadLs", p)
+    \/ FPTry(p) /\ act' = Sh("ReadGeneration", p)
+    \/ FPReq(p) /\ act' = PIn("Pin", p, want[p])
+    \/ FPWake(p) /\ act' = PIn("Pin", p, want[p])
+    \/ FPHeld(p) /\ act' = IF Has("PinnerReadsLs") THEN Sh("ReadLs", p)
+                                                  ELSE PIn("Unpin", p, pinGen[p])
+    \/ FPLater(p) /\ act' = PIn("Unpin", p, pinGen[p])
 
 Next ==
     \/ \E w \in Writers : WAny(w)

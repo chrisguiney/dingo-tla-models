@@ -27,6 +27,41 @@ map to JSON as: records and string-keyed functions to objects, sequences
 and tuples to arrays, sets to sorted arrays, model values to strings,
 functions over model values ("c1 :> v @@ ...") to objects.
 
+Vocabulary of the ledgerstate-leaf and ledgerstate-write specs. Inputs are
+named after the Go coordinator's methods (ledger/internal/tip/internal/state,
+machine.go); a tuple lists the fields of the "input" object after "op":
+
+  specs/ledgerstate-leaf (LedgerLeaf, Fold = "refuse" or "park"):
+    Begin(writer)           Publish(writer, gen)    PublishDone(writer)
+    Finish(writer)          Pin(by, gen)            Unpin(by, gen)
+    Publish asks for gen = the published generation + 1. Pin is also the
+    input of a parked request that wakes and asks again; a refused Pin
+    changes no coordinator state. "by" names the session or pinner.
+  specs/ledgerstate-write (LedgerWrite, Mode = "target", Plan = "machine"):
+    Request(by, level, kind)   Leave(by, levels)   Abandon(by, level)
+    Committing(by)  StepsStarted(by)  StepsDone(by)  Seal(by)
+    level is "Boundary" or "Write", levels a list of them (write first),
+    kind a turns.Kind name (Chunk, Rollover, PeerRewind, IteratorRollback,
+    Reconcile, RecoveryRewind, Close). "by" is the model's goroutine
+    (apply, peer, recov, closer); a ticket is the pair (by, level). A turn
+    is granted as an effect of Request or Leave, so the grant step is
+    {"shell": "Granted", "by", "level"}, not an input, except under
+    FuseTurn, where the free turn's Request is the grant. Seal is the step
+    where the closer holds the boundary and stores the flag. StepsDone is
+    the last post-commit step of the holder's transaction; an earlier step
+    is {"perform": "PostCommitStep", "by", "n"}. The write spec has no pins,
+    transition count or publication counter (the fence is a lock), so
+    Pin, Unpin, Begin, Finish, Publish and PublishDone are not inputs of
+    its traces and its "gen" does not follow the coordinator's (it moves at
+    the first publish step, the coordinator's at PublishDone): compare only
+    the turn state (stage and the queue) of a write trace.
+    Every other step is {"shell": action name, "by": goroutine}, or
+    {"env": "BlockArrives" | "ChainEnds"}; step 0 is {"init": true}.
+  specs/ledgerstate-write/TruncateCallbacks has no coordinator: its steps
+    are {"perform": "Open" | "Commit" | "Callback" (with "cb") | "Finish"},
+    {"shell": "LaneTake" | "Scan" | "Store", "by"} and {"env": "ReadStart" |
+    "ReadEnd"}.
+
 Usage: scripts/model-traces.py simulate specs/ledgerstate-net/X.cfg \
            --num 20 --depth 60 --seed 1 --out corpus/blockfetch
 """
@@ -228,7 +263,9 @@ def counterexample(a):
                     continue
                 break
             lines.append(l)
-        states.append(parse_state(lines))
+        st = parse_state(lines)
+        if st:  # "State N: Stuttering" ends a liveness trace and has no variables
+            states.append(st)
     stem = os.path.basename(a.cfg)[:-4]
     d = doc(a.cfg, tla, "counterexample", states, None, violated, len(states) - 1)
     with open(os.path.join(a.out, f"{stem}.cex.json"), "w") as w:

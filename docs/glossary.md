@@ -313,6 +313,19 @@ Plain-language definitions, with a Go comparison where one helps.
   state per family of renamings. `Permutations(S)` is every one-to-one map of
   `S` onto itself. Not allowed with liveness properties.
 
+**`VIEW vw`** (config)
+: Tells TLC which part of a state to fingerprint. Two states whose views are
+  equal count as one, so a `VIEW` that leaves out a variable nothing reads
+  (`act`) merges only states that behave the same. Used with `act`; it can
+  hide a bug if the dropped part is ever read, so each config that sets one
+  says why it is safe.
+
+**`act`** (variable)
+: A variable every action sets to a record naming the step it took, for the
+  trace exporter (`scripts/model-traces.py`). `{input: ...}` is an input of
+  the Go coordinator, `{perform: ...}` an effect the shell carried out,
+  `{shell: ...}` and `{env: ...}` the rest. No action or property reads it.
+
 **Refinement**
 : One spec refines another when every behaviour of the first, seen through
   a mapping of its variables onto the second's, is a behaviour of the second

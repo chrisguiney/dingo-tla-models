@@ -1127,3 +1127,19 @@ first machine commit proposed were taken by the leaf fold, so these continue
 after them. D64 and DC46 are the rollback README's pending rows (that README
 proposed no id; the branch's `ledgerstate-net` rows took D60-D63 and DC44-DC45
 first); D65 and DC47 are this change's.
+
+## Trace export: the `act` variable
+
+Every action sets `act` (`TurnAct`, `Sh` in `LedgerWrite.tla`; the group
+definitions `Apply`, `Peer`, `Recov`, `Core` carry the assignments). In the
+machine plan the turn inputs of the Go coordinator (`Request`, `Leave`,
+`Abandon`, `Committing`, `StepsStarted`, `StepsDone`, `Seal`) are read off what
+a step did to `owner`, `waitq` and `stage`; a grant is `{"shell": "Granted"}`,
+the post-commit steps before the last are `{"perform": "PostCommitStep"}`. The
+other plans, and every other step, are `{"shell": action, "by": goroutine}` or
+`{"env": ...}`. The spec has no pins, transition count or publication counter,
+so `Pin`, `Unpin`, `Begin`, `Finish`, `Publish` and `PublishDone` come from the
+`ledgerstate-leaf` traces, and this spec's `gen` is not comparable to the
+coordinator's (drift entry D67). `TruncateCallbacks.tla` sets `act` too.
+Each config carries `VIEW vw`, which drops `act` from the fingerprint, so the
+distinct states are unchanged; a submitter, worker or reader is named in `act` by `ToString`, not as a model value, which would make `VIEW` with `SYMMETRY` merge fewer states.

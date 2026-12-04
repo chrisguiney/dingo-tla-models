@@ -275,7 +275,8 @@ VARIABLES
     stage,     \* machine: stage of the write turn's transaction
     waitq,     \* machine: tickets waiting for a turn, oldest first
     mi,        \* machine: process -> post-commit steps it has run
-    ms         \* machine: process -> the live-set change its commit staged
+    ms,        \* machine: process -> the live-set change its commit staged
+    act        \* the step taken, for trace export (write-only: see vw)
 
 \* In English: "Every variable, for stuttering steps."
 \* Literally: "the tuple of all variables."
@@ -283,7 +284,19 @@ vars == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
           rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
           applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj, rres,
           rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
-          okExcl, ro, stage, waitq, mi, ms>>
+          okExcl, ro, stage, waitq, mi, ms, act>>
+
+\* In English: "Everything but act. act is written by every step and read by
+\* no action and no property, so a VIEW without it merges only states that
+\* behave identically: the counts of distinct states do not change, and the
+\* trace exporter still sees act on the states it prints."
+\* Literally: "the tuple of every variable except act. A VIEW is the part of
+\* a state TLC fingerprints; two states with the same view count as one."
+vw == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
+        rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+        applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj, rres,
+        rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
+        okExcl, ro, stage, waitq, mi, ms>>
 
 \* In English: "The machine's own variables: the stage of the write turn's
 \* transaction, the queue of tickets, and the per-process step cursor and
@@ -767,10 +780,100 @@ Init ==
     /\ mi = [p \in {"apply", "peer", "recov"} |-> 0]
     /\ ms = [p \in {"apply", "peer", "recov"} |->
                [add |-> {}, del |-> {}, pend |-> FALSE]]
+    /\ act = [init |-> TRUE]
 
 \* In English: "Move goroutine p to step l."
 \* Literally: "pc next is pc with p mapped to l."
 Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
+
+-----------------------------------------------------------------------------
+(* The step taken (act), for trace export *)
+
+\* scripts/model-traces.py documents the vocabulary. In the machine plan a
+\* step of a goroutine that asks for, holds or leaves a turn is an input of
+\* the Go coordinator (ledger/internal/tip/internal/state, machine.go), named
+\* after its method; every other step is a shell step, an effect the shell
+\* performs, or an environment step. The turn inputs are read off what the
+\* step did to the owner, the ticket queue and the stage, so no action needs
+\* its own label. The pins, the transition count and the publication counter
+\* of the coordinator are not variables here (the fence is a lock and a
+\* publication a lock pair), so Pin, Unpin, Begin, Finish, Publish and
+\* PublishDone are inputs of LedgerLeaf's traces, not of these.
+
+\* A goroutine that is a model value (a submitter, a worker, a reader) is
+\* named by ToString, a string: TLC's symmetry reduction rewrites the model
+\* values inside every variable and picks each state's representative from the
+\* whole state, so a model value in act makes the VIEW merge fewer states.
+\* In English: "A step the coordinator never sees, made by process p."
+\* Literally: "a record with the step's name and the process."
+Sh(n, p) == [shell |-> n, by |-> p]
+
+\* In English: "The name Go's turns package gives a level."
+\* Literally: "Boundary for b, Write for w."
+LvName(lv) == IF lv = "b" THEN "Boundary" ELSE "Write"
+
+\* In English: "The kind of operation process p's turn request is for (the
+\* turns.Kind constants): the apply goroutine runs chunks, the rollover and
+\* the iterator rollback; peer is the chain-sync or recovery rewind; recov is
+\* the reconciliation; closer is Close."
+\* Literally: "a name chosen by p and its step."
+KindOf(p) ==
+    CASE p = "apply" /\ pc[p] \in {"a_hq", "a_hw"} -> "IteratorRollback"
+      [] p = "apply" /\ (pc[p] = "a_rq" \/ ro = "live") -> "Rollover"
+      [] p = "apply" -> "Chunk"
+      [] p = "closer" -> "Close"
+      [] p = "peer" -> IF PeerKind = "peer" THEN "PeerRewind"
+                                             ELSE "RecoveryRewind"
+      [] p = "recov" -> "Reconcile"
+      [] OTHER -> "Chunk"
+
+\* In English: "The turns the step gave to p, and the turns it took from p."
+\* Literally: "the turn locks (rbm, tem) whose owner next is p and was not,
+\*   and the ones whose owner was p and next is not."
+Gained(p) == {l \in {"rbm", "tem"} : owner[l] # p /\ owner'[l] = p}
+Lost(p) == {l \in {"rbm", "tem"} : owner[l] = p /\ owner'[l] # p}
+
+\* In English: "The levels p left in this step, write turn first (the
+\* coordinator refuses to leave the boundary while its write turn is inside)."
+\* Literally: "a sequence of Write and Boundary names."
+LeftLevels(p) ==
+    (IF "tem" \in Lost(p) THEN <<"Write">> ELSE <<>>)
+    \o (IF "rbm" \in Lost(p) THEN <<"Boundary">> ELSE <<>>)
+
+\* In English: "The act of a step by p in the machine plan: Committing,
+\* StepsStarted or StepsDone when the stage of the write turn's transaction
+\* moved there; Leave when p gave up a turn; Abandon when its waiting ticket
+\* went without a grant; Request when it joined the queue; a grant is not an
+\* input (the shell wakes the waiter), except under FuseTurn, where a free
+\* turn is granted by the Request itself. Any other step, and every step of
+\* the other plans, is dflt."
+\* Literally: "dflt unless the machine is on and the step changed the stage,
+\*   the owners or the queue; the first of those that applies names the act."
+TurnAct(p, dflt) ==
+    IF ~Machine THEN dflt
+    ELSE IF stage' = "committing" /\ stage # "committing"
+      THEN [input |-> [op |-> "Committing", by |-> p]]
+    ELSE IF stage' = "stepping" /\ stage # "stepping"
+      THEN [input |-> [op |-> "StepsStarted", by |-> p]]
+    ELSE IF stage' = "stepped" /\ stage # "stepped"
+      THEN [input |-> [op |-> "StepsDone", by |-> p]]
+    ELSE IF Lost(p) # {}
+      THEN [input |-> [op |-> "Leave", by |-> p, levels |-> LeftLevels(p)]]
+    ELSE IF Len(waitq') < Len(waitq) /\ Gained(p) = {}
+      THEN LET lv == CHOOSE v \in {"b", "w"} :
+                       Queued(p, v)
+                       /\ ~(\E i \in 1..Len(waitq') : waitq'[i] = Ticket(p, v))
+           IN [input |-> [op |-> "Abandon", by |-> p, level |-> LvName(lv)]]
+    ELSE IF Len(waitq') > Len(waitq)
+      THEN [input |-> [op |-> "Request", by |-> p,
+                       level |-> LvName(waitq'[Len(waitq')].lv), kind |-> KindOf(p)]]
+    ELSE IF Gained(p) # {}
+      THEN LET l == CHOOSE x \in Gained(p) : TRUE
+           IN IF waitq' = waitq
+                THEN [input |-> [op |-> "Request", by |-> p,
+                                 level |-> LvName(Lv(l)), kind |-> KindOf(p)]]
+                ELSE [shell |-> "Granted", by |-> p, level |-> LvName(Lv(l))]
+    ELSE dflt
 
 -----------------------------------------------------------------------------
 (* The chain: blocks arrive (block fetch adds them to the primary chain). *)
@@ -1318,12 +1421,32 @@ ApplyDone ==
 \* In English: "Any step of the apply goroutine."
 \* Literally: "the disjunction of its actions."
 Apply == ~ReplayBusy /\
-         (ApplyGather \/ ApplyStart \/ ApplyBegin \/ ApplyLockW \/ ApplyCheck
-          \/ ApplyPrePub \/ ApplySubmit \/ ApplyResult \/ ApplyPub1
-          \/ ApplyPub2 \/ ApplyHeal \/ ApplyHealTrunc \/ ApplyHealUndo
-          \/ ApplyHeal1 \/ ApplyDone
-          \/ ApplyHealGrantB \/ ApplyHealGrantW \/ ApplyHealSkip \/ ApplyStep \/ ApplyLeave \/ TurnReq("apply")
-          \/ ApplyStartRo \/ ApplyRoGrant \/ ApplyRoGate)
+         (
+     \/ ApplyGather /\ act' = TurnAct("apply", Sh("ApplyGather", "apply"))
+     \/ ApplyStart /\ act' = TurnAct("apply", Sh("ApplyStart", "apply"))
+     \/ ApplyBegin /\ act' = TurnAct("apply", Sh("ApplyBegin", "apply"))
+     \/ ApplyLockW /\ act' = TurnAct("apply", Sh("ApplyLockW", "apply"))
+     \/ ApplyCheck /\ act' = TurnAct("apply", Sh("ApplyCheck", "apply"))
+     \/ ApplyPrePub /\ act' = TurnAct("apply", Sh("ApplyPrePub", "apply"))
+     \/ ApplySubmit /\ act' = TurnAct("apply", Sh("ApplySubmit", "apply"))
+     \/ ApplyResult /\ act' = TurnAct("apply", Sh("ApplyResult", "apply"))
+     \/ ApplyPub1 /\ act' = TurnAct("apply", Sh("ApplyPub1", "apply"))
+     \/ ApplyPub2 /\ act' = TurnAct("apply", Sh("ApplyPub2", "apply"))
+     \/ ApplyHeal /\ act' = TurnAct("apply", Sh("ApplyHeal", "apply"))
+     \/ ApplyHealTrunc /\ act' = TurnAct("apply", Sh("ApplyHealTrunc", "apply"))
+     \/ ApplyHealUndo /\ act' = TurnAct("apply", Sh("ApplyHealUndo", "apply"))
+     \/ ApplyHeal1 /\ act' = TurnAct("apply", Sh("ApplyHeal1", "apply"))
+     \/ ApplyDone /\ act' = TurnAct("apply", Sh("ApplyDone", "apply"))
+     \/ ApplyHealGrantB /\ act' = TurnAct("apply", Sh("ApplyHealGrantB", "apply"))
+     \/ ApplyHealGrantW /\ act' = TurnAct("apply", Sh("ApplyHealGrantW", "apply"))
+     \/ ApplyHealSkip /\ act' = TurnAct("apply", Sh("ApplyHealSkip", "apply"))
+     \/ ApplyStep /\ act' = TurnAct("apply", [perform |-> "PostCommitStep", by |-> "apply", n |-> mi["apply"] + 1])
+     \/ TurnReq("apply") /\ act' = TurnAct("apply", Sh("TurnReq", "apply"))
+     \/ ApplyLeave /\ act' = TurnAct("apply", Sh("ApplyLeave", "apply"))
+     \/ ApplyStartRo /\ act' = TurnAct("apply", Sh("ApplyStartRo", "apply"))
+     \/ ApplyRoGrant /\ act' = TurnAct("apply", Sh("ApplyRoGrant", "apply"))
+     \/ ApplyRoGate /\ act' = TurnAct("apply", Sh("ApplyRoGate", "apply"))
+         )
 
 -----------------------------------------------------------------------------
 (* The peer-driven rollback [D4] *)
@@ -1641,11 +1764,26 @@ PeerPub2 ==
 
 \* In English: "Any step of the peer rollback."
 \* Literally: "the disjunction of its actions."
-Peer == PeerStart \/ PeerBegin \/ PeerGather \/ PeerLockF \/ PeerLockW
-        \/ PeerIntent \/ PeerUndo \/ PeerRead
-        \/ PeerLockW2 \/ PeerSub \/ PeerResult \/ PeerPub1 \/ PeerPub2
-        \/ PeerStartM \/ PeerGrantB \/ PeerAbandon \/ PeerStep
-        \/ PeerSealCheck \/ TurnReq("peer")
+Peer ==
+    \/ PeerStart /\ act' = TurnAct("peer", Sh("PeerStart", "peer"))
+    \/ PeerBegin /\ act' = TurnAct("peer", Sh("PeerBegin", "peer"))
+    \/ PeerGather /\ act' = TurnAct("peer", Sh("PeerGather", "peer"))
+    \/ PeerLockF /\ act' = TurnAct("peer", Sh("PeerLockF", "peer"))
+    \/ PeerLockW /\ act' = TurnAct("peer", Sh("PeerLockW", "peer"))
+    \/ PeerIntent /\ act' = TurnAct("peer", Sh("PeerIntent", "peer"))
+    \/ PeerUndo /\ act' = TurnAct("peer", Sh("PeerUndo", "peer"))
+    \/ PeerRead /\ act' = TurnAct("peer", Sh("PeerRead", "peer"))
+    \/ PeerLockW2 /\ act' = TurnAct("peer", Sh("PeerLockW2", "peer"))
+    \/ PeerSub /\ act' = TurnAct("peer", Sh("PeerSub", "peer"))
+    \/ PeerResult /\ act' = TurnAct("peer", Sh("PeerResult", "peer"))
+    \/ PeerPub1 /\ act' = TurnAct("peer", Sh("PeerPub1", "peer"))
+    \/ PeerPub2 /\ act' = TurnAct("peer", Sh("PeerPub2", "peer"))
+    \/ PeerStartM /\ act' = TurnAct("peer", Sh("PeerStartM", "peer"))
+    \/ PeerGrantB /\ act' = TurnAct("peer", Sh("PeerGrantB", "peer"))
+    \/ PeerAbandon /\ act' = TurnAct("peer", Sh("PeerAbandon", "peer"))
+    \/ PeerStep /\ act' = TurnAct("peer", [perform |-> "PostCommitStep", by |-> "peer", n |-> mi["peer"] + 1])
+    \/ PeerSealCheck /\ act' = TurnAct("peer", Sh("PeerSealCheck", "peer"))
+    \/ TurnReq("peer") /\ act' = TurnAct("peer", Sh("TurnReq", "peer"))
 
 -----------------------------------------------------------------------------
 (* The applied-state rollback [D5]: the mutex is held throughout. *)
@@ -1893,12 +2031,23 @@ RecovPub2 ==
 
 \* In English: "Any step of the reconciliation rollback."
 \* Literally: "the disjunction of its actions."
-Recov == RecovStart \/ RecovBegin \/ RecovLock \/ RecovView \/ RecovFence
-         \/ RecovSub \/ RecovResult
-         \/ RecovUndo
-         \/ RecovPub1 \/ RecovPub2
-         \/ RecovStartM \/ RecovGrantB \/ RecovAbandon \/ RecovLockM
-         \/ RecovStep \/ TurnReq("recov")
+Recov ==
+    \/ RecovStart /\ act' = TurnAct("recov", Sh("RecovStart", "recov"))
+    \/ RecovBegin /\ act' = TurnAct("recov", Sh("RecovBegin", "recov"))
+    \/ RecovLock /\ act' = TurnAct("recov", Sh("RecovLock", "recov"))
+    \/ RecovView /\ act' = TurnAct("recov", Sh("RecovView", "recov"))
+    \/ RecovFence /\ act' = TurnAct("recov", Sh("RecovFence", "recov"))
+    \/ RecovSub /\ act' = TurnAct("recov", Sh("RecovSub", "recov"))
+    \/ RecovResult /\ act' = TurnAct("recov", Sh("RecovResult", "recov"))
+    \/ RecovUndo /\ act' = TurnAct("recov", Sh("RecovUndo", "recov"))
+    \/ RecovPub1 /\ act' = TurnAct("recov", Sh("RecovPub1", "recov"))
+    \/ RecovPub2 /\ act' = TurnAct("recov", Sh("RecovPub2", "recov"))
+    \/ RecovStartM /\ act' = TurnAct("recov", Sh("RecovStartM", "recov"))
+    \/ RecovGrantB /\ act' = TurnAct("recov", Sh("RecovGrantB", "recov"))
+    \/ RecovAbandon /\ act' = TurnAct("recov", Sh("RecovAbandon", "recov"))
+    \/ RecovLockM /\ act' = TurnAct("recov", Sh("RecovLockM", "recov"))
+    \/ RecovStep /\ act' = TurnAct("recov", [perform |-> "PostCommitStep", by |-> "recov", n |-> mi["recov"] + 1])
+    \/ TurnReq("recov") /\ act' = TurnAct("recov", Sh("TurnReq", "recov"))
 
 -----------------------------------------------------------------------------
 (* Background submitters [D6] *)
@@ -2001,8 +2150,14 @@ SubResult(s) ==
 
 \* In English: "Any step of background submitter s."
 \* Literally: "the disjunction of its actions."
-Sub(s) == SubStart(s) \/ SubFence(s) \/ SubOpen(s) \/ SubCommit(s)
-          \/ SubLockW(s) \/ SubSub(s) \/ SubResult(s)
+Sub(s) ==
+    \/ SubStart(s) /\ act' = Sh("SubStart", ToString(s))
+    \/ SubFence(s) /\ act' = Sh("SubFence", ToString(s))
+    \/ SubOpen(s) /\ act' = Sh("SubOpen", ToString(s))
+    \/ SubCommit(s) /\ act' = Sh("SubCommit", ToString(s))
+    \/ SubLockW(s) /\ act' = Sh("SubLockW", ToString(s))
+    \/ SubSub(s) /\ act' = Sh("SubSub", ToString(s))
+    \/ SubResult(s) /\ act' = Sh("SubResult", ToString(s))
 
 -----------------------------------------------------------------------------
 (* Pool workers [D1] [D2] *)
@@ -2212,8 +2367,14 @@ WorkExit(w) ==
 
 \* In English: "Any step of worker w."
 \* Literally: "the disjunction of its actions."
-Work(w) == WorkTake(w) \/ WorkOpen(w) \/ WorkFence(w) \/ WorkCommit(w)
-           \/ WorkPost(w) \/ WorkResult(w) \/ WorkExit(w)
+Work(w) ==
+    \/ WorkTake(w) /\ act' = Sh("WorkTake", ToString(w))
+    \/ WorkOpen(w) /\ act' = Sh("WorkOpen", ToString(w))
+    \/ WorkFence(w) /\ act' = Sh("WorkFence", ToString(w))
+    \/ WorkCommit(w) /\ act' = Sh("WorkCommit", ToString(w))
+    \/ WorkPost(w) /\ act' = Sh("WorkPost", ToString(w))
+    \/ WorkResult(w) /\ act' = Sh("WorkResult", ToString(w))
+    \/ WorkExit(w) /\ act' = Sh("WorkExit", ToString(w))
 
 -----------------------------------------------------------------------------
 (* Header admission: chainsyncMutex, the generation pin, then the inner lock *)
@@ -2297,7 +2458,12 @@ HdrEnd ==
 
 \* In English: "Any step of header admission."
 \* Literally: "the disjunction of its actions."
-Hdr == HdrStart \/ HdrPin \/ HdrRefuse \/ HdrInner \/ HdrEnd
+Hdr ==
+    \/ HdrStart /\ act' = Sh("HdrStart", "hdr")
+    \/ HdrPin /\ act' = Sh("HdrPin", "hdr")
+    \/ HdrRefuse /\ act' = Sh("HdrRefuse", "hdr")
+    \/ HdrInner /\ act' = Sh("HdrInner", "hdr")
+    \/ HdrEnd /\ act' = Sh("HdrEnd", "hdr")
 
 -----------------------------------------------------------------------------
 (* Tip readers, the ordered-lane subscriber and Close *)
@@ -2428,8 +2594,14 @@ CloseSealRel ==
 
 \* In English: "Any sealing step of Close."
 \* Literally: "the disjunction of its actions and its ticket request."
-CloseSeal == CloseSealReq \/ CloseSealGrant \/ CloseSealRel
-             \/ TurnReq("closer")
+CloseSeal ==
+    \/ CloseSealReq /\ act' = Sh("CloseSealReq", "closer")
+    \* the flag is stored while the closer holds the boundary: turns.Seal
+    \/ CloseSealGrant /\ act' = IF Machine
+                                THEN [input |-> [op |-> "Seal", by |-> "closer"]]
+                                ELSE Sh("CloseSealGrant", "closer")
+    \/ CloseSealRel /\ act' = TurnAct("closer", Sh("CloseSealRel", "closer"))
+    \/ TurnReq("closer") /\ act' = TurnAct("closer", Sh("TurnReq", "closer"))
 
 \* In English: "Close returns once every worker has exited."
 \* Literally: "closer is at c_wait and every worker is done; closer goes to
@@ -2470,17 +2642,43 @@ Terminated ==
     /\ \A p \in Procs \ Readers : pc[p] = "done" \/ (p = "hdr" /\ pc[p] = "h_failed")
     /\ \A r \in Readers : pc[r] = "rd_idle"
 
+\* In English: "The chain's steps (blocks arrive, or the chain ends), with
+\* their act."
+\* Literally: "the five actions, each conjoined with the assignment of act next."
+Ext ==
+    \/ ExtAdd /\ act' = [env |-> "BlockArrives"]
+    \/ ExtLockW /\ act' = Sh("ExtLockW", "ext")
+    \/ ExtLockI /\ act' = Sh("ExtLockI", "ext")
+    \/ ExtAddU /\ act' = [env |-> "BlockArrives"]
+    \/ ExtDone /\ act' = [env |-> "ChainEnds"]
+
+\* In English: "The subscriber's steps, with their act."
+\* Literally: "the two actions, each conjoined with the assignment of act next."
+Subscribe ==
+    \/ SubscriberTake /\ act' = Sh("SubscriberTake", "sub")
+    \/ SubscriberDone /\ act' = Sh("SubscriberDone", "sub")
+
+\* In English: "Close's steps, with their act."
+\* Literally: "the shut, join and sealing steps."
+Close ==
+    \/ CloseShut /\ act' = Sh("CloseShut", "closer")
+    \/ CloseJoin /\ act' = Sh("CloseJoin", "closer")
+    \/ CloseSeal
+
 \* In English: "Some goroutine takes a step."
 \* Literally: "the disjunction of every action of every goroutine."
 Core ==
-    \/ ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU \/ ExtDone \/ Apply \/ Peer
+    \/ Ext
+    \/ Apply \/ Peer
     \/ Recov \/ Hdr
     \/ \E s \in Submitters : Sub(s)
     \/ \E w \in Workers : Work(w)
-    \/ \E r \in Readers : ReadStart(r) \/ ReadEnd(r)
-    \/ SubscriberTake \/ SubscriberDone \/ CloseShut \/ CloseJoin
-    \/ CloseSeal
-    \/ AsyncSets
+    \/ \E r \in Readers :
+          \/ ReadStart(r) /\ act' = Sh("ReadStart", ToString(r))
+          \/ ReadEnd(r) /\ act' = Sh("ReadEnd", ToString(r))
+    \/ Subscribe
+    \/ Close
+    \/ AsyncSets /\ act' = Sh("AsyncSets", "async")
 
 \* In English: "The rollover's state follows the apply goroutine's step, so no
 \* action needs to mention it: it becomes live when the apply goroutine
@@ -2512,14 +2710,13 @@ Spec == Init /\ [][Next]_vars
 \*   each submitter, each worker, the subscriber and Close." Each fair action is
 \*   conjoined with RoTrack so that its next-state relation assigns every
 \*   variable (the rollover's state is set only there).
-FairSpec == Spec /\ WF_vars((ExtAdd \/ ExtLockW \/ ExtLockI \/ ExtAddU
-                           \/ ExtDone) /\ RoTrack)
+FairSpec == Spec /\ WF_vars(Ext /\ RoTrack)
             /\ WF_vars(Hdr /\ RoTrack) /\ WF_vars(Apply /\ RoTrack)
             /\ WF_vars(Peer /\ RoTrack) /\ WF_vars(Recov /\ RoTrack)
             /\ \A s \in Submitters : WF_vars(Sub(s) /\ RoTrack)
             /\ \A w \in Workers : WF_vars(Work(w) /\ RoTrack)
-            /\ WF_vars((SubscriberTake \/ SubscriberDone) /\ RoTrack)
-            /\ WF_vars((CloseShut \/ CloseJoin \/ CloseSeal) /\ RoTrack)
+            /\ WF_vars(Subscribe /\ RoTrack)
+            /\ WF_vars(Close /\ RoTrack)
 
 -----------------------------------------------------------------------------
 (* Properties *)
