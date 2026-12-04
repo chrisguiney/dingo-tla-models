@@ -2743,6 +2743,25 @@ that ticket as a stale route (`Route{owner, ticket, stale: true}`), so
 nothing. The candidate's request is left alone, and its own event, which
 comes next, is its.
 
+**BeginOrder (D72, DC52).** The repair above is what Go does since
+`e83bf489c`: `Owner` takes the oldest unbound request of the connection by
+begin order (ticket sequence), the released ones included. `Attribute = "all"`
+cannot be written in Go: it knows the event's own request (`own`) before its
+dispatch has returned the ID. `Attribute = "begin"` is the Go-observable rule:
+the choice reads only bound IDs, released IDs and the begin order of the
+unbound requests, and the route names the request it chose (`k`).
+`EventToItsRequest` says an event of a request the table still holds without
+an ID goes to that request. The peer answers a connection's requests in the
+order they were sent, and the begin order is not the send order: a released
+request's `SendRange` waits in one caller while the candidate's request,
+begun later, is sent by another. `BeginOrderBug` fails `EventToItsRequest` in
+15 steps: begin the batch on `c1`, bind it (the alternative begins on `c2`,
+its `SendRange` not yet performed), an expiry releases both, the continuation
+begins on `c2` and is sent first, the peer answers it, and `Owner` gives the
+event to the older released alternative. The run stops at the first
+misattributed event: what the wrong request then does is not modelled. The
+other configs still use `"all"` until the send order replaces it.
+
 **ErrInserting (D71, DC51).** `Begin` refuses a start while an insert is
 unanswered (`ErrInserting`, after the busy, claimed and not-idle refusals)
 and `awaitIdle` waits with no time limit for the view to show none.

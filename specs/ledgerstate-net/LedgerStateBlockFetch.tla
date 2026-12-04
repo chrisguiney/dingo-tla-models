@@ -132,9 +132,12 @@ CONSTANTS
                     \* before the code, kept for comparison)
     Attribute,      \* which unbound requests of a connection a terminal event
                     \* is attributed to when the dispatches have not returned:
-                    \* "all" (the oldest of the live and the released ones:
-                    \* the fix); "live" (the oldest live one only: Dingo's
-                    \* requests.Machine.Owner at c0aae9ab9)
+                    \* "begin" (the oldest of the live and the released ones by
+                    \* begin order: Dingo's requests.Machine.Owner at
+                    \* e83bf489c); "live" (the oldest live one only: Owner at
+                    \* c0aae9ab9); "all" (the oldest of both, with the event's
+                    \* own request known: an oracle no Go code can run, kept
+                    \* until the send order replaces it)
     InsertGate,     \* a batch start is refused while the chain has blocks it
                     \* has not answered for, and the caller waits for the
                     \* answer ("refuse": Dingo's ErrInserting at c0aae9ab9);
@@ -221,7 +224,7 @@ NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE,
            over |-> FALSE, altShort |-> FALSE, reVer |-> FALSE,
            foreign |-> FALSE, gOld |-> FALSE, vlost |-> FALSE, lend |-> FALSE,
-           lendNR |-> FALSE]
+           lendNR |-> FALSE, wrongReq |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -372,24 +375,53 @@ Undrained(t, y) == \E d \in t.dr \cup t.du : d.c = y
 Free(t, x, o) == IF x # None /\ t.cl[x] = o /\ Idle(t, x) THEN [t EXCEPT !.cl[x] = "N"] ELSE t
 
 \* In English: "Owner(conn, id), inside the step: a bound ID goes to its
-\* owner; a released one is stale; otherwise the owner of the connection's
-\* oldest unbound request, else Batches."
+\* owner; a released one is stale; otherwise the oldest of the connection's
+\* requests whose dispatch has not returned, else Batches. k is the request
+\* the event is given to (0: none). The request's own ID is unknown to the
+\* machine while it is unbound, so with Attribute "begin" the choice reads
+\* only what Go has: the begin order (the ticket's sequence, here the
+\* request's id as a ticket) of the live unbound requests (requests.Machine
+\* link.reqs with no ID) and of the released ones whose dispatch has not
+\* returned (link.unbound, here the du entries not ended by an event). A
+\* released one that wins is stale; its terminal event moves it to the
+\* ended set (Settle), so it is no longer a candidate. Attribute "all" is
+\* the oracle that knew the event's own request (own) and is not Go."
 OwnerOf(t, x, id) ==
     LET B == {r \in t.out : r.id = id /\ r.bd}
         R == {r \in t.rel : r.id = id}
         U == {r \in t.out : r.c = x /\ ~r.bd}
         \* the released requests of x whose dispatch has not returned and
         \* whose terminal event has not been handled (requests/machine.go:
-        \* link.unbound); Attribute "all" lets them take an event as well
+        \* link.unbound); Attribute "all" and "begin" let them take an event
         D == {u \in t.du : u.c = x /\ u.by = 0}
         olderD == /\ Attribute = "all" /\ D # {}
                   /\ \A r \in U : \E u \in D : u.id < r.id
         own == \E r \in t.out : r.id = id
-    IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE]
-         [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE]
-         [] olderD /\ ~own -> [o |-> "B", st |-> TRUE]
-         [] U # {} -> [o |-> (CHOOSE r \in U : \A s \in U : r.id <= s.id).o, st |-> FALSE]
-         [] OTHER -> [o |-> "B", st |-> FALSE]
+        Pool == {[key |-> r.id, id |-> r.id, lv |-> TRUE, o |-> r.o] : r \in U}
+                \cup {[key |-> u.id, id |-> u.id, lv |-> FALSE, o |-> "B"] : u \in D}
+        P == CHOOSE p \in Pool : \A q \in Pool : p.key <= q.key
+    IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE, k |-> id]
+         [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE, k |-> id]
+         [] Attribute = "begin" /\ Pool # {} -> [o |-> P.o, st |-> ~P.lv, k |-> P.id]
+         [] olderD /\ ~own -> [o |-> "B", st |-> TRUE, k |-> 0]
+         [] Attribute # "begin" /\ U # {} ->
+              LET r0 == CHOOSE r \in U : \A s \in U : r.id <= s.id
+              IN [o |-> r0.o, st |-> FALSE, k |-> IF Attribute = "live" THEN r0.id ELSE 0]
+         [] OTHER -> [o |-> "B", st |-> FALSE, k |-> 0]
+
+\* In English: "The event of a request the machine still has without an ID
+\* (live and unbound, or released and not yet bound or ended)."
+UnboundOwn(t, id) ==
+    \/ \E r \in t.out : r.id = id /\ ~r.bd
+    \/ \E u \in t.du : u.id = id /\ u.by = 0
+
+\* In English: "A released unbound request that took its terminal event is
+\* ended by it (Settle moves it from unbound to ended, marked by the event):
+\* it no longer takes events."
+SettleD(t, rt, e) ==
+    IF Attribute = "begin" /\ rt.st /\ e.k = "e"
+    THEN [t EXCEPT !.du = {IF u.id = rt.k /\ u.by = 0 THEN [u EXCEPT !.by = e.id] ELSE u : u \in @}]
+    ELSE t
 
 \* In English: "Base's routing (LedgerStateBlocks C5), on the same state."
 C5(x, id) ==
@@ -1068,6 +1100,7 @@ SubEvent(x) ==
     /\ LET e == Head(srv[x])
            rt == OwnerOf(rq, x, e.id)
            h0 == [hist EXCEPT !.misroute = @ \/ (~rt.st /\ rt.o # C5(x, e.id)),
+                              !.wrongReq = @ \/ (Attribute = "begin" /\ rt.k # e.id /\ UnboundOwn(rq, e.id)),
                               !.altMis = @ \/ (/\ \E r \in rq.out : r.id = e.id
                                                /\ \/ e.s = "A" /\ rt.o = "C"
                                                   \/ e.s = "C" /\ rt.o = "B")]
@@ -1082,8 +1115,9 @@ SubEvent(x) ==
                  LET c == CandEff(DrainedBy(rq, x, e.id, e.k), x, e.id, e.k, rt.st) IN
                  Out("sub", c.t, bt, c.q, c.e, [h0 EXCEPT !.cfor = @ \/ c.cfor], a)
             [] ~cur ->
-                 Out("sub", DrainedBy(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
-                                      ELSE rq, x, e.id, e.k), bt, cd, <<>>, h1, a)
+                 Out("sub", SettleD(DrainedBy(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
+                                              ELSE rq, x, e.id, e.k), rt, e),
+                     bt, cd, <<>>, h1, a)
             [] e.k = "b" ->
                  LET T == {bt.tk, bt.shk}
                      dup == /\ DedupeAt = "arrived"
@@ -1604,6 +1638,16 @@ ContNotLost ==
     bt.cont /\ pc["fw"] = "loop" /\ Rest("fw") => env.wake \/ PendFxOf("WakeLoop")
 ForkNotLost ==
     ForkOn /\ cd.fe > 0 /\ pc["fk"] = "sl" => env.frk \/ PendFxOf("ForkReady")
+
+\* In English: "EventToItsRequest: an event of a request the machine still has
+\* without an ID (live, or released before its dispatch returned) is given
+\* to that request, not to another unbound request of the connection. The
+\* peer answers a connection's requests in the order they were sent, so the
+\* route is right only if the machine orders the unbound requests the way
+\* they were sent."
+\* Literally: "no event arrives for which the route's request k differs from
+\* the event's own id while the event's request is unbound in the table."
+EventToItsRequest == ~hist.wrongReq
 
 \* In English: "DrainsEnd: no released request is left draining that no
 \* terminal event can reach: each entry of the connection's draining set
