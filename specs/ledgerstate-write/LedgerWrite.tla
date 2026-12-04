@@ -191,7 +191,9 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "Rollover", "Seal", "MultiBlock",
                       "RolloverNoBoundary", "RolloverUngated",
                       "SealNoBoundary", "FlatOrder",
-                      "FuseTurn", "HdrFuse"}
+                      "FuseTurn", "HdrFuse",
+                      "Broadcast", "WakeTakeLate", "WakeBeforeGrant",
+                      "WakeDropped"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -203,6 +205,9 @@ ASSUME Mut \cap {"Rollover", "Seal", "MultiBlock", "RolloverNoBoundary",
                  "RolloverUngated", "SealNoBoundary", "FlatOrder"} # {}
           => (Plan = "machine" /\ Mode = "target")
 ASSUME ReaderMode \in {"rlock", "atomic"}
+\* The shell's broadcast wake (Wake below) is a feature of the machine plan.
+ASSUME Mut \cap {"Broadcast", "WakeTakeLate", "WakeBeforeGrant", "WakeDropped"}
+          # {} => (Plan = "machine" /\ Mode = "target" /\ "Broadcast" \in Mut)
 
 \* In English: "The goroutines with a fixed name."
 \* Literally: "Named is the set of these six strings."
@@ -276,7 +281,8 @@ VARIABLES
     waitq,     \* machine: tickets waiting for a turn, oldest first
     mi,        \* machine: process -> post-commit steps it has run
     ms,        \* machine: process -> the live-set change its commit staged
-    act        \* the step taken, for trace export (write-only: see vw)
+    act,       \* the step taken, for trace export (write-only: see vw)
+    wk         \* machine, Wake = "broadcast": the wake protocol (WkInit)
 
 \* In English: "Every variable, for stuttering steps."
 \* Literally: "the tuple of all variables."
@@ -286,17 +292,23 @@ vars == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
           rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
           okExcl, ro, stage, waitq, mi, ms, act>>
 
-\* In English: "Everything but act. act is written by every step and read by
-\* no action and no property, so a VIEW without it merges only states that
-\* behave identically: the counts of distinct states do not change, and the
-\* trace exporter still sees act on the states it prints."
-\* Literally: "the tuple of every variable except act. A VIEW is the part of
-\* a state TLC fingerprints; two states with the same view count as one."
-vw == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
+\* In English: "Everything but act and wk. act is written by every step and
+\* read by no action and no property."
+\* Literally: "the tuple of every variable except act and wk."
+nv == <<pc, chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, owner,
         rlocks, queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
         applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj, rres,
         rcg, closed, okDurable, okMono, okChunk, okPost, okPostCom, okSets,
         okExcl, ro, stage, waitq, mi, ms>>
+
+\* In English: "The part of a state TLC fingerprints (the VIEW): everything but
+\* act. A VIEW without act merges only states that behave identically: the
+\* counts of distinct states do not change, and the trace exporter still sees
+\* act on the states it prints. wk is in it: the wake steps read it, so states
+\* that differ in wk are different states."
+\* Literally: "nv and wk. A VIEW is the part of a state TLC fingerprints; two
+\* states with the same view count as one."
+vw == <<nv, wk>>
 
 \* In English: "The machine's own variables: the stage of the write turn's
 \* transaction, the queue of tickets, and the per-process step cursor and
@@ -719,6 +731,129 @@ Pub2 ==
     /\ pubSet' = pubSet \cup {cur}
 
 -----------------------------------------------------------------------------
+(* The shape of a shell step in act (the full vocabulary is further down) *)
+
+\* In English: "A step the coordinator never sees, made by process p."
+\* Literally: "a record with the step's name and the process."
+Sh(n, p) == [shell |-> n, by |-> p]
+
+-----------------------------------------------------------------------------
+(* Wake: how a parked turn request learns of its grant *)
+(* Dingo e6f96e352, ledger/internal/tip/shell.go: StartTurn 164, apply 301,
+   eval 314, broadcast 341, swap 346, pending 356.
+   "hold"      (Mut without "Broadcast"; every config before this section)
+               A grant and the waiter that holds the turn are one action:
+               TakeT. No channel is modelled; the waiter is woken by the
+               machine's state.
+   "broadcast" (Mut has "Broadcast")
+               TakeT is the machine's grant: the apply hold, no channel work.
+               The shell then does, in steps of their own:
+                 BSwapC     swap `changed` and close the old channel
+                 WRecheck   pending: ask the machine and, not granted, take
+                            the current channel, in ONE hold
+                 WObs       pending: the machine says granted, the call
+                            returns (StartTurn's loop, line 179-182)
+               A waiter that was granted does not run on until WObs: its
+               other steps are blocked (WkTrack). *)
+
+\* In English: "The wake protocol of the shell is on."
+\* Literally: "Broadcast is a feature."
+Bc == "Broadcast" \in Mut
+
+\* In English: "The wake state. st[p]: p's relation to the channel it last
+\* took (open: asleep on the current channel; closed: the channel it took
+\* was swapped out and closed; checked: WakeTakeLate, rechecked but no channel
+\* taken yet; none). gr: processes the machine granted a turn whose call has
+\* not returned. cb: grant effects whose swap the shell has not done. tk:
+\* WakeBeforeGrant's swaps that ran ahead of a grant. A channel has no number:
+\* open means the channel the next swap closes."
+\* Literally: "the record with those four fields, all idle."
+WkInit == [st |-> [p \in Procs |-> "none"], gr |-> {}, cb |-> 0, tk |-> 0]
+
+\* In English: "The processes a step granted a turn: those that gained the
+\* boundary or write turn in it."
+\* Literally: "p did not hold the lock and holds it next, for rbm or tem."
+GrantedP == {p \in Procs : \E l \in {"rbm", "tem"} : owner[l] # p /\ owner'[l] = p}
+
+\* In English: "Process p still has a ticket in the queue next."
+\* Literally: "some element of waitq' is p's."
+WaitsNext(p) == \E i \in 1..Len(waitq') : waitq'[i].who = p
+Waits(p) == \E i \in 1..Len(waitq) : waitq[i].who = p
+
+\* In English: "What every machine step adds to the wake state, and what a
+\* granted process may not do before its call returns. WakeDropped: a grant
+\* emits no broadcast. WakeBeforeGrant: a grant needs a swap that ran ahead of
+\* it and emits none after."
+\* Literally: "a process in gr keeps its step, step count and staged change;
+\*   with BeforeGrant a grant needs tk > 0 and uses one; gr gains the granted
+\*   processes, cb one per grant (none under the two mutations); a process
+\*   with no ticket and no grant is back to none."
+WkTrack ==
+    /\ \A p \in wk.gr : pc'[p] = pc[p]
+    /\ \A p \in wk.gr \cap {"apply", "peer", "recov"} :
+          mi'[p] = mi[p] /\ ms'[p] = ms[p]
+    /\ (Bc /\ "WakeBeforeGrant" \in Mut /\ GrantedP # {}) => wk.tk > 0
+    /\ wk' = IF ~Bc THEN wk ELSE
+         [st |-> [p \in Procs |->
+                    IF p \in wk.gr \/ p \in GrantedP \/ WaitsNext(p)
+                      THEN wk.st[p] ELSE "none"],
+          gr |-> wk.gr \cup GrantedP,
+          cb |-> wk.cb + (IF GrantedP = {} \/ "WakeDropped" \in Mut
+                                          \/ "WakeBeforeGrant" \in Mut
+                            THEN 0 ELSE 1),
+          tk |-> IF "WakeBeforeGrant" \in Mut /\ GrantedP # {}
+                   THEN wk.tk - 1 ELSE wk.tk]
+
+CloseOpen == [p \in Procs |-> IF wk.st[p] = "open" THEN "closed" ELSE wk.st[p]]
+
+\* In English: "The shell swaps `changed` and closes the old channel, once for
+\* each grant effect it still owes: every process asleep on it wakes."
+BSwapC ==
+    /\ Bc /\ wk.cb > 0
+    /\ wk' = [wk EXCEPT !.cb = @ - 1, !.st = CloseOpen]
+    /\ act' = Sh("SwapChanged", "shell")
+    /\ UNCHANGED nv
+
+\* In English: "pending, for a waiting process: in one hold the machine says
+\* it is not granted, so the process takes the current channel. WakeTakeLate
+\* splits it: the channel is taken in a later hold (WTake)."
+WRecheck(p) ==
+    /\ Bc /\ p \notin wk.gr /\ Waits(p) /\ wk.st[p] \in {"none", "closed"}
+    /\ wk' = [wk EXCEPT !.st[p] = IF "WakeTakeLate" \in Mut THEN "checked" ELSE "open"]
+    /\ act' = Sh("Pending", p)
+    /\ UNCHANGED nv
+
+WTake(p) ==
+    /\ Bc /\ wk.st[p] = "checked"
+    /\ wk' = [wk EXCEPT !.st[p] = "open"]
+    /\ act' = Sh("TakeChannel", p)
+    /\ UNCHANGED nv
+
+\* In English: "pending, for a granted process: the machine says granted, so
+\* the call returns. Not possible while it sleeps on an open channel."
+WObs(p) ==
+    /\ Bc /\ p \in wk.gr /\ wk.st[p] \in {"none", "closed"}
+    /\ wk' = [wk EXCEPT !.gr = @ \ {p}, !.st[p] = "none"]
+    /\ act' = Sh("GrantObserved", p)
+    /\ UNCHANGED nv
+
+\* In English: "WakeBeforeGrant: the broadcast runs before the hold that
+\* grants, while someone waits."
+BPre ==
+    /\ Bc /\ "WakeBeforeGrant" \in Mut /\ wk.tk = 0 /\ \E p \in Procs : Waits(p)
+    /\ wk' = [wk EXCEPT !.tk = 1, !.st = CloseOpen]
+    /\ act' = Sh("SwapChanged", "shell")
+    /\ UNCHANGED nv
+
+WkStep == BSwapC \/ BPre \/ \E p \in Procs : WRecheck(p) \/ WTake(p) \/ WObs(p)
+
+\* In English: "Wake = broadcast: a process the machine has granted a turn is
+\* not asleep on a channel unless a swap is still to come that will close it."
+\* Literally: "for every process in gr with st open or checked, cb > 0."
+NoLostWake ==
+    \A p \in wk.gr : wk.st[p] \in {"open", "checked"} => wk.cb > 0
+
+-----------------------------------------------------------------------------
 \* In English: "Nothing has happened: an empty chain and ledger, every
 \*   goroutine at its first step, every lock free, every check still
 \*   holding."
@@ -781,6 +916,7 @@ Init ==
     /\ ms = [p \in {"apply", "peer", "recov"} |->
                [add |-> {}, del |-> {}, pend |-> FALSE]]
     /\ act = [init |-> TRUE]
+    /\ wk = WkInit
 
 \* In English: "Move goroutine p to step l."
 \* Literally: "pc next is pc with p mapped to l."
@@ -804,9 +940,6 @@ Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 \* named by ToString, a string: TLC's symmetry reduction rewrites the model
 \* values inside every variable and picks each state's representative from the
 \* whole state, so a model value in act makes the VIEW merge fewer states.
-\* In English: "A step the coordinator never sees, made by process p."
-\* Literally: "a record with the step's name and the process."
-Sh(n, p) == [shell |-> n, by |-> p]
 
 \* In English: "The name Go's turns package gives a level."
 \* Literally: "Boundary for b, Write for w."
@@ -2695,14 +2828,20 @@ RoTrack ==
 \*   the state stutters."
 \* Literally: "the disjunction of every action, and Terminated with vars
 \*   unchanged."
+\* In English: "Both trackers: the rollover's state and the wake state follow
+\* the step, so no action needs to mention them."
+Track == RoTrack /\ WkTrack
+
 Next ==
-    \/ (Core /\ RoTrack)
-    \/ (Terminated /\ UNCHANGED vars)
+    \/ (Core /\ Track)
+    \/ WkStep
+    \/ (Terminated /\ UNCHANGED <<vars, wk>>)
 
 \* In English: "Start in Init; every step is a Next step or changes
 \*   nothing."
 \* Literally: "Init and always [Next] over vars."
-Spec == Init /\ [][Next]_vars
+allv == <<vars, wk>>
+Spec == Init /\ [][Next]_allv
 
 \* In English: "Every goroutine but the readers keeps taking an enabled
 \* step (weak fairness); readers are not required to run."
@@ -2710,13 +2849,17 @@ Spec == Init /\ [][Next]_vars
 \*   each submitter, each worker, the subscriber and Close." Each fair action is
 \*   conjoined with RoTrack so that its next-state relation assigns every
 \*   variable (the rollover's state is set only there).
-FairSpec == Spec /\ WF_vars(Ext /\ RoTrack)
-            /\ WF_vars(Hdr /\ RoTrack) /\ WF_vars(Apply /\ RoTrack)
-            /\ WF_vars(Peer /\ RoTrack) /\ WF_vars(Recov /\ RoTrack)
-            /\ \A s \in Submitters : WF_vars(Sub(s) /\ RoTrack)
-            /\ \A w \in Workers : WF_vars(Work(w) /\ RoTrack)
-            /\ WF_vars(Subscribe /\ RoTrack)
-            /\ WF_vars(Close /\ RoTrack)
+FairSpec == Spec /\ WF_allv(Ext /\ Track)
+            /\ WF_allv(Hdr /\ Track) /\ WF_allv(Apply /\ Track)
+            /\ WF_allv(Peer /\ Track) /\ WF_allv(Recov /\ Track)
+            /\ \A s \in Submitters : WF_allv(Sub(s) /\ Track)
+            /\ \A w \in Workers : WF_allv(Work(w) /\ Track)
+            /\ WF_allv(Subscribe /\ Track)
+            /\ WF_allv(Close /\ Track)
+            \* Wake = "broadcast": the shell's swap and each process's
+            \* recheck and return run when enabled (vacuous under "hold").
+            /\ WF_allv(BSwapC) /\ WF_allv(BPre)
+            /\ \A q \in Procs : WF_allv(WRecheck(q) \/ WTake(q) \/ WObs(q))
 
 -----------------------------------------------------------------------------
 (* Properties *)
@@ -3132,6 +3275,12 @@ HealWasNeeded == pc["apply"] = "a_heal" => HealNeeded
 \* It fails when the refusal is reachable."
 \* Literally: "hdr is never at h_failed."
 HdrNeverRefused == pc["hdr"] # "h_failed"
+
+\* In English: "Wake = broadcast: a process the machine granted a turn eventually
+\* returns from its wait. A lost wake leaves it in gr forever."
+\* Literally: "every process in gr eventually leaves gr, when Broadcast is on."
+TurnWaitersReturn ==
+    \A p \in Procs : (Bc /\ p \in wk.gr) ~> (p \notin wk.gr)
 
 \* In English: "Every submitted job completes and Close joins every worker."
 \* Literally: "eventually always: the queue is empty and every worker has

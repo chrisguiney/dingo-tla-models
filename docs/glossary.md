@@ -411,3 +411,15 @@ Plain-language definitions, with a Go comparison where one helps.
 : A variable whose next value is a function of the processes' steps and is set
   in one conjunct of `Next`, so no other action has to mention it. The
   rollover's state `ro` is one; it keeps the other actions' frames unchanged.
+
+**Broadcast wake** (`Wake = "broadcast"`)
+: How Go's `tip.Shell` wakes parked callers: the step that grants only changes
+  the machine; a separate step swaps the shared channel for a fresh one and
+  closes the old one; a waiter, in one lock hold, asks the machine whether it
+  is granted and, if not, takes the current channel. The model keeps the
+  channel as a per-waiter state (`open`, `closed`) and a count of swaps still
+  owed (`specs/ledgerstate-leaf`, `specs/ledgerstate-write`).
+
+**Lost wake**
+: A waiter asleep on a channel that nothing will close, although what it waits
+  for already happened. `NoLostWake` states that it is unreachable.

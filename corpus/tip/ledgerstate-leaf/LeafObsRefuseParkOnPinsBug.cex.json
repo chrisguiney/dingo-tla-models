@@ -3,7 +3,7 @@
  "divergeAt": 4,
  "kind": "counterexample",
  "spec": "LeafObsCheck",
- "specHash": "ff224b5c8cfdec9b2f23eb76af2b097a9ec67301d33840f0a429d472b0248aa1",
+ "specHash": "4a183c1b7d8111d243eab9447123fe9945e677bcad2c54eba94d191b1744b09b",
  "steps": [
   {
    "action": {
@@ -56,6 +56,15 @@
     "want": {
      "p1": 0,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Idle",
@@ -117,6 +126,15 @@
      "p1": 0,
      "p2": 0
     },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
     "wpc": {
      "w1": "Idle",
      "w2": "Idle"
@@ -177,6 +195,15 @@
      "p1": 1,
      "p2": 0
     },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
     "wpc": {
      "w1": "Idle",
      "w2": "Idle"
@@ -186,7 +213,7 @@
   {
    "action": {
     "input": {
-     "by": "s1",
+     "by": "p1",
      "gen": 1,
      "op": "Pin"
     }
@@ -195,7 +222,7 @@
    "state": {
     "act": {
      "input": {
-      "by": "s1",
+      "by": "p1",
       "gen": 1,
       "op": "Pin"
      }
@@ -208,20 +235,18 @@
     "lw": "none",
     "obs": [
      [
-      "commit",
-      "s1",
-      1,
-      1,
-      0
+      "grant",
+      "p1",
+      1
      ]
     ],
     "pinGen": {
-     "p1": 0,
+     "p1": 1,
      "p2": 0
     },
     "pins": 1,
     "ppc": {
-     "p1": "Req",
+     "p1": "Held",
      "p2": "Try"
     },
     "pseq": {
@@ -244,12 +269,21 @@
      "s1": 1
     },
     "spc": {
-     "s1": "Mut"
+     "s1": "Lock"
     },
     "trans": 0,
     "want": {
      "p1": 1,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Idle",
@@ -260,7 +294,7 @@
   {
    "action": {
     "input": {
-     "by": "p1",
+     "by": "s1",
      "gen": 1,
      "op": "Pin"
     }
@@ -269,7 +303,7 @@
    "state": {
     "act": {
      "input": {
-      "by": "p1",
+      "by": "s1",
       "gen": 1,
       "op": "Pin"
      }
@@ -282,20 +316,22 @@
     "lw": "none",
     "obs": [
      [
-      "commit",
-      "s1",
-      1,
-      1,
-      0
+      "grant",
+      "p1",
+      1
+     ],
+     [
+      "stale",
+      "s1"
      ]
     ],
     "pinGen": {
-     "p1": 0,
+     "p1": 1,
      "p2": 0
     },
     "pins": 1,
     "ppc": {
-     "p1": "Wait",
+     "p1": "Held",
      "p2": "Try"
     },
     "pseq": {
@@ -307,8 +343,8 @@
     "queue": [],
     "ref": [
      [
-      "pinner",
-      "p1",
+      "session",
+      "s1",
       1
      ]
     ],
@@ -324,12 +360,21 @@
      "s1": 1
     },
     "spc": {
-     "s1": "Mut"
+     "s1": "Stale"
     },
     "trans": 0,
     "want": {
      "p1": 1,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Idle",

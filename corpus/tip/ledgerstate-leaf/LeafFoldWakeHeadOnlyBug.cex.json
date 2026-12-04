@@ -3,7 +3,7 @@
  "divergeAt": 7,
  "kind": "counterexample",
  "spec": "LedgerLeaf",
- "specHash": "98418cf65dc428d583027fb914575f669c7f112b08970cf91f42dcbae8fbf503",
+ "specHash": "a053553438e463edb4b2fc1bc4e62c8869fb26b8435cf1557ecf3bbbace2b153",
  "steps": [
   {
    "action": {
@@ -55,63 +55,14 @@
      "p1": 0,
      "p2": 0
     },
-    "wpc": {
-     "w1": "Idle",
-     "w2": "Idle"
-    }
-   }
-  },
-  {
-   "action": {
-    "by": "s1",
-    "shell": "Snapshot"
-   },
-   "i": 1,
-   "state": {
-    "act": {
-     "by": "s1",
-     "shell": "Snapshot"
-    },
-    "durable": 0,
-    "fr": [],
-    "fw": "none",
-    "gen": 1,
-    "lr": [],
-    "lw": "none",
-    "pinGen": {
-     "p1": 0,
-     "p2": 0
-    },
-    "pins": 0,
-    "ppc": {
-     "p1": "Try",
-     "p2": "Try"
-    },
-    "pseq": {
-     "p1": 0,
-     "p2": 0
-    },
-    "pub": "none",
-    "pubDur": 0,
-    "queue": [],
-    "rounds": {
-     "w1": 2,
-     "w2": 2
-    },
-    "seq": 0,
-    "snapDur": {
-     "s1": 0
-    },
-    "snapGen": {
-     "s1": 1
-    },
-    "spc": {
-     "s1": "Lock"
-    },
-    "trans": 0,
-    "want": {
-     "p1": 0,
-     "p2": 0
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Idle",
@@ -124,7 +75,7 @@
     "by": "w1",
     "shell": "Start"
    },
-   "i": 2,
+   "i": 1,
    "state": {
     "act": {
      "by": "w1",
@@ -161,15 +112,24 @@
      "s1": 0
     },
     "snapGen": {
-     "s1": 1
+     "s1": 0
     },
     "spc": {
-     "s1": "Lock"
+     "s1": "Snap"
     },
     "trans": 0,
     "want": {
      "p1": 0,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Begin",
@@ -179,20 +139,14 @@
   },
   {
    "action": {
-    "input": {
-     "by": "s1",
-     "gen": 1,
-     "op": "Pin"
-    }
+    "by": "w2",
+    "shell": "Start"
    },
-   "i": 3,
+   "i": 2,
    "state": {
     "act": {
-     "input": {
-      "by": "s1",
-      "gen": 1,
-      "op": "Pin"
-     }
+     "by": "w2",
+     "shell": "Start"
     },
     "durable": 0,
     "fr": [],
@@ -204,7 +158,7 @@
      "p1": 0,
      "p2": 0
     },
-    "pins": 1,
+    "pins": 0,
     "ppc": {
      "p1": "Try",
      "p2": "Try"
@@ -218,7 +172,74 @@
     "queue": [],
     "rounds": {
      "w1": 1,
-     "w2": 2
+     "w2": 1
+    },
+    "seq": 0,
+    "snapDur": {
+     "s1": 0
+    },
+    "snapGen": {
+     "s1": 0
+    },
+    "spc": {
+     "s1": "Snap"
+    },
+    "trans": 0,
+    "want": {
+     "p1": 0,
+     "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
+    "wpc": {
+     "w1": "Begin",
+     "w2": "Begin"
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "s1",
+    "shell": "Snapshot"
+   },
+   "i": 3,
+   "state": {
+    "act": {
+     "by": "s1",
+     "shell": "Snapshot"
+    },
+    "durable": 0,
+    "fr": [],
+    "fw": "none",
+    "gen": 1,
+    "lr": [],
+    "lw": "none",
+    "pinGen": {
+     "p1": 0,
+     "p2": 0
+    },
+    "pins": 0,
+    "ppc": {
+     "p1": "Try",
+     "p2": "Try"
+    },
+    "pseq": {
+     "p1": 0,
+     "p2": 0
+    },
+    "pub": "none",
+    "pubDur": 0,
+    "queue": [],
+    "rounds": {
+     "w1": 1,
+     "w2": 1
     },
     "seq": 0,
     "snapDur": {
@@ -228,29 +249,44 @@
      "s1": 1
     },
     "spc": {
-     "s1": "Mut"
+     "s1": "Lock"
     },
     "trans": 0,
     "want": {
      "p1": 0,
      "p2": 0
     },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
     "wpc": {
      "w1": "Begin",
-     "w2": "Idle"
+     "w2": "Begin"
     }
    }
   },
   {
    "action": {
-    "by": "w2",
-    "shell": "Start"
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Pin"
+    }
    },
    "i": 4,
    "state": {
     "act": {
-     "by": "w2",
-     "shell": "Start"
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Pin"
+     }
     },
     "durable": 0,
     "fr": [],
@@ -292,6 +328,15 @@
     "want": {
      "p1": 0,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "Begin",
@@ -356,6 +401,15 @@
     "want": {
      "p1": 0,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "ParkB",
@@ -422,6 +476,15 @@
      "p1": 0,
      "p2": 0
     },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
     "wpc": {
      "w1": "ParkB",
      "w2": "ParkB"
@@ -487,6 +550,15 @@
     "want": {
      "p1": 0,
      "p2": 0
+    },
+    "wk": {
+     "cb": 0,
+     "sb": 0,
+     "st": {
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
     },
     "wpc": {
      "w1": "WokenB",
