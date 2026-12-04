@@ -2935,15 +2935,15 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped.
 
-`corpus/blockfetch/` (109 files, about 9 MB) holds, all at seed 1 and depth
+`corpus/blockfetch/` (129 files, about 14 MB) holds, all at seed 1 and depth
 80:
 
 - 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
-- 28 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
-  fork goroutine); `--num 28` is the smallest that reaches the waiter's
-  `Await` (sim026, sim027) and `Cancel` (sim027);
+- 41 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
+  fork goroutine); `--num 41` is the smallest that reaches the waiter's
+  `Await` and `Cancel` (both in sim040; the next `Await` is sim181);
 - 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
-- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (51; the two
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (58; the two
   `InsertLost` ones violate a liveness property, so `violated` is `Temporal
   properties were violated` and `divergeAt` is the last step of the lasso).
 
@@ -2951,10 +2951,13 @@ A seed reproduced the same simulations with 8 and 12 workers (checked at
 the Q8 regeneration for `TargetClose` only); counterexamples keep their
 violated property but can take another interleaving or length. No trace has
 the input `Drained` (or its `GiveUp`), the effect `Resync`, or the waiter's
-`Woken`. The refusal of a start while an insert is unanswered and the split
-retry changed which behaviours seed 1 draws: the first 16 `TargetFork`
-simulations no longer reach `Await` and `Cancel`, so the count rose to 28
-(the first 16 files are unchanged). No
+`Woken`. Each simulated send is preceded by the input `Sending` (the record
+of the send order: `id`, `conn`, `seq`) and its `perform` carries the same
+`seq`; the counterexamples of `SendOrder = "none"` (`BeginOrderBug`,
+`SendAtSentBug`, `CandOwnBug`, `ReleasedEndedEarlyBug`) have none. The
+send-order change moved which behaviours seed 1 draws: the first 28
+`TargetFork` simulations no longer reach `Await` and `Cancel`, so the count
+rose to 41 (earlier changes had raised it from 16 to 28). No
 simulation sets `VerifyErr`: its passing configs model the dedupe-note fix,
 not the base behaviour. The shell's retry decision is the input `Continue`
 with no connection by a caller other than the batch loop (`tm` in 6 files,
