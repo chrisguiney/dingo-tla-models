@@ -3,12 +3,17 @@
  "divergeAt": 7,
  "kind": "counterexample",
  "spec": "LedgerLeaf",
- "specHash": "5a51cc7eaf705c0291cbc994cee250a19a502615b1f8cfa69ca857e533a5f6f8",
+ "specHash": "98418cf65dc428d583027fb914575f669c7f112b08970cf91f42dcbae8fbf503",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -57,9 +62,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "s1",
+    "shell": "Snapshot"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "by": "s1",
+     "shell": "Snapshot"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -83,7 +95,7 @@
     "pubDur": 0,
     "queue": [],
     "rounds": {
-     "w1": 1,
+     "w1": 2,
      "w2": 2
     },
     "seq": 0,
@@ -91,10 +103,10 @@
      "s1": 0
     },
     "snapGen": {
-     "s1": 0
+     "s1": 1
     },
     "spc": {
-     "s1": "Snap"
+     "s1": "Lock"
     },
     "trans": 0,
     "want": {
@@ -102,15 +114,22 @@
      "p2": 0
     },
     "wpc": {
-     "w1": "Begin",
+     "w1": "Idle",
      "w2": "Idle"
     }
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Start"
+   },
    "i": 2,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Start"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -159,9 +178,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
    "i": 3,
    "state": {
+    "act": {
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -172,7 +204,7 @@
      "p1": 0,
      "p2": 0
     },
-    "pins": 0,
+    "pins": 1,
     "ppc": {
      "p1": "Try",
      "p2": "Try"
@@ -186,7 +218,7 @@
     "queue": [],
     "rounds": {
      "w1": 1,
-     "w2": 1
+     "w2": 2
     },
     "seq": 0,
     "snapDur": {
@@ -196,7 +228,7 @@
      "s1": 1
     },
     "spc": {
-     "s1": "Lock"
+     "s1": "Mut"
     },
     "trans": 0,
     "want": {
@@ -205,14 +237,21 @@
     },
     "wpc": {
      "w1": "Begin",
-     "w2": "Begin"
+     "w2": "Idle"
     }
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "Start"
+   },
    "i": 4,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "Start"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -261,9 +300,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Begin",
+     "writer": "w1"
+    }
+   },
    "i": 5,
    "state": {
+    "act": {
+     "input": {
+      "op": "Begin",
+      "writer": "w1"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -314,9 +364,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Begin",
+     "writer": "w2"
+    }
+   },
    "i": 6,
    "state": {
+    "act": {
+     "input": {
+      "op": "Begin",
+      "writer": "w2"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -368,9 +429,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Unpin"
+    }
+   },
    "i": 7,
    "state": {
+    "act": {
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Unpin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",

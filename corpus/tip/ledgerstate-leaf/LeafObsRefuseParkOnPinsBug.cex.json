@@ -1,14 +1,19 @@
 {
  "config": "LeafObsRefuseParkOnPinsBug.cfg",
- "divergeAt": 5,
+ "divergeAt": 4,
  "kind": "counterexample",
  "spec": "LeafObsCheck",
- "specHash": "2d1062f9a0e04d1a159befb60132dda8d89bc1fa3452db7c8640cdde7233f4a5",
+ "specHash": "ff224b5c8cfdec9b2f23eb76af2b097a9ec67301d33840f0a429d472b0248aa1",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -59,9 +64,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "s1",
+    "shell": "Snapshot"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "by": "s1",
+     "shell": "Snapshot"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -112,62 +124,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 2,
    "state": {
-    "durable": 0,
-    "fr": [],
-    "fw": "none",
-    "gen": 1,
-    "lr": [],
-    "lw": "none",
-    "obs": [],
-    "pinGen": {
-     "p1": 0,
-     "p2": 0
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
     },
-    "pins": 0,
-    "ppc": {
-     "p1": "Try",
-     "p2": "Try"
-    },
-    "pseq": {
-     "p1": 0,
-     "p2": 0
-    },
-    "pub": "none",
-    "pubDur": 0,
-    "queue": [],
-    "ref": [],
-    "rounds": {
-     "w1": 0,
-     "w2": 1
-    },
-    "seq": 0,
-    "snapDur": {
-     "s1": 0
-    },
-    "snapGen": {
-     "s1": 1
-    },
-    "spc": {
-     "s1": "Lock"
-    },
-    "trans": 0,
-    "want": {
-     "p1": 0,
-     "p2": 0
-    },
-    "wpc": {
-     "w1": "Begin",
-     "w2": "Idle"
-    }
-   }
-  },
-  {
-   "action": null,
-   "i": 3,
-   "state": {
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -193,7 +159,7 @@
     "queue": [],
     "ref": [],
     "rounds": {
-     "w1": 0,
+     "w1": 1,
      "w2": 1
     },
     "seq": 0,
@@ -212,15 +178,28 @@
      "p2": 0
     },
     "wpc": {
-     "w1": "Begin",
+     "w1": "Idle",
      "w2": "Idle"
     }
    }
   },
   {
-   "action": null,
-   "i": 4,
+   "action": {
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
+   "i": 3,
    "state": {
+    "act": {
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -254,7 +233,7 @@
     "queue": [],
     "ref": [],
     "rounds": {
-     "w1": 0,
+     "w1": 1,
      "w2": 1
     },
     "seq": 0,
@@ -273,15 +252,28 @@
      "p2": 0
     },
     "wpc": {
-     "w1": "Begin",
+     "w1": "Idle",
      "w2": "Idle"
     }
    }
   },
   {
-   "action": null,
-   "i": 5,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
+   "i": 4,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -321,7 +313,7 @@
      ]
     ],
     "rounds": {
-     "w1": 0,
+     "w1": 1,
      "w2": 1
     },
     "seq": 0,
@@ -340,7 +332,7 @@
      "p2": 0
     },
     "wpc": {
-     "w1": "Begin",
+     "w1": "Idle",
      "w2": "Idle"
     }
    }

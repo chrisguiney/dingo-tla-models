@@ -4,12 +4,17 @@
  "kind": "simulation",
  "seed": 1,
  "spec": "LedgerLeaf",
- "specHash": "5a51cc7eaf705c0291cbc994cee250a19a502615b1f8cfa69ca857e533a5f6f8",
+ "specHash": "98418cf65dc428d583027fb914575f669c7f112b08970cf91f42dcbae8fbf503",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -58,9 +63,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -109,9 +121,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "s1",
+    "shell": "Snapshot"
+   },
    "i": 2,
    "state": {
+    "act": {
+     "by": "s1",
+     "shell": "Snapshot"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -160,9 +179,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
    "i": 3,
    "state": {
+    "act": {
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -211,9 +243,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Start"
+   },
    "i": 4,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Start"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -262,9 +301,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "s1",
+     "gen": 1,
+     "op": "Unpin"
+    }
+   },
    "i": 5,
    "state": {
+    "act": {
+     "input": {
+      "by": "s1",
+      "gen": 1,
+      "op": "Unpin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -313,9 +365,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Begin",
+     "writer": "w1"
+    }
+   },
    "i": 6,
    "state": {
+    "act": {
+     "input": {
+      "op": "Begin",
+      "writer": "w1"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -364,9 +427,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "Start"
+   },
    "i": 7,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "Start"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -415,9 +485,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 8,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -466,9 +543,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Commit"
+   },
    "i": 9,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Commit"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -517,9 +601,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
    "i": 10,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -568,9 +665,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "LockPublish"
+   },
    "i": 11,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "LockPublish"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -619,9 +723,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "gen": 2,
+     "op": "Publish",
+     "writer": "w1"
+    }
+   },
    "i": 12,
    "state": {
+    "act": {
+     "input": {
+      "gen": 2,
+      "op": "Publish",
+      "writer": "w1"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -670,9 +787,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "PublishDone",
+     "writer": "w1"
+    }
+   },
    "i": 13,
    "state": {
+    "act": {
+     "input": {
+      "op": "PublishDone",
+      "writer": "w1"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -721,9 +849,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Finish",
+     "writer": "w1"
+    }
+   },
    "i": 14,
    "state": {
+    "act": {
+     "input": {
+      "op": "Finish",
+      "writer": "w1"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -772,9 +911,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "LockPublish"
+   },
    "i": 15,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "LockPublish"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -823,9 +969,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "Woken"
+   },
    "i": 16,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "Woken"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -874,9 +1027,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 17,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -925,9 +1085,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "Woken"
+   },
    "i": 18,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "Woken"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -976,9 +1143,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Notify"
+   },
    "i": 19,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Notify"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1027,9 +1201,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "gen": 3,
+     "op": "Publish",
+     "writer": "w2"
+    }
+   },
    "i": 20,
    "state": {
+    "act": {
+     "input": {
+      "gen": 3,
+      "op": "Publish",
+      "writer": "w2"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1078,9 +1265,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 21,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1129,9 +1323,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "PublishDone",
+     "writer": "w2"
+    }
+   },
    "i": 22,
    "state": {
+    "act": {
+     "input": {
+      "op": "PublishDone",
+      "writer": "w2"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1180,9 +1385,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 2,
+     "op": "Pin"
+    }
+   },
    "i": 23,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 2,
+      "op": "Pin"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1231,9 +1449,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "Notify"
+   },
    "i": 24,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "Notify"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1282,9 +1507,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "Start"
+   },
    "i": 25,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "Start"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1333,9 +1565,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p2",
+     "gen": 2,
+     "op": "Pin"
+    }
+   },
    "i": 26,
    "state": {
+    "act": {
+     "input": {
+      "by": "p2",
+      "gen": 2,
+      "op": "Pin"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1384,9 +1629,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "Woken"
+   },
    "i": 27,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "Woken"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1435,9 +1687,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "Woken"
+   },
    "i": 28,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "Woken"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1486,9 +1745,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Start"
+   },
    "i": 29,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Start"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1537,9 +1803,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 30,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1588,9 +1861,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Begin",
+     "writer": "w1"
+    }
+   },
    "i": 31,
    "state": {
+    "act": {
+     "input": {
+      "op": "Begin",
+      "writer": "w1"
+     }
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1639,9 +1923,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 32,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1690,9 +1981,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "LockPublish"
+   },
    "i": 33,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "LockPublish"
+    },
     "durable": 1,
     "fr": [],
     "fw": "none",
@@ -1741,9 +2039,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Commit"
+   },
    "i": 34,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Commit"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -1792,9 +2097,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p2",
+     "gen": 3,
+     "op": "Pin"
+    }
+   },
    "i": 35,
    "state": {
+    "act": {
+     "input": {
+      "by": "p2",
+      "gen": 3,
+      "op": "Pin"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -1843,9 +2161,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "gen": 4,
+     "op": "Publish",
+     "writer": "w2"
+    }
+   },
    "i": 36,
    "state": {
+    "act": {
+     "input": {
+      "gen": 4,
+      "op": "Publish",
+      "writer": "w2"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -1894,9 +2225,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "PublishDone",
+     "writer": "w2"
+    }
+   },
    "i": 37,
    "state": {
+    "act": {
+     "input": {
+      "op": "PublishDone",
+      "writer": "w2"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -1945,9 +2287,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "Notify"
+   },
    "i": 38,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "Notify"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -1996,9 +2345,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "Woken"
+   },
    "i": 39,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "Woken"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2047,9 +2403,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "LockPublish"
+   },
    "i": 40,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "LockPublish"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2098,9 +2461,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 41,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2149,9 +2519,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "Woken"
+   },
    "i": 42,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "Woken"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2200,9 +2577,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "gen": 5,
+     "op": "Publish",
+     "writer": "w1"
+    }
+   },
    "i": 43,
    "state": {
+    "act": {
+     "input": {
+      "gen": 5,
+      "op": "Publish",
+      "writer": "w1"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2251,9 +2641,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "PublishDone",
+     "writer": "w1"
+    }
+   },
    "i": 44,
    "state": {
+    "act": {
+     "input": {
+      "op": "PublishDone",
+      "writer": "w1"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2302,9 +2703,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "Woken"
+   },
    "i": 45,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "Woken"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2353,9 +2761,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Finish",
+     "writer": "w1"
+    }
+   },
    "i": 46,
    "state": {
+    "act": {
+     "input": {
+      "op": "Finish",
+      "writer": "w1"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2404,9 +2823,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 47,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2455,9 +2881,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Notify"
+   },
    "i": 48,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Notify"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2506,9 +2939,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 5,
+     "op": "Pin"
+    }
+   },
    "i": 49,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 5,
+      "op": "Pin"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2557,9 +3003,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 5,
+     "op": "Unpin"
+    }
+   },
    "i": 50,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 5,
+      "op": "Unpin"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2608,9 +3067,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 51,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2659,9 +3125,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p2",
+     "gen": 5,
+     "op": "Pin"
+    }
+   },
    "i": 52,
    "state": {
+    "act": {
+     "input": {
+      "by": "p2",
+      "gen": 5,
+      "op": "Pin"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",
@@ -2710,9 +3189,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p2",
+     "gen": 5,
+     "op": "Unpin"
+    }
+   },
    "i": 53,
    "state": {
+    "act": {
+     "input": {
+      "by": "p2",
+      "gen": 5,
+      "op": "Unpin"
+     }
+    },
     "durable": 2,
     "fr": [],
     "fw": "none",

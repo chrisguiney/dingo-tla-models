@@ -3,19 +3,24 @@
  "divergeAt": 10,
  "kind": "counterexample",
  "spec": "TruncateCallbacks",
- "specHash": "fddfa7f1e7caeadfa30386f8a63aec6705a4cd0215be5663170d1188ad39ab18",
+ "specHash": "d5cf975a2d61fc4a2d09b9f193b02f67b25a0bbd8a6b9906820a3e1331b7b101",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "bl": 1,
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 0,
     "cut": 0,
@@ -40,16 +45,21 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "perform": "Open"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "perform": "Open"
+    },
     "bl": 1,
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 0,
     "cut": 0,
@@ -74,57 +84,28 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "perform": "Commit"
+   },
    "i": 2,
    "state": {
-    "bl": 1,
-    "cbs": [
-     "leios",
-     "retainedAfter",
-     "sets",
-     "events",
-     "orphans"
-    ],
-    "ci": 0,
-    "cut": 0,
-    "dur": 2,
-    "evs": [],
-    "inv": true,
-    "lane": 0,
-    "live": 1,
-    "lp": 1,
-    "rbk": false,
-    "rbs": 1,
-    "rda": false,
-    "rdd": false,
-    "rdpc": "idle",
-    "rem": false,
-    "rmin": 0,
-    "rpc": "idle",
-    "rv": 0,
-    "scn": false,
-    "seen": [],
-    "tpc": "commit"
-   }
-  },
-  {
-   "action": null,
-   "i": 3,
-   "state": {
+    "act": {
+     "perform": "Commit"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 0,
     "cut": 0,
     "dur": 0,
     "evs": [],
     "inv": true,
-    "lane": 0,
+    "lane": 1,
     "live": 1,
     "lp": 1,
     "rbk": false,
@@ -142,23 +123,30 @@
    }
   },
   {
-   "action": null,
-   "i": 4,
+   "action": {
+    "cb": "leios",
+    "perform": "Callback"
+   },
+   "i": 3,
    "state": {
+    "act": {
+     "cb": "leios",
+     "perform": "Callback"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 1,
     "cut": 0,
     "dur": 0,
     "evs": [],
     "inv": true,
-    "lane": 0,
+    "lane": 1,
     "live": 1,
     "lp": 1,
     "rbk": false,
@@ -176,23 +164,30 @@
    }
   },
   {
-   "action": null,
-   "i": 5,
+   "action": {
+    "cb": "retainedAfter",
+    "perform": "Callback"
+   },
+   "i": 4,
    "state": {
+    "act": {
+     "cb": "retainedAfter",
+     "perform": "Callback"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 2,
     "cut": 0,
     "dur": 0,
     "evs": [],
     "inv": true,
-    "lane": 0,
+    "lane": 1,
     "live": 1,
     "lp": 1,
     "rbk": false,
@@ -210,24 +205,31 @@
    }
   },
   {
-   "action": null,
-   "i": 6,
+   "action": {
+    "cb": "orphans",
+    "perform": "Callback"
+   },
+   "i": 5,
    "state": {
+    "act": {
+     "cb": "orphans",
+     "perform": "Callback"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 3,
     "cut": 0,
     "dur": 0,
     "evs": [],
     "inv": true,
-    "lane": 0,
-    "live": [],
+    "lane": 1,
+    "live": 1,
     "lp": 1,
     "rbk": false,
     "rbs": 1,
@@ -244,23 +246,28 @@
    }
   },
   {
-   "action": null,
-   "i": 7,
+   "action": {
+    "cb": "sets",
+    "perform": "Callback"
+   },
+   "i": 6,
    "state": {
+    "act": {
+     "cb": "sets",
+     "perform": "Callback"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 4,
     "cut": 0,
     "dur": 0,
-    "evs": [
-     0
-    ],
+    "evs": [],
     "inv": true,
     "lane": 1,
     "live": [],
@@ -275,24 +282,69 @@
     "rpc": "idle",
     "rv": 0,
     "scn": false,
-    "seen": [
-     1,
-     2
-    ],
+    "seen": [],
     "tpc": "drain"
    }
   },
   {
-   "action": null,
-   "i": 8,
+   "action": {
+    "by": "sub",
+    "shell": "LaneTake"
+   },
+   "i": 7,
    "state": {
+    "act": {
+     "by": "sub",
+     "shell": "LaneTake"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
+    ],
+    "ci": 4,
+    "cut": 0,
+    "dur": 0,
+    "evs": [],
+    "inv": true,
+    "lane": 0,
+    "live": [],
+    "lp": 1,
+    "rbk": false,
+    "rbs": 1,
+    "rda": false,
+    "rdd": false,
+    "rdpc": "idle",
+    "rem": false,
+    "rmin": 0,
+    "rpc": "idle",
+    "rv": 0,
+    "scn": false,
+    "seen": [],
+    "tpc": "drain"
+   }
+  },
+  {
+   "action": {
+    "cb": "events",
+    "perform": "Callback"
+   },
+   "i": 8,
+   "state": {
+    "act": {
+     "cb": "events",
+     "perform": "Callback"
+    },
+    "bl": [],
+    "cbs": [
+     "leios",
+     "retainedAfter",
+     "orphans",
+     "sets",
+     "events"
     ],
     "ci": 5,
     "cut": 0,
@@ -322,16 +374,23 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "cb": "none",
+    "perform": "Callback"
+   },
    "i": 9,
    "state": {
+    "act": {
+     "cb": "none",
+     "perform": "Callback"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 5,
     "cut": 0,
@@ -361,16 +420,21 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "perform": "Finish"
+   },
    "i": 10,
    "state": {
+    "act": {
+     "perform": "Finish"
+    },
     "bl": [],
     "cbs": [
      "leios",
      "retainedAfter",
+     "orphans",
      "sets",
-     "events",
-     "orphans"
+     "events"
     ],
     "ci": 5,
     "cut": 0,

@@ -3,12 +3,17 @@
  "divergeAt": 6,
  "kind": "counterexample",
  "spec": "LedgerLeaf",
- "specHash": "5a51cc7eaf705c0291cbc994cee250a19a502615b1f8cfa69ca857e533a5f6f8",
+ "specHash": "98418cf65dc428d583027fb914575f669c7f112b08970cf91f42dcbae8fbf503",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -51,9 +56,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p1",
+    "shell": "ReadGeneration"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "by": "p1",
+     "shell": "ReadGeneration"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -96,9 +108,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "Start"
+   },
    "i": 2,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "Start"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -106,12 +125,12 @@
     "lr": [],
     "lw": "none",
     "pinGen": {
-     "p1": 1,
+     "p1": 0,
      "p2": 0
     },
-    "pins": 1,
+    "pins": 0,
     "ppc": {
-     "p1": "Held",
+     "p1": "Req",
      "p2": "Try"
     },
     "pseq": {
@@ -122,7 +141,7 @@
     "pubDur": 0,
     "queue": [],
     "rounds": {
-     "w1": 2,
+     "w1": 1,
      "w2": 2
     },
     "seq": 0,
@@ -135,15 +154,28 @@
      "p2": 0
     },
     "wpc": {
-     "w1": "Idle",
+     "w1": "Begin",
      "w2": "Idle"
     }
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p1",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
    "i": 3,
    "state": {
+    "act": {
+     "input": {
+      "by": "p1",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -186,9 +218,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "op": "Begin",
+     "writer": "w1"
+    }
+   },
    "i": 4,
    "state": {
+    "act": {
+     "input": {
+      "op": "Begin",
+      "writer": "w1"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -233,9 +276,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "p2",
+    "shell": "ReadGeneration"
+   },
    "i": 5,
    "state": {
+    "act": {
+     "by": "p2",
+     "shell": "ReadGeneration"
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",
@@ -280,9 +330,22 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "p2",
+     "gen": 1,
+     "op": "Pin"
+    }
+   },
    "i": 6,
    "state": {
+    "act": {
+     "input": {
+      "by": "p2",
+      "gen": 1,
+      "op": "Pin"
+     }
+    },
     "durable": 0,
     "fr": [],
     "fw": "none",

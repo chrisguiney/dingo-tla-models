@@ -4,12 +4,17 @@
  "kind": "simulation",
  "seed": 1,
  "spec": "LedgerWrite",
- "specHash": "6c1b3fb4cb39742f33420f8e5e7d37a813cfef60829daef18f9ac1c9b34cf401",
+ "specHash": "846af3c6dee0fb899c095a69b9ce981af65dd28d057e1f9e94e0b3b8b2fbc07e",
  "steps": [
   {
-   "action": null,
+   "action": {
+    "init": true
+   },
    "i": 0,
    "state": {
+    "act": {
+     "init": true
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -179,9 +184,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "closer",
+    "shell": "CloseSealReq"
+   },
    "i": 1,
    "state": {
+    "act": {
+     "by": "closer",
+     "shell": "CloseSealReq"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -351,9 +363,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "recov",
+    "shell": "RecovStartM"
+   },
    "i": 2,
    "state": {
+    "act": {
+     "by": "recov",
+     "shell": "RecovStartM"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -523,9 +542,24 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "closer",
+     "kind": "Close",
+     "level": "Boundary",
+     "op": "Request"
+    }
+   },
    "i": 3,
    "state": {
+    "act": {
+     "input": {
+      "by": "closer",
+      "kind": "Close",
+      "level": "Boundary",
+      "op": "Request"
+     }
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -700,9 +734,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "peer",
+    "shell": "PeerStartM"
+   },
    "i": 4,
    "state": {
+    "act": {
+     "by": "peer",
+     "shell": "PeerStartM"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -877,9 +918,14 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "env": "BlockArrives"
+   },
    "i": 5,
    "state": {
+    "act": {
+     "env": "BlockArrives"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1056,9 +1102,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "closer",
+     "op": "Seal"
+    }
+   },
    "i": 6,
    "state": {
+    "act": {
+     "input": {
+      "by": "closer",
+      "op": "Seal"
+     }
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1230,9 +1287,14 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "env": "BlockArrives"
+   },
    "i": 7,
    "state": {
+    "act": {
+     "env": "BlockArrives"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1405,9 +1467,14 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "env": "BlockArrives"
+   },
    "i": 8,
    "state": {
+    "act": {
+     "env": "BlockArrives"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1581,9 +1648,14 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "env": "ChainEnds"
+   },
    "i": 9,
    "state": {
+    "act": {
+     "env": "ChainEnds"
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1757,9 +1829,26 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "closer",
+     "levels": [
+      "Boundary"
+     ],
+     "op": "Leave"
+    }
+   },
    "i": 10,
    "state": {
+    "act": {
+     "input": {
+      "by": "closer",
+      "levels": [
+       "Boundary"
+      ],
+      "op": "Leave"
+     }
+    },
     "applyLog": [],
     "batch": [],
     "cand": [],
@@ -1933,9 +2022,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyGather"
+   },
    "i": 11,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyGather"
+    },
     "applyLog": [],
     "batch": [
      1,
@@ -2112,9 +2208,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyStart"
+   },
    "i": 12,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyStart"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -2292,9 +2395,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyBegin"
+   },
    "i": 13,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyBegin"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -2472,9 +2582,24 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "kind": "Chunk",
+     "level": "Write",
+     "op": "Request"
+    }
+   },
    "i": 14,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "kind": "Chunk",
+      "level": "Write",
+      "op": "Request"
+     }
+    },
     "applyLog": [],
     "batch": [
      2
@@ -2657,9 +2782,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "level": "Write",
+    "shell": "Granted"
+   },
    "i": 15,
    "state": {
+    "act": {
+     "by": "apply",
+     "level": "Write",
+     "shell": "Granted"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -2837,9 +2971,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyCheck"
+   },
    "i": 16,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyCheck"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -3017,9 +3158,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "Committing"
+    }
+   },
    "i": 17,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "Committing"
+     }
+    },
     "applyLog": [],
     "batch": [
      2
@@ -3207,9 +3359,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkTake"
+   },
    "i": 18,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkTake"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -3393,9 +3552,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkOpen"
+   },
    "i": 19,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkOpen"
+    },
     "applyLog": [],
     "batch": [
      2
@@ -3581,9 +3747,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkCommit"
+   },
    "i": 20,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkCommit"
+    },
     "applyLog": [
      1
     ],
@@ -3773,9 +3946,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkResult"
+   },
    "i": 21,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkResult"
+    },
     "applyLog": [
      1
     ],
@@ -3959,9 +4139,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "StepsStarted"
+    }
+   },
    "i": 22,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "StepsStarted"
+     }
+    },
     "applyLog": [
      1
     ],
@@ -4145,9 +4336,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 1,
+    "perform": "PostCommitStep"
+   },
    "i": 23,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 1,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1
     ],
@@ -4331,9 +4531,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 2,
+    "perform": "PostCommitStep"
+   },
    "i": 24,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 2,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1
     ],
@@ -4517,9 +4726,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 3,
+    "perform": "PostCommitStep"
+   },
    "i": 25,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 3,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1
     ],
@@ -4705,9 +4923,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "StepsDone"
+    }
+   },
    "i": 26,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "StepsDone"
+     }
+    },
     "applyLog": [
      1
     ],
@@ -4903,9 +5132,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "sub",
+    "shell": "SubscriberTake"
+   },
    "i": 27,
    "state": {
+    "act": {
+     "by": "sub",
+     "shell": "SubscriberTake"
+    },
     "applyLog": [
      1
     ],
@@ -5096,9 +5332,26 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "levels": [
+      "Write"
+     ],
+     "op": "Leave"
+    }
+   },
    "i": 28,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "levels": [
+       "Write"
+      ],
+      "op": "Leave"
+     }
+    },
     "applyLog": [
      1
     ],
@@ -5289,9 +5542,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyPub1"
+   },
    "i": 29,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyPub1"
+    },
     "applyLog": [
      1
     ],
@@ -5484,9 +5744,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyPub2"
+   },
    "i": 30,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyPub2"
+    },
     "applyLog": [
      1
     ],
@@ -5684,9 +5951,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyStart"
+   },
    "i": 31,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyStart"
+    },
     "applyLog": [
      1
     ],
@@ -5884,9 +6158,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyBegin"
+   },
    "i": 32,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyBegin"
+    },
     "applyLog": [
      1
     ],
@@ -6084,9 +6365,24 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "kind": "Chunk",
+     "level": "Write",
+     "op": "Request"
+    }
+   },
    "i": 33,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "kind": "Chunk",
+      "level": "Write",
+      "op": "Request"
+     }
+    },
     "applyLog": [
      1
     ],
@@ -6289,9 +6585,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "level": "Write",
+    "shell": "Granted"
+   },
    "i": 34,
    "state": {
+    "act": {
+     "by": "apply",
+     "level": "Write",
+     "shell": "Granted"
+    },
     "applyLog": [
      1
     ],
@@ -6489,9 +6794,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyCheck"
+   },
    "i": 35,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyCheck"
+    },
     "applyLog": [
      1
     ],
@@ -6689,9 +7001,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "Committing"
+    }
+   },
    "i": 36,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "Committing"
+     }
+    },
     "applyLog": [
      1
     ],
@@ -6901,9 +7224,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "WorkTake"
+   },
    "i": 37,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "WorkTake"
+    },
     "applyLog": [
      1
     ],
@@ -7109,9 +7439,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "WorkOpen"
+   },
    "i": 38,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "WorkOpen"
+    },
     "applyLog": [
      1
     ],
@@ -7319,9 +7656,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "WorkCommit"
+   },
    "i": 39,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "WorkCommit"
+    },
     "applyLog": [
      1,
      2
@@ -7529,9 +7873,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w2",
+    "shell": "WorkResult"
+   },
    "i": 40,
    "state": {
+    "act": {
+     "by": "w2",
+     "shell": "WorkResult"
+    },
     "applyLog": [
      1,
      2
@@ -7731,9 +8082,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "StepsStarted"
+    }
+   },
    "i": 41,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "StepsStarted"
+     }
+    },
     "applyLog": [
      1,
      2
@@ -7933,9 +8295,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 1,
+    "perform": "PostCommitStep"
+   },
    "i": 42,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 1,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1,
      2
@@ -8135,9 +8506,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 2,
+    "perform": "PostCommitStep"
+   },
    "i": 43,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 2,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1,
      2
@@ -8337,9 +8717,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "n": 3,
+    "perform": "PostCommitStep"
+   },
    "i": 44,
    "state": {
+    "act": {
+     "by": "apply",
+     "n": 3,
+     "perform": "PostCommitStep"
+    },
     "applyLog": [
      1,
      2
@@ -8540,9 +8929,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "StepsDone"
+    }
+   },
    "i": 45,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "StepsDone"
+     }
+    },
     "applyLog": [
      1,
      2
@@ -8752,9 +9152,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "sub",
+    "shell": "SubscriberTake"
+   },
    "i": 46,
    "state": {
+    "act": {
+     "by": "sub",
+     "shell": "SubscriberTake"
+    },
     "applyLog": [
      1,
      2
@@ -8959,9 +9366,26 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "levels": [
+      "Write"
+     ],
+     "op": "Leave"
+    }
+   },
    "i": 47,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "levels": [
+       "Write"
+      ],
+      "op": "Leave"
+     }
+    },
     "applyLog": [
      1,
      2
@@ -9166,9 +9590,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyPub1"
+   },
    "i": 48,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyPub1"
+    },
     "applyLog": [
      1,
      2
@@ -9374,9 +9805,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyPub2"
+   },
    "i": 49,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyPub2"
+    },
     "applyLog": [
      1,
      2
@@ -9587,9 +10025,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyGather"
+   },
    "i": 50,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyGather"
+    },
     "applyLog": [
      1,
      2
@@ -9802,9 +10247,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyStart"
+   },
    "i": 51,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyStart"
+    },
     "applyLog": [
      1,
      2
@@ -10016,9 +10468,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyBegin"
+   },
    "i": 52,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyBegin"
+    },
     "applyLog": [
      1,
      2
@@ -10230,9 +10689,24 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "kind": "Chunk",
+     "level": "Write",
+     "op": "Request"
+    }
+   },
    "i": 53,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "kind": "Chunk",
+      "level": "Write",
+      "op": "Request"
+     }
+    },
     "applyLog": [
      1,
      2
@@ -10449,9 +10923,18 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "level": "Write",
+    "shell": "Granted"
+   },
    "i": 54,
    "state": {
+    "act": {
+     "by": "apply",
+     "level": "Write",
+     "shell": "Granted"
+    },
     "applyLog": [
      1,
      2
@@ -10663,9 +11146,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "apply",
+    "shell": "ApplyCheck"
+   },
    "i": 55,
    "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyCheck"
+    },
     "applyLog": [
      1,
      2
@@ -10877,9 +11367,20 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "input": {
+     "by": "apply",
+     "op": "Committing"
+    }
+   },
    "i": 56,
    "state": {
+    "act": {
+     "input": {
+      "by": "apply",
+      "op": "Committing"
+     }
+    },
     "applyLog": [
      1,
      2
@@ -11104,9 +11605,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkTake"
+   },
    "i": 57,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkTake"
+    },
     "applyLog": [
      1,
      2
@@ -11327,9 +11835,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkOpen"
+   },
    "i": 58,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkOpen"
+    },
     "applyLog": [
      1,
      2
@@ -11552,9 +12067,16 @@
    }
   },
   {
-   "action": null,
+   "action": {
+    "by": "w1",
+    "shell": "WorkCommit"
+   },
    "i": 59,
    "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkCommit"
+    },
     "applyLog": [
      1,
      2,
