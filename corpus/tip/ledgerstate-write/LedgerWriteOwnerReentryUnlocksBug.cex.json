@@ -3,7 +3,7 @@
  "divergeAt": 32,
  "kind": "counterexample",
  "spec": "LedgerWrite",
- "specHash": "bcb4506deaf29885eb23e0f19c6072c0364890896a14c8c0544396728b6158e9",
+ "specHash": "b7e91a53a0b09a8b228e63c1c65f0a9f11038264a5fe271728dec1f3b5f30fb9",
  "steps": [
   {
    "action": {
@@ -3062,14 +3062,14 @@
   },
   {
    "action": {
-    "by": "recov",
-    "shell": "RecovBegin"
+    "by": "w1",
+    "shell": "WorkPost"
    },
    "i": 15,
    "state": {
     "act": {
-     "by": "recov",
-     "shell": "RecovBegin"
+     "by": "w1",
+     "shell": "WorkPost"
     },
     "applyLog": [
      1
@@ -3180,7 +3180,7 @@
      "ext": "done",
      "hdr": "done",
      "peer": "done",
-     "recov": "q_lock",
+     "recov": "q_begin",
      "sub": "u_idle",
      "w1": "w_post",
      "w2": "w_idle"
@@ -3228,7 +3228,7 @@
      "w2": false
     },
     "wi": {
-     "w1": 0,
+     "w1": 1,
      "w2": 0
     },
     "wjob": {
@@ -3277,14 +3277,14 @@
   },
   {
    "action": {
-    "by": "w1",
-    "shell": "WorkPost"
+    "by": "recov",
+    "shell": "RecovBegin"
    },
    "i": 16,
    "state": {
     "act": {
-     "by": "w1",
-     "shell": "WorkPost"
+     "by": "recov",
+     "shell": "RecovBegin"
     },
     "applyLog": [
      1

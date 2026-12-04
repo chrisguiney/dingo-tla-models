@@ -53,7 +53,10 @@ machine.go); a tuple lists the fields of the "input" object after "op":
     Request carries its kind; under the ParentRule feature a rollback's write
     Request also carries "within": the requester's own name, the holder of the
     boundary ticket it names (turns RequestWithin; the model requires the
-    requester to hold that boundary). "by" is the model's goroutine
+    requester to hold that boundary). A Request the coordinator refuses
+    carries "refused": "Sealed" (a ForkSwitch at Boundary after Seal: turns
+    ErrSealed); it creates no ticket, changes no turn, and the process ends.
+    "by" is the model's goroutine
     (apply, peer, recov, closer); a ticket is the pair (by, level). A turn
     is granted as an effect of Request or Leave, so the grant step is
     {"shell": "Granted", "by", "level"}, not an input, except under
@@ -310,7 +313,7 @@ def project_write(d):
     out = []
     for s in d["steps"]:
         inp = (s["action"] or {}).get("input")
-        if inp and inp.get("op") == "Request":
+        if inp and inp.get("op") == "Request" and "refused" not in inp:
             kinds[(inp["by"], inp["level"])] = inp["kind"]
         st = s["state"]
         owner, waitq = st["owner"], st["waitq"]

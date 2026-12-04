@@ -123,8 +123,11 @@
 (*   Seal       Close's first act, markClosed (state.go 4508-4512), takes  *)
 (*              the boundary turn, sets the sealed flag and leaves; the    *)
 (*              fork switch's preflight refuses when it is set             *)
-(*              (fork_candidate.go 104, label p_sealchk). The sealed flag  *)
-(*              is read off the closer's step (Sealed), not a variable.    *)
+(*              (fork_candidate.go 104, label p_sealchk). The boundary     *)
+(*              Request of a fork switch is refused once sealed             *)
+(*              (turns/machine.go Request, ErrSealed; state.go 5444).       *)
+(*              The sealed flag is read off the closer's step (Sealed),    *)
+(*              not a variable.                                            *)
 (*   MultiBlock a chunk takes up to BatchMax blocks; its post-commit       *)
 (*              steps are in registration order, marker(b1), sets,         *)
 (*              events(b1), marker(b2), events(b2) (delta.go 425; D7).     *)
@@ -190,7 +193,7 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "PinIgnoresWriters", "HealRecheck",
                       "Rollover", "Seal", "MultiBlock",
                       "RolloverNoBoundary", "RolloverUngated",
-                      "SealNoBoundary", "FlatOrder",
+                      "SealNoBoundary", "SealNoRequestRefusal", "FlatOrder",
                       "FuseTurn", "HdrFuse",
                       "Broadcast", "WakeTakeLate", "WakeBeforeGrant",
                       "WakeDropped",
@@ -204,7 +207,8 @@ ASSUME (Plan = "machine" /\ Mode = "target") =>
                     "PublishBeforeCommit"} = {}
 \* The three features and their mutations exist in the machine plan only.
 ASSUME Mut \cap {"Rollover", "Seal", "MultiBlock", "RolloverNoBoundary",
-                 "RolloverUngated", "SealNoBoundary", "FlatOrder"} # {}
+                 "RolloverUngated", "SealNoBoundary", "SealNoRequestRefusal",
+                 "FlatOrder"} # {}
           => (Plan = "machine" /\ Mode = "target")
 ASSUME ReaderMode \in {"rlock", "atomic"}
 \* The shell's broadcast wake (Wake below) is a feature of the machine plan.
@@ -738,12 +742,30 @@ GrantReady(p) ==
                Free("gather") /\ ("RecovIns" \notin Mut \/ Free("ins"))
          [] OTHER -> TRUE
 
+\* In English: "The peer's boundary Request is refused: it is a fork switch
+\* (ForkOn), the ledger is sealed, and it has not queued. turns.Machine.Request
+\* returns ErrSealed for a Boundary request of kind ForkSwitch once sealed
+\* (turns/machine.go 176), and the caller treats that as a refusal
+\* (state.go 5444, errForkSwitchClosed). Mutation SealNoRequestRefusal drops
+\* the refusal, leaving only the preflight's (PeerSealCheck) for a switch
+\* queued before the seal."
+\* Literally: "ForkOn, no SealNoRequestRefusal, peer is at p_bq with no boundary
+\*   ticket, and Sealed."
+SealRefusesRequest ==
+    /\ ForkOn
+    /\ "SealNoRequestRefusal" \notin Mut
+    /\ pc["peer"] = "p_bq"
+    /\ ~Queued("peer", "b")
+    /\ Sealed
+
 \* In English: "Process p joins the queue for the turns its step needs and
-\* has not yet requested (the Request input; the boundary ticket first)."
+\* has not yet requested (the Request input; the boundary ticket first). A
+\* refused fork switch does not join (SealRefusesRequest)."
 \* Literally: "some needed level has no ticket of p; waitq next appends the
 \*   missing tickets, boundary first; nothing else changes."
 TurnReq(p) ==
     /\ \E lv \in NeedTurns(p) : ~Queued(p, lv)
+    /\ ~(p = "peer" /\ SealRefusesRequest)
     /\ WriteAdmitted(p)
     /\ "FuseTurn" \in Mut => ~GrantReady(p)
     /\ waitq' = waitq
@@ -1786,6 +1808,22 @@ PeerAbandon ==
                    okExcl, stage, mi, ms>>
     /\ UNCHANGED PeerVars
 
+\* In English: "Machine plan, Seal feature: the fork switch's boundary Request
+\* returns ErrSealed (the ledger is sealed), so it gives up as at a preflight
+\* refusal: it holds only intake, which it releases, and ends. It never joined
+\* the queue and changed no turn. The act is the Request with refused =
+\* Sealed, an input Go also refuses."
+\* Literally: "SealRefusesRequest; peer releases what it holds (intake) and goes
+\*   to done; the queue is unchanged."
+PeerRefuseReq ==
+    /\ Machine
+    /\ SealRefusesRequest
+    /\ Release(Holds("peer"))
+    /\ Goto("peer", "done")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
+                   okExcl, stage, mi, ms, waitq>>
+    /\ UNCHANGED PeerVars
+
 \* In English: "Begin the durable transition (the generation fence's write
 \* side, taken and dropped: it waits for a header pin to be released)."
 \* Literally: "peer is at p_begin and no pin is held; a chain-sync rollback
@@ -2025,6 +2063,10 @@ Peer ==
     \/ PeerStartM /\ act' = TurnAct("peer", Sh("PeerStartM", "peer"))
     \/ PeerGrantB /\ act' = TurnAct("peer", Sh("PeerGrantB", "peer"))
     \/ PeerAbandon /\ act' = TurnAct("peer", Sh("PeerAbandon", "peer"))
+    \/ PeerRefuseReq
+       /\ act' = [input |-> [op |-> "Request", by |-> "peer",
+                            level |-> "Boundary", kind |-> "ForkSwitch",
+                            refused |-> "Sealed"]]
     \/ PeerStep /\ act' = TurnAct("peer", [perform |-> "PostCommitStep", by |-> "peer", n |-> mi["peer"] + 1])
     \/ PeerSealCheck /\ act' = TurnAct("peer", Sh("PeerSealCheck", "peer"))
     \/ TurnReq("peer") /\ act' = TurnAct("peer", Sh("TurnReq", "peer"))
@@ -3407,6 +3449,14 @@ SealExcludesSwitch ==
         (Sealed => pc["peer"] \notin {"p_intent", "p_undo", "p_read",
                                       "p_lockW2", "p_sub", "p_wait",
                                       "p_step", "p_pub1", "p_pub2"})
+
+\* In English: "Seal feature: no fork switch joins the boundary queue once the
+\* ledger is sealed; its Request is refused (SealRefusesRequest). The preflight
+\* (SealExcludesSwitch) still covers one queued before the seal, so dropping the
+\* refusal (SealNoRequestRefusal) breaks only this property."
+\* Literally: "no step, taken while Sealed, queues a boundary ticket of peer."
+NoRequestAfterSeal ==
+    [][ForkOn => ~(Sealed /\ ~Queued("peer", "b") /\ Queued("peer", "b")')]_allv
 
 \* In English: "Probe, not a rule (a Bug config): the fork switch's preflight
 \* never refuses. It fails when a switch reaches its check with the ledger

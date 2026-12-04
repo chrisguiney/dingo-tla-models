@@ -933,8 +933,19 @@ everything and end, with the chain untouched.
 | `BoundaryMatchesProgram` (extended) | the closer holds the boundary exactly at `c_held` | none of its own (`SealNoBoundary` skips `c_held`) | as above |
 | `WriteMatchesProgram` (extended) | the peer holds the write turn at `p_sealchk` too | none (a mutation would need a second variant of the peer) | `check.Held` on the turn view in the preflight |
 
-The probe `MachineSealProbeBug` (`SealNeverRefuses`) shows the refusal path is
-reachable, so `SealExcludesSwitch` is not vacuous in `MachineSeal`.
+The fork switch is refused in two places in Go, and the model has both. At the
+request: `turns.Machine.Request` returns `ErrSealed` for a `Boundary` request of
+kind `ForkSwitch` once sealed (`turns/machine.go` 176; `state.go` ~5444 maps it
+to `errForkSwitchClosed`). In `PeerRefuseReq` a peer at `p_bq` that has not
+queued and sees `Sealed` releases intake and ends; its act is the `Request` with
+`"refused": "Sealed"`. In the preflight: a switch queued before the seal and
+granted after reaches `p_sealchk` (`fork_candidate.go` ~110). `NoRequestAfterSeal`
+(action property) checks the first; the mutation `SealNoRequestRefusal`
+(`MachineSealNoRequestRefusalBug`) fails only it, because the preflight still
+refuses the switch (D71).
+
+The probe `MachineSealProbeBug` (`SealNeverRefuses`) shows the preflight refusal
+path is reachable, so `SealExcludesSwitch` is not vacuous in `MachineSeal`.
 
 What the model does not show, and what the dispatch's wording ("never split into
 a rollback with no install") reaches for: the install is outside the boundary.
@@ -996,7 +1007,7 @@ properties `InsertExcluded NoGrantWhileHeld FifoGrant`.
 | Config | Expected | Result | States | Depth | Time |
 | --- | --- | --- | --- | --- | --- |
 | `MachineRollover` | pass | ok | 9,632,224 | 157 | 93s |
-| `MachineSeal` (no submitter) | pass | ok | 3,880,172 | 138 | 51s |
+| `MachineSeal` (no submitter) | pass | ok | 3,874,436 | 138 | 38s |
 | `MachineBatch` | pass | ok | 7,525,050 | 138 | 91s |
 | `MachineBatchFlatOrder` (no `PostOrder`) | pass | ok | 7,602,788 | 138 | 132s |
 | `MachineRolloverNoBoundaryBug` | Bug | fails `RolloverExcludesRollback` | 5,062 | 29 | 1s |
@@ -1006,6 +1017,7 @@ properties `InsertExcluded NoGrantWhileHeld FifoGrant`.
 | `MachineRolloverProbeBug` | probe | fails `RolloverNeverPublishes` | 106,184 | 41 | 2s |
 | `MachineSealNoBoundaryBug` | Bug | fails `SealExcludesSwitch` | 1,618 | 16 | 1s |
 | `MachineSealProbeBug` | probe | fails `SealNeverRefuses` | 7,997 | 17 | 1s |
+| `MachineSealNoRequestRefusalBug` | Bug | fails `NoRequestAfterSeal` | 713 | 7 | 1s |
 | `MachineBatchPostOrderBug` | Bug | fails `PostOrder` | 2,773 | 21 | 0s |
 | `MachineBatchEventsSwappedBug` | Bug | fails `SetsBeforeEvents` | 2,587 | 21 | 1s |
 | `MachineBatchStepSkippedBug` | Bug | fails `StepsComplete` | 2,572 | 20 | 1s |

@@ -63,7 +63,7 @@ Inputs (`action.input`):
 
 | op | fields | Go call |
 | --- | --- | --- |
-| `Request` | `by`, `level` (`Boundary`/`Write`), `kind`, and `within` on a rollback write | `Request(kind)` / `RequestWithin(parent, kind)` |
+| `Request` | `by`, `level` (`Boundary`/`Write`), `kind`, `within` on a rollback write, `refused` (`"Sealed"`) on a refused request | `Request(kind)` / `RequestWithin(parent, kind)` |
 | `Leave` | `by`, `levels` (write first) | `Leave` of each ticket |
 | `Abandon` | `by`, `level` | `Abandon` |
 | `Committing`, `StepsStarted`, `StepsDone` | `by` | the stage calls of the holder's write ticket |
@@ -74,6 +74,14 @@ following step (`{"shell": "Granted", "by", "level"}`, not an input), so after a
 Request or Leave the model state can still have a free level with a waiting
 ticket. Compare the Go View with `state` only on steps where `settled` is
 true; there the two agree on who holds what. `Seal` grants in its own step.
+
+A `Request` the Go machine refuses carries `"refused": "Sealed"`: the peer's
+`ForkSwitch` at `Boundary` after `Seal` (`turns.Machine.Request` returns
+`ErrSealed`). Replay it expecting that error and no state change; the step's
+`state` equals the previous step's turns view, the `waiting` count does not
+rise, and the process makes no further input. A switch queued before the seal
+is granted and refused by the caller's preflight, which is not a coordinator
+input.
 
 A rollback-kind write request (PeerRewind, IteratorRollback, Reconcile,
 AppliedRollback, RecoveryRewind, ForkSwitch) carries
