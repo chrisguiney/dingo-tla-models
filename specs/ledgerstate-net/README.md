@@ -2807,21 +2807,29 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped.
 
-`corpus/blockfetch/` (94 files, about 8 MB) holds, all at seed 1 and depth
+`corpus/blockfetch/` (97 files, about 8 MB) holds, all at seed 1 and depth
 80:
 
 - 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
 - 16 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
-  fork goroutine); `--num 16` is the smallest that reaches the waiter's
-  `Await` and `Cancel`;
+  fork goroutine);
 - 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
-- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (48).
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (51; the two
+  `InsertLost` ones violate a liveness property, so `violated` is `Temporal
+  properties were violated` and `divergeAt` is the last step of the lasso).
 
-A seed reproduced the same simulations with 8 and 12 workers;
-counterexamples keep their violated property but can take another
-interleaving or length. No trace has the input `Drained`, the effect
-`Resync` or the waiter's `Woken`. No simulation sets `VerifyErr`: its
-passing configs model the dedupe-note fix, not the base behaviour.
+A seed reproduced the same simulations with 8 and 12 workers (checked at
+the Q8 regeneration for `TargetClose` only); counterexamples keep their
+violated property but can take another interleaving or length. No trace has
+the input `Drained` (or its `GiveUp`), the effect `Resync`, or the waiter's
+`Await`, `Cancel` and `Woken`: the 16 `TargetFork` simulations no longer
+reach `Await` and `Cancel` (the refusal of a start while an insert is
+unanswered, and the split retry, changed which behaviours seed 1 draws). No
+simulation sets `VerifyErr`: its passing configs model the dedupe-note fix,
+not the base behaviour. The shell's retry decision is the input `Continue`
+with no connection by a caller other than the batch loop (`tm` in 6 files,
+`in` in 4). The generator command for every file is the one above with the
+numbers of this list, from the spec hash each file records.
 
 ### Not modelled
 
