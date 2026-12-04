@@ -294,3 +294,211 @@ config, and each kept defect fails the same invariant in both modes.
 3. The writer can run a job for a caller holding its mutex (iterator rollback,
    reconciliation, intent recovery under the at-tip rewind).
 4. Job runners accept the bracket's exit work (jobs-sets).
+
+## The tip machine (`Mode = "machine"`, Dingo `9963ede29`)
+
+Source of the design: `DESIGN-tip-machine.md` decisions 8, 10, 11 (pins are
+machine state, the refuse variant; `turns` is M1, `postcommit` is M2) and
+section 9. Code read at `9963ede29` (`ledger/`); `rollback_intent.go`,
+`replay_recovery.go` and `block_event.go` are identical at the worktree head
+`ad26505b0`. `"rw"` is not modelled (dropped by the dispatch).
+
+How the model reads it. The boundary turn is `rb` and the write turn is `tem`,
+as in the write spec's encoding (`boundary` and `write` are the holders of
+`rbm` and `tem`; `specs/ledgerstate-write/README.md`). They are waits, not
+locks: a process first joins `tq` (`Request`) and is granted the turn only at
+the head of its queue (`GrantOK`). They sit in the lock map so `Holds`,
+`Exclusive` and the order checks apply. The pin is the fence's `rd` set; under
+refuse a pin request that meets a queued fence writer fails at once (jumps to
+the end of the program) instead of waiting. The fence step is atomic in the
+lock model, so "an in-flight publish" collapses into "a queued writer".
+
+### Re-read of the programs at `9963ede29` (drift from the older model)
+
+| Path | Older model (`9c3aae104`, the three `Mode`s) | Code at `9963ede29` | Machine mode |
+| --- | --- | --- | --- |
+| Peer rollback | preflight inside the chain barrier finishes a pending intent (F-R3: the barrier is taken again) | settle first: `settlePriorRollbackIntent` (`rollback_intent.go` 481; call `state.go` 5620) takes the write turn alone, before `blockInsertMutex` (5644) and the barrier; the preflight only refuses (`block_event.go` 575-586, `errRollbackIntentConflict`) | `MPeer`: settle, then `bim`, `tem`, barrier; the preflight does not recover |
+| Windowed rewind | fetch/insert lock, writer, preflight with recovery | settle (`replay_recovery.go` 1116) before `blockInsertMutex` (1123); the loop's conflict branch (1241-1250) calls `settleIntentReleasingRewindLocks` (`rollback_intent.go` 512-522): `tem.Unlock`, `bim.Unlock`, settle, `bim.Lock`, `tem.Lock`; then `continue`, which re-reads the chain tip (1177) and the window point (1194) | `MRecover`, with `WindowConflict`: the same two unlock/relock steps, then a re-plan step |
+| At-tip rewind | intent recovery then the barrier | settle (1310) before `bim` (1315); preflight reads | `MAtTip` |
+| Reconciliation | gather, writer, `bim` (the code at `fb10c7e19` had none) | gather (12697), `bim` (12713), the write turn (12723); `prepareRollbackIntent` (`rollback_intent.go` 274) still finishes a pending intent under both, held to the end of the function; the chain-behind branch (12561) takes the write turn with no `bim` and truncates no chain | `MRecon` (the common-ancestor branch only) |
+| Epoch rollover | no boundary (`RolloverRaceBug`, F-B1) | `withRollbackBoundary` spans the on-chain gate, the commit and `publishEpochRollover` (`state.go` 8869-8894); the gate runs only when `opts.gated`, set by the live chain-iterator loop (7981) | `RoBoundary`, `RoGate` in `RollbackRunner.tla` |
+| `ReleaseRolledBackBlocks`, start-up intent recovery | RB then the write turn | unchanged (`rollback_intent.go` 192, 470) | not modelled (as before) |
+
+Consequences, each established by a config below:
+
+1. **F-R3 no longer exists in the code at `9963ede29`.** The preflight returns
+   an error instead of finishing the intent inside the chain barrier. The design
+   still lists it as a kept defect (`MachinePeerIntentBug`); the config deadlocks
+   only under the mutation `PreflightRecovers` (the preflight finishing the
+   intent), which is the older code. It stays as a Bug config because a
+   machine-form peer path that moved the settle back into the barrier would
+   reintroduce it.
+2. **F-R1's condition is carried by the reconciliation alone.** Recovery now
+   runs its settle outside `blockInsertMutex`; the reconciliation holds
+   `blockInsertMutex` across `LedgerRollback` (the fence's write side). A path
+   that takes `blockInsertMutex` under a pin deadlocks against it
+   (`MachineInsertUnderPinBug`: the insert holds the pin and waits for `bim`,
+   the reconciliation holds `bim` and waits for the pins to drain). Refuse does
+   not remove this: the writer still waits for the pin.
+3. **The rollover under the boundary is not enough on its own.** With a stale
+   publish (F-W1) a chunk can publish an in-memory tip the reconciliation just
+   rolled back; a rollover that reads it commits a boundary row on a base that
+   is not durable. The live loop's on-chain gate (`primaryChainContainsPoint`,
+   `state.go` 8870) rejects that base. The ungated rollovers have only the
+   boundary (`RollbackRunnerMachineRolloverUngatedBug` fails
+   `BoundaryOnDurable`). Whether an ungated path can meet a concurrent rollback
+   is asserted from reading, not established: the ungated loops are catch-up.
+4. **A settle's chain rewind runs outside `blockInsertMutex`.** The settle
+   (before `bim`) rewinds the chain through `Chain.Rollback`; a chain insert is
+   excluded only by the chain's own lock, not by `bim`. `InsertExcluded` is
+   therefore restated for machine mode as "not inside the rewind window", where
+   the window is the write turn held outside a settle step. Not shown to be a
+   defect (the chain rejects a block that does not extend its tip); not
+   modelled beyond that.
+
+### The settle helper (`settleIntentReleasingRewindLocks`)
+
+The machine form is two inputs with revalidation, the design's split, and the
+model shows today's unlock/relock window is safe for what it models:
+
+- `MachineSettleYield` (settle between two segments, one conflict) passes
+  `SettleBeforeRewindLocks`, `InsertExcluded`, `PlanFresh`, `PinSafe`,
+  `TurnOrder` and `FifoGrant` with an insert goroutine, an evaluation goroutine
+  and a peer rollback running. The two-segment form and today's raw
+  unlock/relock produce the same lock program, so the model cannot tell them
+  apart: the split changes who owns the pair of locks, not what any other
+  goroutine can do. The gap is real: an insert can run in it, and the settle's
+  own recovery writes the chain.
+- The revalidation is mandatory. `MachineSettleNoReplanBug` (resume without the
+  chain-tip re-read) fails `PlanFresh`: the settle itself moves the chain, so
+  the old plan is stale even with no insert.
+- Holding either lock across the settle is wrong: `SettleInside` (both held)
+  self-waits (`MachineSettleInsideRewindBug`, deadlock); `SettleHoldsInsert`
+  (only `bim` kept) fails `SettleBeforeRewindLocks`.
+- The rollback boundary stays held across the gap, which is what keeps peer,
+  reconciliation and the other rewinds out; the chunk is on the same goroutine.
+- Not modelled, asserted from the design: one `gen.Advance` per rewind. A second
+  advance on re-entry would discard an insert stamped in the gap.
+
+### New properties, their mutations, their Go checks
+
+| Property | Meaning | Mutation (config) | Go runtime check for R1-R5 |
+| --- | --- | --- | --- |
+| `TurnOrder` | nobody asks for the boundary while holding the write turn; a heal requests the boundary, then the write turn, in sequence | `TemThenRb` (`MachineTemThenRbBug`, fails `TurnOrder`); `TurnsTogether` (`MachineTurnsTogetherBug`, deadlock: a ticket for both queues behind a boundary holder that waits for the write turn) | `check.Pre` in `Enter(Boundary)`: the caller holds no write `Turn`; the shell's `Enter` takes one level per call |
+| `FifoGrant` (action) | a turn goes to the head of its queue | `Barge` (`MachineBargeBug`) | `check.Post` in `Enter`: the granted ticket headed its level |
+| `SettleBeforeRewindLocks` | the settle runs outside `blockInsertMutex` | `SettleHoldsInsert` (`MachineSettleHoldsInsertBug`) | `check.Pre` at the top of the settle: the caller owns neither the insert lock nor a write `Turn` |
+| `PlanFresh` | the windowed truncation uses a plan read after the last chain write | `SettleNoReplan` (`MachineSettleNoReplanBug`) | `check.Pre` before `RollbackDeferred` in the segment: the tip point read at the loop top equals `chain.Tip()` |
+| `PinSafe` (restated, machine) | no machine step needing the fence's write side while holding a lock taken under a pin (the turns must not be) | `HdrTurnUnderPin` (`MachineHdrTurnUnderPinBug`: a pin holder asks for the write turn, the Q1 option a shape) | `lockscan` / architecture rule: no `Enter` between `Pin` and `Unpin` (asserted; no runtime check exists) |
+| `InsertExcluded` (restated) | no chain insert writes inside a rewind window | `InsertNoLock`, `ReconNoInsertLock` (`MachineInsertNoLockBug`, `MachineReconNoInsertLockBug`) | existing: the insert and the rewinds take `blockInsertMutex` |
+| `IntentBeforeUndo` (`RollbackRunner`) | the durable intent is on when a rollback with blocks emits its undo | `NoIntent` (`RollbackRunnerMachineNoIntentBug`) | `check.Pre` in `emitRollbackTransactionEvents`: the pending intent row is loaded when blocks are non-empty; P10: `intent.Machine` `EmitUndo` requires `Prepared` |
+| `UndoBeforeTruncate` (`RollbackRunner`) | peer and recovery emit the undo before the chain and ledger truncation (the reconciliation emits after its commit, by design) | `TruncBeforeUndo` (`RollbackRunnerMachineTruncBeforeUndoBug`) | `check.Pre` at the truncation in `rollbackChainAndStateDeferredDepthIf` and the recovery rewinds: the undo flag is set |
+| `BoundaryOnDurable` (existing) | a committed boundary row sits on durable blocks | `RolloverNoBoundary`, `RolloverUngated` | `check.Pre` in the rollover: the boundary is held and the gated base is on chain |
+
+### Results
+
+TLC 2.19, `-workers 7` (a shared host with another TLC running; times are not
+comparable), no symmetry, no state constraints, and the deadlock check on in
+every config (a Bug config that deadlocks expects it).
+Distinct states, depth, wall time. The Bug rows stop at the first violation,
+so their counts vary between runs. Verified by reading the final state of
+each deadlock: `PeerIntentBug` the peer waits for the barrier it holds;
+`InsertUnderPinBug` the insert holds the pin and waits for `bim`, the
+reconciliation holds `bim` and waits at the fence's begin; `SettleInsideRewindBug`
+the pipeline waits at the settle's `tem` while holding it; `TurnsTogetherBug`
+the peer holds `rb` and waits for `tem` behind the iterator's ticket.
+
+| Config | Expected | Result | Distinct / depth / time |
+| --- | --- | --- | --- |
+| `RollbackLocksMachine` | pass | `TypeOK Exclusive PinSafe TurnOrder SettleBeforeRewindLocks PlanFresh InsertExcluded`, `FifoGrant` | 172,764 / 98 / 3 s |
+| `RollbackLocksMachineIntent` | pass | same, pending intent, no peer | 57,720 / 95 / 2 s |
+| `RollbackLocksMachineRecon` | pass | same with the reconciliation | 203,840 / 98 / 3 s |
+| `RollbackLocksMachineReconIntent` | pass | reconciliation finishing a pending intent under `bim` and the write turn | 68,372 / 95 / 2 s |
+| `RollbackLocksMachineLive` | pass | `AllDone` (FairSpec) | 11,112 / 55 / 2 s |
+| `RollbackLocksMachineSettleYield` | pass | the same invariants and `FifoGrant`, one in-loop settle, insert, evaluation and peer running | 32,904 / 115 / 1 s |
+| `RollbackLocksMachinePeerIntentBug` | Bug | deadlock (F-R3 under `PreflightRecovers`) | 53 / 30 |
+| `RollbackLocksMachineInsertUnderPinBug` | Bug | deadlock (F-R1 condition, via the reconciliation) | 789 / 29 |
+| `RollbackLocksMachineSettleInsideRewindBug` | Bug | deadlock (self-wait) | 161 / 32 |
+| `RollbackLocksMachineSettleNoReplanBug` | Bug | `PlanFresh` | 273 / 51 |
+| `RollbackLocksMachineSettleHoldsInsertBug` | Bug | `SettleBeforeRewindLocks` | 907 / 30 |
+| `RollbackLocksMachineTemThenRbBug` | Bug | `TurnOrder` | 36 / 8 |
+| `RollbackLocksMachineTurnsTogetherBug` | Bug | deadlock | 162 / 15 |
+| `RollbackLocksMachineBargeBug` | Bug | action property `FifoGrant` | 21 / 7 |
+| `RollbackLocksMachineHdrTurnUnderPinBug` | Bug | `PinSafe` | 75 / 15 |
+| `RollbackLocksMachineInsertNoLockBug` | Bug | `InsertExcluded` | 626 / 15 |
+| `RollbackLocksMachineReconNoInsertLockBug` | Bug | `InsertExcluded` | 220 / 11 |
+| `RollbackRunnerMachine` | pass | `TypeOK SetsMatchDur RollbackPubAfterTrunc PublishedNonceValid BoundaryOnDurable IntentBeforeUndo UndoBeforeTruncate` | 6,569 / 44 / 1 s |
+| `RollbackRunnerMachineCrash` | pass | `ConvergedView Recovered NonceHealed IntentBeforeUndo UndoBeforeTruncate` with a crash | 437 / 26 / 1 s |
+| `RollbackRunnerMachineRollover` | pass | `BoundaryOnDurable`: the `RolloverRaceBug` scenario under the boundary | 58 / 16 |
+| `RollbackRunnerMachineLive` | pass | `AllFinish` | 6,569 / 44 / 2 s |
+| `RollbackRunnerMachineRolloverNoBoundaryBug` | Bug | `BoundaryOnDurable` (F-B1, the older code) | 77 / 15 |
+| `RollbackRunnerMachineRolloverUngatedBug` | Bug | `BoundaryOnDurable` (boundary without the gate, via F-W1) | about 6,500 / 22 |
+| `RollbackRunnerMachineTruncBeforeUndoBug` | Bug | `UndoBeforeTruncate` | 7 / 4 |
+| `RollbackRunnerMachineNoIntentBug` | Bug | `IntentBeforeUndo` | 7 / 4 |
+
+The 51 older configs of this directory were re-run after the change: every
+verdict is as before and the distinct-state counts of the checked ones are
+unchanged (`Current` 4,356, `Target` 8,224, `Adopted` 49,880, `AdoptedIntent`
+13,116, `AdoptedLive` 3,576; `RollbackRunnerCurrent` and `Target` 2,868,
+`Two` 1,661, `TargetCrash` 958, `TargetClose` 21,007, `TargetLive` 7,423).
+The machine bookkeeping (`tq`, `cg`, `pl`; `okIntent`, `okUndo`) is constant in
+the older modes.
+
+Findings that differ from the design:
+
+- F-R3 is not kept at `9963ede29` (consequence 1). Design section 6 says it is.
+- The rollover under the boundary does not by itself keep `BoundaryOnDurable`;
+  the gate matters (consequence 3). Design section 6 says the boundary is what
+  `RolloverRaceBug` lacked.
+- `UndoBeforeTruncate` holds for the peer and recovery lists only; the
+  reconciliation's undo follows its commit in both lists (the two orders are
+  kept, as in the three-way table above), so the design's `intent.Machine`
+  `UndoEmitted -> ChainTruncated` chain is the peer/recovery order.
+
+### What the Go test must reproduce
+
+| Interleaving | Assertion |
+| --- | --- |
+| Windowed rewind whose second step reports an intent conflict; between the settle's two turns an insert or the settle's own rewind moves the chain | after the settle, the next truncation target is computed from a chain tip read after the settle (the `beforeWindowedRewindStep` hook runs again before `RollbackDeferred`); the chain ends at the recovery point (`PlanFresh`) |
+| Settle called while the caller holds the write turn or `blockInsertMutex` | the call self-waits (today: `Lock` on a held mutex); under the machine a debug check refuses it (`SettleBeforeRewindLocks`, `SettleInsideRewindBug`) |
+| Peer rollback with a pending intent at an older point | the intent is completed before `blockInsertMutex` and the chain barrier are taken; no `recoverRollbackIntentLocked` runs inside `RollbackDeferredWithPreflight` (guard against F-R3; passes today) |
+| A header pin held while a chain insert waits for `blockInsertMutex`, a reconciliation finishing a pending intent holding it | no path may take `blockInsertMutex` under a pin; a test that forces both with a 60 s timeout deadlocks if one does (`InsertUnderPinBug`) |
+| Iterator rollback and a boundary holder that waits for the write turn | each asks for one turn at a time, boundary first (`TurnsTogetherBug`, `TemThenRbBug`) |
+| Stale chunk publish after a reconciliation rolled the ledger back, then an ungated rollover | the boundary row is not committed on a base that is not durable (`RolloverUngatedBug`); with the live gate the rollover is refused |
+
+### Not reached, gaps
+
+- Not modelled: the reconciliation's chain-behind branch; start-up intent
+  recovery and `ReleaseRolledBackBlocks` as lock programs; `gen.Advance` and
+  `Restore`; the rollover's in-memory publish (a boundary-held step with no
+  chain write); `Seal` and the close path (`NoWorkAfterClose` is the older
+  config); the database worker wait; the three cases of the preflight's
+  refusal (a deeper point than the pending intent proceeds and extends it).
+- `PinSafe` has a model check but no runtime check; the Go side is a
+  `lockscan` rule.
+- `FifoGrant` is a design choice: `sync.Mutex` barges, so today's code does not
+  satisfy it and the model of the code as it is (`Barge`) fails it by design.
+- The model keeps the older `RollbackLocks{Current,Target,Adopted}*` and
+  `RollbackRunner{Current,Target}*` configs, which describe `9c3aae104`; the
+  `RollbackRunnerCurrentRolloverRaceBug` and `...TargetRolloverRaceBug` configs
+  still fail and are historical for the rollover.
+
+### Rows for the root documents (not applied)
+
+The dispatch confined this change to this directory. For `DRIFT.md`, ids
+continue its tables:
+
+| D | Tip machine in the rollback specs (`RollbackLocks`, `RollbackRunner`, `Mode = "machine"`; code `9963ede29`) | No Cardano reference (UNSOURCED): Dingo's own rollback locking | Differences: turns are queue-then-take waits in the lock map; pins refuse (a queued fence writer fails a pin at once); the fence step is atomic, so an in-flight publish is a queued writer; the settle's two segments are the same lock program as today's unlock/relock; the preflight no longer recovers (F-R3 only under `PreflightRecovers`); the reconciliation's chain-behind branch, `gen` and the rollover's in-memory publish are not modelled; the rollover's gate is modelled as `cur` on the chain | Model only | `RollbackLocksMachine*`, `RollbackRunnerMachine*` |
+
+`COVERAGE.md`: rollback lock programs under the machine (turns, refuse pins, the
+settle's re-plan, the rollover under the boundary with and without the gate),
+intent before undo and undo before truncation. Modelled: `TurnOrder`,
+`FifoGrant`, `SettleBeforeRewindLocks`, `PlanFresh`, `PinSafe` (machine),
+`InsertExcluded`, `IntentBeforeUndo`, `UndoBeforeTruncate`, `BoundaryOnDurable`.
+Gaps: `gen.Advance` per rewind, `Seal`, the chain-behind reconciliation, the
+settle's concurrent insert against the chain barrier.
+
+`CONCURRENCY.md`: hazards for the reshape: a settle that keeps either lock
+(self-wait or `bim` held); a windowed loop that resumes without re-reading the
+chain tip after a settle; a pin holder that asks for a turn; a path that takes
+`blockInsertMutex` under a pin while the reconciliation holds it across the
+ledger rollback; two turns requested at once; an ungated rollover.
