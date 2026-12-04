@@ -2760,7 +2760,116 @@ its `SendRange` not yet performed), an expiry releases both, the continuation
 begins on `c2` and is sent first, the peer answers it, and `Owner` gives the
 event to the older released alternative. The run stops at the first
 misattributed event: what the wrong request then does is not modelled. The
-other configs still use `"all"` until the send order replaces it.
+next section replaces the oracle `"all"`, which no config uses any more.
+
+**SendOrder (D73, DC53).** A peer answers a connection's requests in the order
+they were sent, and Dingo can attribute an unbound request's event only if it
+knows that order. The design (the user's decision, option A): before it calls
+`RequestRange` for a `SendRange`, the shell steps `Sending(ticket)`, an input
+of its own under the lock. The requests machine gives the ticket the
+connection's next send sequence (`rq.sq`), on the live request or, if a claim
+released it first, on its released unbound entry. The shell then calls
+`RequestRange` on a connection in the recorded sequence (`env.iss` counts the
+calls made; a call waits until it is the next), and the turn passes when the
+call returns, failed or not. `Owner` gives an event whose ID is unknown to the
+unbound request, live or released, with the least sequence; a request not yet
+recorded is not a candidate (its call has not been made, so the peer cannot
+have answered it). A released one that wins is stale and its event ends it.
+`SendOrder = "turn"` is that design. Why a per-connection turn and not a
+change of where the effects are emitted: a step's effects are performed by
+the caller that stepped it, after its unlock, so two callers that stepped in
+one order perform in either, and only a turn on the connection can make the
+call order the recorded order. The turn passes at the call's return because a
+result (`Sent`) is applied in a later round, and a turn held until then would
+make two callers, each holding the turn the other needs, wait for each other
+(asserted from the shell's rounds, not run).
+
+| Config | Constants | Result |
+| --- | --- | --- |
+| `ReleasedEndedEarly`, `Target*`, `Promote*`, `Live*` and the other pass configs | `Attribute = "sent"`, `SendOrder = "turn"` | pass `EventToItsRequest` and `SendsInRecordedOrder` (where `OneLiveUnboundPerConn` was listed), with `DrainsEnd` in `ReleasedEndedEarly` |
+| `SendFreeBug` | recorded, called in any order (`"free"`) | fails `EventToItsRequest`: the send recorded second is called first and answered first |
+| `SendOrderBug` | the same | fails `SendsInRecordedOrder` (the cause, not the effect) |
+| `SendAtSentBug` | sequence assigned at `Sent` (`SendOrder = "none"` with `Attribute = "sent"`) | fails `EventToItsRequest`: an unbound request has no sequence to be ordered by |
+| `SendKeepsTurnBug` | a failed call keeps the turn (`"keep"`) | fails `SendTurnComes`: the sends recorded behind a failed call wait for ever |
+| `TwoUnboundProbeBug`, `ReorderedPairProbeBug` | the pass config | fail the probes: the pass config reaches two unbound requests on one connection, and two whose send order is the reverse of their begin order (the case of `BeginOrderBug`) |
+
+Results of the send-order change (TLC 2.19 through `heavy-run`, 16 workers;
+distinct states and depth; the counts before the change in parentheses). All
+82 configs of the module matched their expectation: every pass config passes
+and every Bug config fails the property it failed before (the three
+`LiveReleasedBlockBug`, `LiveCandBlockBug`, `LiveCloseTimerFirstBug` still
+end in the deadlock their headers name); a Bug config's count is the states
+TLC had reached when it stopped and varies between runs.
+
+| Config | Verdict | Distinct | Depth |
+| --- | --- | --- | --- |
+| `Target` | passes | 6,305,666 (4,221,103) | 76 |
+| `TargetFork` | passes | 7,663,270 (5,294,979) | 66 |
+| `TargetClose` | passes | 3,160,450 (2,178,446) | 63 |
+| `TargetDepth` | passes | 2,226,235 (1,556,589) | 63 |
+| `TargetStall` | passes | 331,768 (270,157) | 60 |
+| `TargetMute` | passes | 146,390 (108,219) | 49 |
+| `Promote` | passes | 8,464,451 (5,554,223) | 81 |
+| `Refinement` | passes | 696,121 (472,266) | 54 |
+| `LiveTarget` | passes | 439,439 (303,003) | 44 |
+| `LiveTargetStall` | passes | 1,306,144 (997,682) | 56 |
+| `LiveTargetClose` | passes | 194,503 | 42 |
+| `ReleasedEndedEarly` | passes | 2,451,297 (1,583,201) | 63 |
+| `LiveInsert` | passes | 67,871 (47,684) | 42 |
+| `VerifyFailReleasesNote` | passes | 26,452,293 (13,216,525) | 70 |
+| `SendKeepsTurnBug` | fails `SendTurnComes` | 294,401 | - |
+
+The growth (about 1.5 times) is the `Sending` step and the two counters per
+connection (`rq.sq`, `env.iss`): a recorded send waiting for its turn is a
+state of its own. `VerifyFailReleasesNote` passes 30,093,444 states with
+`"turn"`, over the 20 million a config should keep to, so it uses
+`SendOrder = "atomic"` (the record and the call are one step; the
+interleavings between them are not explored there, and its subject, the
+verification note, does not read them), and still has 26,452,293. The
+attribution and the call order are checked, with the step between, in the
+other configs. The liveness configs `LiveTarget`, `LiveTargetStall`,
+`LiveTargetClose` and `LiveInsert` carry `SendTurnComes` besides their earlier
+properties (`SendReturns`, `RefusedBegins`, `ContBegins`, `CandBegins`,
+`LapseSeen`, `CloseReturns`, `NoEffectAfterClose`): a send recorded behind
+another on its connection is called once that one returns, and a send that
+waits for an answer to the insert still begins once the chain answers. The
+adversarial freedom is the shell's alone: `SendsInRecordedOrder` (no call out
+of the recorded order) holds under every interleaving of the callers, and
+`SendOrderBug` (`"free"`) is the mutation that breaks it.
+
+For the Go developer (the model is ahead of the code here). New input
+`Sending(k)` on `state.Machine`, stepped by the shell in `portCalls.send`
+(`shell_ports.go`), once per `SendRange`, under the lock, immediately before
+`RequestRange`; it emits no effect and returns the connection's send sequence
+`n`. The sequence lives in `requests.Machine`: a counter per connection ID
+(not in `link`, which is pruned when empty), dropped by `Forget`, stored on
+the live request or on its `link.unbound` entry if a claim released it first.
+The shell keeps a turn per connection (the number of calls made, with a
+condition or channel the waiters watch, outside the coordinator lock): after
+`Sending` returns `n` the call waits, honouring its context, until `n - 1`
+calls have been made, calls `RequestRange`, then passes the turn on whether
+the call succeeded or failed (not when `Sent` is applied, which happens in a
+later round and would let two callers hold each other's turn). `Owner`, for an
+ID that names no live or released-bound request, picks among the live
+requests with no ID and the `link.unbound` entries that have a sequence the
+one with the least sequence (a request not yet recorded is not a candidate);
+it returns a released one as `Route{stale: true, ticket}`, and `Settle(k,
+eventID)` moves it from `unbound` to `ended` marked by that event, so it is
+not a candidate again and its late `Bind` drains nothing when the IDs agree
+(and remembers it under its own ID, still draining, when they do not). `Bind`
+and `Settle` otherwise keep their present contracts. Tests whose contract
+changes: those that assert `Owner` by begin order (`requests`
+`released_ended_early_test.go`, `ticket_seq_test.go`, the `Owner` cases of
+`machine_test.go`, `model_test.go`), the `internal/state` tests that step
+`SendRange` then `Sent` with no `Sending` (`perform_test.go`, `inputs_test.go`,
+`model_replay_test.go`: the corpus now has `Sending` before each `SendRange`'s
+`perform`, and a send waits for its turn), and any shell test whose fake
+`Fetcher` is called from two callers on one connection.
+
+`TrackDr` no longer needs `Alternative`: Dingo always tracks released and
+early-ended requests, so the attribution reads them in every config whose
+alternative rule is `"idle"` or `"released"` (the mutation rules `"narrow"`
+and `"claim"` do not read them and still do not track).
 
 **ErrInserting (D71, DC51).** `Begin` refuses a start while an insert is
 unanswered (`ErrInserting`, after the busy, claimed and not-idle refusals)
