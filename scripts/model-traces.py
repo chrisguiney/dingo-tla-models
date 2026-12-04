@@ -12,6 +12,13 @@ Two modes, both run TLC through bin/tlc:
       file, with the failing step marked (divergeAt) and the violated
       property named.
 
+  project SRC --out DST
+      a slim copy of every trace under SRC (for example corpus/tip), written
+      under DST/<directory name>/<same file name>, for a consumer that
+      replays the traces against Go code and compares a few variables. The
+      format is described in corpus/tip-replay/README.md; the code is
+      project_leaf and project_write below.
+
 Each JSON file is:
 
   {"spec": module name, "config": config file name, "specHash": sha256 of
@@ -42,7 +49,11 @@ machine.go); a tuple lists the fields of the "input" object after "op":
     Committing(by)  StepsStarted(by)  StepsDone(by)  Seal(by)
     level is "Boundary" or "Write", levels a list of them (write first),
     kind a turns.Kind name (Chunk, Rollover, PeerRewind, IteratorRollback,
-    Reconcile, RecoveryRewind, Close). "by" is the model's goroutine
+    Reconcile, AppliedRollback, RecoveryRewind, ForkSwitch, Close). Every
+    Request carries its kind; under the ParentRule feature a rollback's write
+    Request also carries "within": the requester's own name, the holder of the
+    boundary ticket it names (turns RequestWithin; the model requires the
+    requester to hold that boundary). "by" is the model's goroutine
     (apply, peer, recov, closer); a ticket is the pair (by, level). A turn
     is granted as an effect of Request or Leave, so the grant step is
     {"shell": "Granted", "by", "level"}, not an input, except under
@@ -273,6 +284,85 @@ def counterexample(a):
     print(f"{stem}: {violated} at step {len(states) - 1}")
 
 
+def compact(path, d):
+    with open(path, "w") as w:
+        json.dump(d, w, separators=(",", ":"), sort_keys=True)
+
+
+def has_input(d):
+    return any("input" in (s["action"] or {}) for s in d["steps"])
+
+
+LEAF_VARS = ("trans", "gen", "pins", "pub", "queue")
+SEALED_PCS = ("c_held", "c_sealed", "c_wait", "done")
+
+
+def project_leaf(d):
+    """Keep the variables the coordinator's View answers for."""
+    return [{k: s["state"][k] for k in LEAF_VARS} for s in d["steps"]]
+
+
+def project_write(d):
+    """The turns view of each step: who holds each level and as which kind,
+    how many wait, whether Close has sealed, and whether the grants a Request
+    or Leave causes have been made (settled)."""
+    kinds = {}  # (process, level) -> kind of its latest Request
+    out = []
+    for s in d["steps"]:
+        inp = (s["action"] or {}).get("input")
+        if inp and inp.get("op") == "Request":
+            kinds[(inp["by"], inp["level"])] = inp["kind"]
+        st = s["state"]
+        owner, waitq = st["owner"], st["waitq"]
+        t = {}
+        for key, lock, lv in (("b", "rbm", "b"), ("w", "tem", "w")):
+            who = owner[lock]
+            name = "Boundary" if lv == "b" else "Write"
+            t[key] = None if who == "none" else [who, kinds.get((who, name))]
+        t["waiting"] = [sum(1 for k in waitq if k["lv"] == lv) for lv in ("b", "w")]
+        t["sealed"] = st["pc"]["closer"] in SEALED_PCS
+        t["settled"] = not any(t[k] is None and t["waiting"][i] > 0
+                               for i, k in enumerate(("b", "w")))
+        out.append(t)
+    return out
+
+
+def project(a):
+    projectors = {"LedgerLeaf": project_leaf, "LedgerWrite": project_write}
+    dropped, dupes, written = [], 0, 0
+    for sub in sorted(os.listdir(a.src)):
+        sdir = os.path.join(a.src, sub)
+        if not os.path.isdir(sdir):
+            continue
+        odir = os.path.join(a.out, sub)
+        os.makedirs(odir, exist_ok=True)
+        seen = set()
+        for name in sorted(os.listdir(sdir)):
+            if not name.endswith(".json"):
+                continue
+            d = json.load(open(os.path.join(sdir, name)))
+            fn = projectors.get(d["spec"])
+            if fn is None or not has_input(d):
+                dropped.append(os.path.join(sub, name))
+                continue
+            acts = json.dumps([s["action"] for s in d["steps"]], sort_keys=True)
+            if d["kind"] == "simulation":
+                if (d["config"], acts) in seen:
+                    dupes += 1
+                    continue
+                seen.add((d["config"], acts))
+            proj = fn(d)
+            slim = {k: d[k] for k in d if k != "steps"}
+            slim["steps"] = [{"i": s["i"], "action": s["action"], "state": p}
+                             for s, p in zip(d["steps"], proj)]
+            compact(os.path.join(odir, name), slim)
+            written += 1
+    print(f"projected {written} traces, dropped {len(dropped)} with no coordinator "
+          f"input, skipped {dupes} duplicate simulations")
+    for n in dropped:
+        print("  dropped", n)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -290,8 +380,14 @@ def main():
                        help="TLC workers (default 8)")
         p.add_argument("--tmp", default=os.environ.get("TMPDIR"),
                        help="scratch directory for TLC output (default $TMPDIR)")
+    pr = sub.add_parser("project")
+    pr.add_argument("src")
+    pr.add_argument("--out", required=True)
     a = ap.parse_args()
     a.out = os.path.abspath(a.out)
+    if a.mode == "project":
+        project(a)
+        return
     (simulate if a.mode == "simulate" else counterexample)(a)
 
 

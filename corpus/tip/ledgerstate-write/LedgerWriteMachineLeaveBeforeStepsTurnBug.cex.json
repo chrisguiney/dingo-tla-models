@@ -3,7 +3,7 @@
  "divergeAt": 16,
  "kind": "counterexample",
  "spec": "LedgerWrite",
- "specHash": "5417164bd0725a4e66aa463510c127c1ae6239895446677f74fa3f688dc4269b",
+ "specHash": "bcb4506deaf29885eb23e0f19c6072c0364890896a14c8c0544396728b6158e9",
  "steps": [
   {
    "action": {
@@ -395,22 +395,19 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyGather"
+    "env": "BlockArrives"
    },
    "i": 2,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyGather"
+     "env": "BlockArrives"
     },
     "applyLog": [],
-    "batch": [
-     1
-    ],
+    "batch": [],
     "cand": [],
     "chain": [
-     1
+     1,
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -441,7 +438,7 @@
       "pend": false
      }
     },
-    "nextId": 2,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -594,16 +591,19 @@
   },
   {
    "action": {
-    "env": "BlockArrives"
+    "by": "apply",
+    "shell": "ApplyGather"
    },
    "i": 3,
    "state": {
     "act": {
-     "env": "BlockArrives"
+     "by": "apply",
+     "shell": "ApplyGather"
     },
     "applyLog": [],
     "batch": [
-     1
+     1,
+     2
     ],
     "cand": [],
     "chain": [
@@ -801,7 +801,8 @@
     },
     "applyLog": [],
     "batch": [
-     1
+     1,
+     2
     ],
     "cand": [],
     "chain": [
@@ -991,18 +992,22 @@
   },
   {
    "action": {
-    "env": "ChainEnds"
+    "by": "apply",
+    "shell": "ApplyStart"
    },
    "i": 5,
    "state": {
     "act": {
-     "env": "ChainEnds"
+     "by": "apply",
+     "shell": "ApplyStart"
     },
     "applyLog": [],
     "batch": [
+     2
+    ],
+    "cand": [
      1
     ],
-    "cand": [],
     "chain": [
      1,
      2,
@@ -1096,9 +1101,9 @@
      "tem": "none"
     },
     "pc": {
-     "apply": "a_idle",
+     "apply": "a_begin",
      "closer": "c_idle",
-     "ext": "done",
+     "ext": "x_idle",
      "hdr": "done",
      "peer": "done",
      "recov": "done",
@@ -1190,17 +1195,17 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyStart"
+    "env": "ChainEnds"
    },
    "i": 6,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyStart"
+     "env": "ChainEnds"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -1401,7 +1406,9 @@
      "shell": "ApplyBegin"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -1610,7 +1617,9 @@
      }
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -1818,7 +1827,9 @@
      "shell": "Granted"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -2019,7 +2030,9 @@
      "shell": "ApplyCheck"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -2224,7 +2237,9 @@
      }
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -2435,7 +2450,9 @@
      "shell": "WorkTake"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -2642,7 +2659,9 @@
      "shell": "WorkOpen"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -2853,7 +2872,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -3066,7 +3087,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -3283,7 +3306,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],

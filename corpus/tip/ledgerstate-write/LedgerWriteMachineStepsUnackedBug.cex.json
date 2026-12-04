@@ -3,7 +3,7 @@
  "divergeAt": 20,
  "kind": "counterexample",
  "spec": "LedgerWrite",
- "specHash": "5417164bd0725a4e66aa463510c127c1ae6239895446677f74fa3f688dc4269b",
+ "specHash": "bcb4506deaf29885eb23e0f19c6072c0364890896a14c8c0544396728b6158e9",
  "steps": [
   {
    "action": {
@@ -992,22 +992,19 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyStart"
+    "env": "ChainEnds"
    },
    "i": 5,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyStart"
+     "env": "ChainEnds"
     },
     "applyLog": [],
     "batch": [
+     1,
      2
     ],
-    "cand": [
-     1
-    ],
+    "cand": [],
     "chain": [
      1,
      2,
@@ -1101,9 +1098,9 @@
      "tem": "none"
     },
     "pc": {
-     "apply": "a_begin",
+     "apply": "a_idle",
      "closer": "c_idle",
-     "ext": "x_idle",
+     "ext": "done",
      "hdr": "done",
      "peer": "done",
      "recov": "done",
@@ -1195,12 +1192,14 @@
   },
   {
    "action": {
-    "env": "ChainEnds"
+    "by": "apply",
+    "shell": "ApplyStart"
    },
    "i": 6,
    "state": {
     "act": {
-     "env": "ChainEnds"
+     "by": "apply",
+     "shell": "ApplyStart"
     },
     "applyLog": [],
     "batch": [

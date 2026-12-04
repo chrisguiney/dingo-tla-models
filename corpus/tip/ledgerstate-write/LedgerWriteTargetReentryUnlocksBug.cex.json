@@ -1,9 +1,9 @@
 {
  "config": "LedgerWriteTargetReentryUnlocksBug.cfg",
- "divergeAt": 31,
+ "divergeAt": 30,
  "kind": "counterexample",
  "spec": "LedgerWrite",
- "specHash": "5417164bd0725a4e66aa463510c127c1ae6239895446677f74fa3f688dc4269b",
+ "specHash": "bcb4506deaf29885eb23e0f19c6072c0364890896a14c8c0544396728b6158e9",
  "steps": [
   {
    "action": {
@@ -395,22 +395,19 @@
   },
   {
    "action": {
-    "by": "apply",
-    "shell": "ApplyGather"
+    "env": "BlockArrives"
    },
    "i": 2,
    "state": {
     "act": {
-     "by": "apply",
-     "shell": "ApplyGather"
+     "env": "BlockArrives"
     },
     "applyLog": [],
-    "batch": [
-     1
-    ],
+    "batch": [],
     "cand": [],
     "chain": [
-     1
+     1,
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -441,7 +438,208 @@
       "pend": false
      }
     },
-    "nextId": 2,
+    "nextId": 3,
+    "okChunk": true,
+    "okDurable": true,
+    "okExcl": true,
+    "okMono": true,
+    "okPost": true,
+    "okPostCom": true,
+    "okSets": true,
+    "open": [],
+    "out": {
+     "apply": {
+      "removed": [],
+      "tip": []
+     },
+     "closer": {
+      "removed": [],
+      "tip": []
+     },
+     "ext": {
+      "removed": [],
+      "tip": []
+     },
+     "hdr": {
+      "removed": [],
+      "tip": []
+     },
+     "peer": {
+      "removed": [],
+      "tip": []
+     },
+     "recov": {
+      "removed": [],
+      "tip": []
+     },
+     "sub": {
+      "removed": [],
+      "tip": []
+     },
+     "w1": {
+      "removed": [],
+      "tip": []
+     },
+     "w2": {
+      "removed": [],
+      "tip": []
+     }
+    },
+    "owner": {
+     "fence": "none",
+     "fetch": "none",
+     "gather": "none",
+     "ins": "none",
+     "intake": "none",
+     "ls": "none",
+     "pin": "none",
+     "rbm": "none",
+     "tem": "none"
+    },
+    "pc": {
+     "apply": "a_idle",
+     "closer": "c_idle",
+     "ext": "x_idle",
+     "hdr": "done",
+     "peer": "done",
+     "recov": "q_idle",
+     "sub": "u_idle",
+     "w1": "w_idle",
+     "w2": "w_idle"
+    },
+    "pubSet": [
+     []
+    ],
+    "queue": [],
+    "rbP": {
+     "peer": 0,
+     "recov": 0
+    },
+    "rbTip": [],
+    "rcg": [],
+    "res": {
+     "apply": "none",
+     "closer": "none",
+     "ext": "none",
+     "hdr": "none",
+     "peer": "none",
+     "recov": "none",
+     "sub": "none",
+     "w1": "none",
+     "w2": "none"
+    },
+    "rlocks": [],
+    "ro": "none",
+    "rres": [],
+    "setHas": [],
+    "sj": [],
+    "snap": [],
+    "stage": "none",
+    "tsnap": {
+     "gen": 0,
+     "tip": []
+    },
+    "undoQ": {
+     "apply": [],
+     "peer": [],
+     "recov": []
+    },
+    "waitq": [],
+    "wcom": {
+     "w1": false,
+     "w2": false
+    },
+    "wi": {
+     "w1": 0,
+     "w2": 0
+    },
+    "wjob": {
+     "w1": {
+      "kind": "none"
+     },
+     "w2": {
+      "kind": "none"
+     }
+    },
+    "wk": {
+     "cb": 0,
+     "gr": [],
+     "st": {
+      "apply": "none",
+      "closer": "none",
+      "ext": "none",
+      "hdr": "none",
+      "peer": "none",
+      "recov": "none",
+      "sub": "none",
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
+    "wset": {
+     "w1": {
+      "add": [],
+      "del": []
+     },
+     "w2": {
+      "add": [],
+      "del": []
+     }
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "apply",
+    "shell": "ApplyGather"
+   },
+   "i": 3,
+   "state": {
+    "act": {
+     "by": "apply",
+     "shell": "ApplyGather"
+    },
+    "applyLog": [],
+    "batch": [
+     1,
+     2
+    ],
+    "cand": [],
+    "chain": [
+     1,
+     2
+    ],
+    "closed": false,
+    "csnap": 0,
+    "cur": [],
+    "dur": [],
+    "evHist": [],
+    "gen": 0,
+    "lane": [],
+    "mi": {
+     "apply": 0,
+     "peer": 0,
+     "recov": 0
+    },
+    "ms": {
+     "apply": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "peer": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "recov": {
+      "add": [],
+      "del": [],
+      "pend": false
+     }
+    },
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -597,211 +795,16 @@
     "by": "apply",
     "shell": "ApplyStart"
    },
-   "i": 3,
+   "i": 4,
    "state": {
     "act": {
      "by": "apply",
      "shell": "ApplyStart"
     },
     "applyLog": [],
-    "batch": [],
-    "cand": [
-     1
+    "batch": [
+     2
     ],
-    "chain": [
-     1
-    ],
-    "closed": false,
-    "csnap": 0,
-    "cur": [],
-    "dur": [],
-    "evHist": [],
-    "gen": 0,
-    "lane": [],
-    "mi": {
-     "apply": 0,
-     "peer": 0,
-     "recov": 0
-    },
-    "ms": {
-     "apply": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "peer": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "recov": {
-      "add": [],
-      "del": [],
-      "pend": false
-     }
-    },
-    "nextId": 2,
-    "okChunk": true,
-    "okDurable": true,
-    "okExcl": true,
-    "okMono": true,
-    "okPost": true,
-    "okPostCom": true,
-    "okSets": true,
-    "open": [],
-    "out": {
-     "apply": {
-      "removed": [],
-      "tip": []
-     },
-     "closer": {
-      "removed": [],
-      "tip": []
-     },
-     "ext": {
-      "removed": [],
-      "tip": []
-     },
-     "hdr": {
-      "removed": [],
-      "tip": []
-     },
-     "peer": {
-      "removed": [],
-      "tip": []
-     },
-     "recov": {
-      "removed": [],
-      "tip": []
-     },
-     "sub": {
-      "removed": [],
-      "tip": []
-     },
-     "w1": {
-      "removed": [],
-      "tip": []
-     },
-     "w2": {
-      "removed": [],
-      "tip": []
-     }
-    },
-    "owner": {
-     "fence": "none",
-     "fetch": "none",
-     "gather": "none",
-     "ins": "none",
-     "intake": "none",
-     "ls": "none",
-     "pin": "none",
-     "rbm": "none",
-     "tem": "none"
-    },
-    "pc": {
-     "apply": "a_begin",
-     "closer": "c_idle",
-     "ext": "x_idle",
-     "hdr": "done",
-     "peer": "done",
-     "recov": "q_idle",
-     "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_idle"
-    },
-    "pubSet": [
-     []
-    ],
-    "queue": [],
-    "rbP": {
-     "peer": 0,
-     "recov": 0
-    },
-    "rbTip": [],
-    "rcg": [],
-    "res": {
-     "apply": "none",
-     "closer": "none",
-     "ext": "none",
-     "hdr": "none",
-     "peer": "none",
-     "recov": "none",
-     "sub": "none",
-     "w1": "none",
-     "w2": "none"
-    },
-    "rlocks": [],
-    "ro": "none",
-    "rres": [],
-    "setHas": [],
-    "sj": [],
-    "snap": [],
-    "stage": "none",
-    "tsnap": {
-     "gen": 0,
-     "tip": []
-    },
-    "undoQ": {
-     "apply": [],
-     "peer": [],
-     "recov": []
-    },
-    "waitq": [],
-    "wcom": {
-     "w1": false,
-     "w2": false
-    },
-    "wi": {
-     "w1": 0,
-     "w2": 0
-    },
-    "wjob": {
-     "w1": {
-      "kind": "none"
-     },
-     "w2": {
-      "kind": "none"
-     }
-    },
-    "wk": {
-     "cb": 0,
-     "gr": [],
-     "st": {
-      "apply": "none",
-      "closer": "none",
-      "ext": "none",
-      "hdr": "none",
-      "peer": "none",
-      "recov": "none",
-      "sub": "none",
-      "w1": "none",
-      "w2": "none"
-     },
-     "tk": 0
-    },
-    "wset": {
-     "w1": {
-      "add": [],
-      "del": []
-     },
-     "w2": {
-      "add": [],
-      "del": []
-     }
-    }
-   }
-  },
-  {
-   "action": {
-    "env": "BlockArrives"
-   },
-   "i": 4,
-   "state": {
-    "act": {
-     "env": "BlockArrives"
-    },
-    "applyLog": [],
-    "batch": [],
     "cand": [
      1
     ],
@@ -1001,7 +1004,9 @@
      "shell": "ApplyBegin"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -1201,7 +1206,9 @@
      "shell": "ApplyLockW"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -1391,223 +1398,25 @@
   },
   {
    "action": {
-    "env": "BlockArrives"
-   },
-   "i": 7,
-   "state": {
-    "act": {
-     "env": "BlockArrives"
-    },
-    "applyLog": [],
-    "batch": [],
-    "cand": [
-     1
-    ],
-    "chain": [
-     1,
-     2,
-     3
-    ],
-    "closed": false,
-    "csnap": 0,
-    "cur": [],
-    "dur": [],
-    "evHist": [],
-    "gen": 0,
-    "lane": [],
-    "mi": {
-     "apply": 0,
-     "peer": 0,
-     "recov": 0
-    },
-    "ms": {
-     "apply": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "peer": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "recov": {
-      "add": [],
-      "del": [],
-      "pend": false
-     }
-    },
-    "nextId": 4,
-    "okChunk": true,
-    "okDurable": true,
-    "okExcl": true,
-    "okMono": true,
-    "okPost": true,
-    "okPostCom": true,
-    "okSets": true,
-    "open": [],
-    "out": {
-     "apply": {
-      "removed": [],
-      "tip": []
-     },
-     "closer": {
-      "removed": [],
-      "tip": []
-     },
-     "ext": {
-      "removed": [],
-      "tip": []
-     },
-     "hdr": {
-      "removed": [],
-      "tip": []
-     },
-     "peer": {
-      "removed": [],
-      "tip": []
-     },
-     "recov": {
-      "removed": [],
-      "tip": []
-     },
-     "sub": {
-      "removed": [],
-      "tip": []
-     },
-     "w1": {
-      "removed": [],
-      "tip": []
-     },
-     "w2": {
-      "removed": [],
-      "tip": []
-     }
-    },
-    "owner": {
-     "fence": "none",
-     "fetch": "none",
-     "gather": "none",
-     "ins": "none",
-     "intake": "none",
-     "ls": "none",
-     "pin": "none",
-     "rbm": "none",
-     "tem": "apply"
-    },
-    "pc": {
-     "apply": "a_check",
-     "closer": "c_idle",
-     "ext": "x_idle",
-     "hdr": "done",
-     "peer": "done",
-     "recov": "q_idle",
-     "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_idle"
-    },
-    "pubSet": [
-     []
-    ],
-    "queue": [],
-    "rbP": {
-     "peer": 0,
-     "recov": 0
-    },
-    "rbTip": [],
-    "rcg": [],
-    "res": {
-     "apply": "none",
-     "closer": "none",
-     "ext": "none",
-     "hdr": "none",
-     "peer": "none",
-     "recov": "none",
-     "sub": "none",
-     "w1": "none",
-     "w2": "none"
-    },
-    "rlocks": [],
-    "ro": "none",
-    "rres": [],
-    "setHas": [],
-    "sj": [],
-    "snap": [],
-    "stage": "none",
-    "tsnap": {
-     "gen": 0,
-     "tip": []
-    },
-    "undoQ": {
-     "apply": [],
-     "peer": [],
-     "recov": []
-    },
-    "waitq": [],
-    "wcom": {
-     "w1": false,
-     "w2": false
-    },
-    "wi": {
-     "w1": 0,
-     "w2": 0
-    },
-    "wjob": {
-     "w1": {
-      "kind": "none"
-     },
-     "w2": {
-      "kind": "none"
-     }
-    },
-    "wk": {
-     "cb": 0,
-     "gr": [],
-     "st": {
-      "apply": "none",
-      "closer": "none",
-      "ext": "none",
-      "hdr": "none",
-      "peer": "none",
-      "recov": "none",
-      "sub": "none",
-      "w1": "none",
-      "w2": "none"
-     },
-     "tk": 0
-    },
-    "wset": {
-     "w1": {
-      "add": [],
-      "del": []
-     },
-     "w2": {
-      "add": [],
-      "del": []
-     }
-    }
-   }
-  },
-  {
-   "action": {
     "by": "apply",
     "shell": "ApplyCheck"
    },
-   "i": 8,
+   "i": 7,
    "state": {
     "act": {
      "by": "apply",
      "shell": "ApplyCheck"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -1638,7 +1447,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -1794,21 +1603,22 @@
     "by": "apply",
     "shell": "ApplySubmit"
    },
-   "i": 9,
+   "i": 8,
    "state": {
     "act": {
      "by": "apply",
      "shell": "ApplySubmit"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -1839,7 +1649,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2005,21 +1815,22 @@
     "by": "w1",
     "shell": "WorkTake"
    },
-   "i": 10,
+   "i": 9,
    "state": {
     "act": {
      "by": "w1",
      "shell": "WorkTake"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -2050,7 +1861,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2212,21 +2023,22 @@
     "by": "w1",
     "shell": "WorkOpen"
    },
-   "i": 11,
+   "i": 10,
    "state": {
     "act": {
      "by": "w1",
      "shell": "WorkOpen"
     },
     "applyLog": [],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -2257,7 +2069,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2421,7 +2233,7 @@
     "by": "w1",
     "shell": "WorkCommit"
    },
-   "i": 12,
+   "i": 11,
    "state": {
     "act": {
      "by": "w1",
@@ -2430,14 +2242,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -2470,7 +2283,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2634,7 +2447,7 @@
     "by": "recov",
     "shell": "RecovStart"
    },
-   "i": 13,
+   "i": 12,
    "state": {
     "act": {
      "by": "recov",
@@ -2643,14 +2456,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -2683,7 +2497,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2844,26 +2658,27 @@
   },
   {
    "action": {
-    "by": "w1",
-    "shell": "WorkPost"
+    "by": "recov",
+    "shell": "RecovBegin"
    },
-   "i": 14,
+   "i": 13,
    "state": {
     "act": {
-     "by": "w1",
-     "shell": "WorkPost"
+     "by": "recov",
+     "shell": "RecovBegin"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -2896,7 +2711,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -2960,7 +2775,7 @@
      "ext": "x_idle",
      "hdr": "done",
      "peer": "done",
-     "recov": "q_begin",
+     "recov": "q_lock",
      "sub": "u_idle",
      "w1": "w_post",
      "w2": "w_idle"
@@ -3008,7 +2823,7 @@
      "w2": false
     },
     "wi": {
-     "w1": 1,
+     "w1": 0,
      "w2": 0
     },
     "wjob": {
@@ -3057,26 +2872,27 @@
   },
   {
    "action": {
-    "by": "recov",
-    "shell": "RecovBegin"
+    "by": "w1",
+    "shell": "WorkPost"
    },
-   "i": 15,
+   "i": 14,
    "state": {
     "act": {
-     "by": "recov",
-     "shell": "RecovBegin"
+     "by": "w1",
+     "shell": "WorkPost"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -3109,7 +2925,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3273,7 +3089,7 @@
     "by": "w1",
     "shell": "WorkPost"
    },
-   "i": 16,
+   "i": 15,
    "state": {
     "act": {
      "by": "w1",
@@ -3282,14 +3098,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -3322,7 +3139,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3486,7 +3303,7 @@
     "by": "w1",
     "shell": "WorkPost"
    },
-   "i": 17,
+   "i": 16,
    "state": {
     "act": {
      "by": "w1",
@@ -3495,14 +3312,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -3535,7 +3353,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3701,7 +3519,7 @@
     "by": "w1",
     "shell": "WorkPost"
    },
-   "i": 18,
+   "i": 17,
    "state": {
     "act": {
      "by": "w1",
@@ -3710,14 +3528,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -3760,7 +3579,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -3926,7 +3745,7 @@
     "by": "w1",
     "shell": "WorkResult"
    },
-   "i": 19,
+   "i": 18,
    "state": {
     "act": {
      "by": "w1",
@@ -3935,14 +3754,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -3985,7 +3805,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4145,7 +3965,7 @@
     "by": "apply",
     "shell": "ApplyResult"
    },
-   "i": 20,
+   "i": 19,
    "state": {
     "act": {
      "by": "apply",
@@ -4154,14 +3974,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -4204,7 +4025,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4364,7 +4185,7 @@
     "by": "recov",
     "shell": "RecovLock"
    },
-   "i": 21,
+   "i": 20,
    "state": {
     "act": {
      "by": "recov",
@@ -4373,14 +4194,15 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
     "chain": [
      1,
-     2,
-     3
+     2
     ],
     "closed": false,
     "csnap": 0,
@@ -4423,7 +4245,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4583,7 +4405,7 @@
     "by": "recov",
     "shell": "RecovView"
    },
-   "i": 22,
+   "i": 21,
    "state": {
     "act": {
      "by": "recov",
@@ -4592,7 +4414,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -4638,7 +4462,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -4798,7 +4622,7 @@
     "by": "recov",
     "shell": "RecovFence"
    },
-   "i": 23,
+   "i": 22,
    "state": {
     "act": {
      "by": "recov",
@@ -4807,7 +4631,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -4853,7 +4679,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5013,7 +4839,7 @@
     "by": "recov",
     "shell": "RecovSub"
    },
-   "i": 24,
+   "i": 23,
    "state": {
     "act": {
      "by": "recov",
@@ -5022,7 +4848,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -5068,7 +4896,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5232,19 +5060,21 @@
   },
   {
    "action": {
-    "by": "w2",
+    "by": "w1",
     "shell": "WorkTake"
    },
-   "i": 25,
+   "i": 24,
    "state": {
     "act": {
-     "by": "w2",
+     "by": "w1",
      "shell": "WorkTake"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -5290,7 +5120,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5356,8 +5186,8 @@
      "peer": "done",
      "recov": "q_wait",
      "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_open"
+     "w1": "w_open",
+     "w2": "w_idle"
     },
     "pubSet": [
      []
@@ -5400,22 +5230,22 @@
     },
     "waitq": [],
     "wcom": {
-     "w1": true,
+     "w1": false,
      "w2": false
     },
     "wi": {
-     "w1": 4,
+     "w1": 0,
      "w2": 0
     },
     "wjob": {
      "w1": {
-      "kind": "none"
-     },
-     "w2": {
       "fence": false,
       "kind": "trunc",
       "own": "recov",
       "tgt": 0
+     },
+     "w2": {
+      "kind": "none"
      }
     },
     "wk": {
@@ -5450,19 +5280,21 @@
   },
   {
    "action": {
-    "by": "w2",
+    "by": "w1",
     "shell": "WorkOpen"
    },
-   "i": 26,
+   "i": 25,
    "state": {
     "act": {
-     "by": "w2",
+     "by": "w1",
      "shell": "WorkOpen"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -5508,7 +5340,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5576,8 +5408,228 @@
      "peer": "done",
      "recov": "q_wait",
      "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_commit"
+     "w1": "w_commit",
+     "w2": "w_idle"
+    },
+    "pubSet": [
+     []
+    ],
+    "queue": [],
+    "rbP": {
+     "peer": 0,
+     "recov": 0
+    },
+    "rbTip": [],
+    "rcg": [],
+    "res": {
+     "apply": "none",
+     "closer": "none",
+     "ext": "none",
+     "hdr": "none",
+     "peer": "none",
+     "recov": "none",
+     "sub": "none",
+     "w1": "none",
+     "w2": "none"
+    },
+    "rlocks": [],
+    "ro": "none",
+    "rres": [],
+    "setHas": [
+     1
+    ],
+    "sj": [],
+    "snap": [],
+    "stage": "none",
+    "tsnap": {
+     "gen": 0,
+     "tip": []
+    },
+    "undoQ": {
+     "apply": [],
+     "peer": [],
+     "recov": []
+    },
+    "waitq": [],
+    "wcom": {
+     "w1": false,
+     "w2": false
+    },
+    "wi": {
+     "w1": 0,
+     "w2": 0
+    },
+    "wjob": {
+     "w1": {
+      "fence": false,
+      "kind": "trunc",
+      "own": "recov",
+      "tgt": 0
+     },
+     "w2": {
+      "kind": "none"
+     }
+    },
+    "wk": {
+     "cb": 0,
+     "gr": [],
+     "st": {
+      "apply": "none",
+      "closer": "none",
+      "ext": "none",
+      "hdr": "none",
+      "peer": "none",
+      "recov": "none",
+      "sub": "none",
+      "w1": "none",
+      "w2": "none"
+     },
+     "tk": 0
+    },
+    "wset": {
+     "w1": {
+      "add": [
+       1
+      ],
+      "del": []
+     },
+     "w2": {
+      "add": [],
+      "del": []
+     }
+    }
+   }
+  },
+  {
+   "action": {
+    "by": "w1",
+    "shell": "WorkCommit"
+   },
+   "i": 26,
+   "state": {
+    "act": {
+     "by": "w1",
+     "shell": "WorkCommit"
+    },
+    "applyLog": [
+     1
+    ],
+    "batch": [
+     2
+    ],
+    "cand": [
+     1
+    ],
+    "chain": [],
+    "closed": false,
+    "csnap": 0,
+    "cur": [],
+    "dur": [],
+    "evHist": [
+     {
+      "b": 1,
+      "k": "apply"
+     }
+    ],
+    "gen": 0,
+    "lane": [
+     {
+      "b": 1,
+      "k": "apply"
+     }
+    ],
+    "mi": {
+     "apply": 0,
+     "peer": 0,
+     "recov": 0
+    },
+    "ms": {
+     "apply": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "peer": {
+      "add": [],
+      "del": [],
+      "pend": false
+     },
+     "recov": {
+      "add": [],
+      "del": [],
+      "pend": false
+     }
+    },
+    "nextId": 3,
+    "okChunk": true,
+    "okDurable": true,
+    "okExcl": true,
+    "okMono": true,
+    "okPost": true,
+    "okPostCom": true,
+    "okSets": true,
+    "open": [],
+    "out": {
+     "apply": {
+      "removed": [],
+      "tip": []
+     },
+     "closer": {
+      "removed": [],
+      "tip": []
+     },
+     "ext": {
+      "removed": [],
+      "tip": []
+     },
+     "hdr": {
+      "removed": [],
+      "tip": []
+     },
+     "peer": {
+      "removed": [],
+      "tip": []
+     },
+     "recov": {
+      "removed": [
+       1
+      ],
+      "tip": []
+     },
+     "sub": {
+      "removed": [],
+      "tip": []
+     },
+     "w1": {
+      "removed": [],
+      "tip": []
+     },
+     "w2": {
+      "removed": [],
+      "tip": []
+     }
+    },
+    "owner": {
+     "fence": "none",
+     "fetch": "none",
+     "gather": "recov",
+     "ins": "none",
+     "intake": "none",
+     "ls": "none",
+     "pin": "none",
+     "rbm": "recov",
+     "tem": "recov"
+    },
+    "pc": {
+     "apply": "a_pub1",
+     "closer": "c_idle",
+     "ext": "x_idle",
+     "hdr": "done",
+     "peer": "done",
+     "recov": "q_wait",
+     "sub": "u_idle",
+     "w1": "w_post",
+     "w2": "w_idle"
     },
     "pubSet": [
      []
@@ -5624,18 +5676,18 @@
      "w2": false
     },
     "wi": {
-     "w1": 4,
+     "w1": 0,
      "w2": 0
     },
     "wjob": {
      "w1": {
-      "kind": "none"
-     },
-     "w2": {
       "fence": false,
       "kind": "trunc",
       "own": "recov",
       "tgt": 0
+     },
+     "w2": {
+      "kind": "none"
      }
     },
     "wk": {
@@ -5656,10 +5708,10 @@
     },
     "wset": {
      "w1": {
-      "add": [
+      "add": [],
+      "del": [
        1
-      ],
-      "del": []
+      ]
      },
      "w2": {
       "add": [],
@@ -5670,19 +5722,21 @@
   },
   {
    "action": {
-    "by": "w2",
-    "shell": "WorkCommit"
+    "by": "w1",
+    "shell": "WorkPost"
    },
    "i": 27,
    "state": {
     "act": {
-     "by": "w2",
-     "shell": "WorkCommit"
+     "by": "w1",
+     "shell": "WorkPost"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -5726,7 +5780,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -5794,8 +5848,8 @@
      "peer": "done",
      "recov": "q_wait",
      "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_post"
+     "w1": "w_post",
+     "w2": "w_idle"
     },
     "pubSet": [
      []
@@ -5839,21 +5893,21 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": true
+     "w2": false
     },
     "wi": {
-     "w1": 4,
+     "w1": 1,
      "w2": 0
     },
     "wjob": {
      "w1": {
-      "kind": "none"
-     },
-     "w2": {
       "fence": false,
       "kind": "trunc",
       "own": "recov",
       "tgt": 0
+     },
+     "w2": {
+      "kind": "none"
      }
     },
     "wk": {
@@ -5874,35 +5928,35 @@
     },
     "wset": {
      "w1": {
-      "add": [
-       1
-      ],
-      "del": []
-     },
-     "w2": {
       "add": [],
       "del": [
        1
       ]
+     },
+     "w2": {
+      "add": [],
+      "del": []
      }
     }
    }
   },
   {
    "action": {
-    "by": "w2",
+    "by": "w1",
     "shell": "WorkPost"
    },
    "i": 28,
    "state": {
     "act": {
-     "by": "w2",
+     "by": "w1",
      "shell": "WorkPost"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -5946,7 +6000,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6014,228 +6068,8 @@
      "peer": "done",
      "recov": "q_wait",
      "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_post"
-    },
-    "pubSet": [
-     []
-    ],
-    "queue": [],
-    "rbP": {
-     "peer": 0,
-     "recov": 0
-    },
-    "rbTip": [],
-    "rcg": [],
-    "res": {
-     "apply": "none",
-     "closer": "none",
-     "ext": "none",
-     "hdr": "none",
-     "peer": "none",
-     "recov": "none",
-     "sub": "none",
-     "w1": "none",
-     "w2": "none"
-    },
-    "rlocks": [],
-    "ro": "none",
-    "rres": [],
-    "setHas": [
-     1
-    ],
-    "sj": [],
-    "snap": [],
-    "stage": "none",
-    "tsnap": {
-     "gen": 0,
-     "tip": []
-    },
-    "undoQ": {
-     "apply": [],
-     "peer": [],
-     "recov": []
-    },
-    "waitq": [],
-    "wcom": {
-     "w1": true,
-     "w2": true
-    },
-    "wi": {
-     "w1": 4,
-     "w2": 1
-    },
-    "wjob": {
-     "w1": {
-      "kind": "none"
-     },
-     "w2": {
-      "fence": false,
-      "kind": "trunc",
-      "own": "recov",
-      "tgt": 0
-     }
-    },
-    "wk": {
-     "cb": 0,
-     "gr": [],
-     "st": {
-      "apply": "none",
-      "closer": "none",
-      "ext": "none",
-      "hdr": "none",
-      "peer": "none",
-      "recov": "none",
-      "sub": "none",
-      "w1": "none",
-      "w2": "none"
-     },
-     "tk": 0
-    },
-    "wset": {
-     "w1": {
-      "add": [
-       1
-      ],
-      "del": []
-     },
-     "w2": {
-      "add": [],
-      "del": [
-       1
-      ]
-     }
-    }
-   }
-  },
-  {
-   "action": {
-    "by": "w2",
-    "shell": "WorkPost"
-   },
-   "i": 29,
-   "state": {
-    "act": {
-     "by": "w2",
-     "shell": "WorkPost"
-    },
-    "applyLog": [
-     1
-    ],
-    "batch": [],
-    "cand": [
-     1
-    ],
-    "chain": [],
-    "closed": false,
-    "csnap": 0,
-    "cur": [],
-    "dur": [],
-    "evHist": [
-     {
-      "b": 1,
-      "k": "apply"
-     }
-    ],
-    "gen": 0,
-    "lane": [
-     {
-      "b": 1,
-      "k": "apply"
-     }
-    ],
-    "mi": {
-     "apply": 0,
-     "peer": 0,
-     "recov": 0
-    },
-    "ms": {
-     "apply": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "peer": {
-      "add": [],
-      "del": [],
-      "pend": false
-     },
-     "recov": {
-      "add": [],
-      "del": [],
-      "pend": false
-     }
-    },
-    "nextId": 4,
-    "okChunk": true,
-    "okDurable": true,
-    "okExcl": true,
-    "okMono": true,
-    "okPost": true,
-    "okPostCom": true,
-    "okSets": true,
-    "open": [],
-    "out": {
-     "apply": {
-      "removed": [],
-      "tip": []
-     },
-     "closer": {
-      "removed": [],
-      "tip": []
-     },
-     "ext": {
-      "removed": [],
-      "tip": []
-     },
-     "hdr": {
-      "removed": [],
-      "tip": []
-     },
-     "peer": {
-      "removed": [],
-      "tip": []
-     },
-     "recov": {
-      "removed": [
-       1
-      ],
-      "tip": []
-     },
-     "sub": {
-      "removed": [],
-      "tip": []
-     },
-     "w1": {
-      "removed": [],
-      "tip": []
-     },
-     "w2": {
-      "removed": [],
-      "tip": []
-     }
-    },
-    "owner": {
-     "fence": "none",
-     "fetch": "none",
-     "gather": "recov",
-     "ins": "none",
-     "intake": "none",
-     "ls": "none",
-     "pin": "none",
-     "rbm": "recov",
-     "tem": "recov"
-    },
-    "pc": {
-     "apply": "a_pub1",
-     "closer": "c_idle",
-     "ext": "x_idle",
-     "hdr": "done",
-     "peer": "done",
-     "recov": "q_wait",
-     "sub": "u_idle",
-     "w1": "w_idle",
-     "w2": "w_res"
+     "w1": "w_res",
+     "w2": "w_idle"
     },
     "pubSet": [
      []
@@ -6277,21 +6111,21 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": true
+     "w2": false
     },
     "wi": {
-     "w1": 4,
-     "w2": 2
+     "w1": 2,
+     "w2": 0
     },
     "wjob": {
      "w1": {
-      "kind": "none"
-     },
-     "w2": {
       "fence": false,
       "kind": "trunc",
       "own": "recov",
       "tgt": 0
+     },
+     "w2": {
+      "kind": "none"
      }
     },
     "wk": {
@@ -6312,35 +6146,35 @@
     },
     "wset": {
      "w1": {
-      "add": [
-       1
-      ],
-      "del": []
-     },
-     "w2": {
       "add": [],
       "del": [
        1
       ]
+     },
+     "w2": {
+      "add": [],
+      "del": []
      }
     }
    }
   },
   {
    "action": {
-    "by": "w2",
+    "by": "w1",
     "shell": "WorkResult"
    },
-   "i": 30,
+   "i": 29,
    "state": {
     "act": {
-     "by": "w2",
+     "by": "w1",
      "shell": "WorkResult"
     },
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -6384,7 +6218,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6495,11 +6329,11 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": true
+     "w2": false
     },
     "wi": {
-     "w1": 4,
-     "w2": 2
+     "w1": 2,
+     "w2": 0
     },
     "wjob": {
      "w1": {
@@ -6527,16 +6361,14 @@
     },
     "wset": {
      "w1": {
-      "add": [
-       1
-      ],
-      "del": []
-     },
-     "w2": {
       "add": [],
       "del": [
        1
       ]
+     },
+     "w2": {
+      "add": [],
+      "del": []
      }
     }
    }
@@ -6546,7 +6378,7 @@
     "by": "recov",
     "shell": "RecovResult"
    },
-   "i": 31,
+   "i": 30,
    "state": {
     "act": {
      "by": "recov",
@@ -6555,7 +6387,9 @@
     "applyLog": [
      1
     ],
-    "batch": [],
+    "batch": [
+     2
+    ],
     "cand": [
      1
     ],
@@ -6599,7 +6433,7 @@
       "pend": false
      }
     },
-    "nextId": 4,
+    "nextId": 3,
     "okChunk": true,
     "okDurable": true,
     "okExcl": true,
@@ -6710,11 +6544,11 @@
     "waitq": [],
     "wcom": {
      "w1": true,
-     "w2": true
+     "w2": false
     },
     "wi": {
-     "w1": 4,
-     "w2": 2
+     "w1": 2,
+     "w2": 0
     },
     "wjob": {
      "w1": {
@@ -6742,16 +6576,14 @@
     },
     "wset": {
      "w1": {
-      "add": [
-       1
-      ],
-      "del": []
-     },
-     "w2": {
       "add": [],
       "del": [
        1
       ]
+     },
+     "w2": {
+      "add": [],
+      "del": []
      }
     }
    }

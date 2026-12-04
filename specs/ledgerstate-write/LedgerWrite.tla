@@ -1048,6 +1048,31 @@ KindOf(p) ==
       [] p = "recov" -> "Reconcile"
       [] OTHER -> "Chunk"
 
+\* In English: "The kind (turns.Kind) p passes when it requests the turn at
+\* level lv. The rewinds name their own kinds, as BKind and WKind do (the peer
+\* rewind is a ForkSwitch when the ledger can seal; the applied-state rollback
+\* is RecoveryRewind at the boundary and AppliedRollback at the write turn);
+\* every other request is KindOf."
+\* Literally: "for peer and recov, BKind at the boundary and WKind at the write
+\*   turn; for the others, KindOf."
+ReqKind(p, lv) ==
+    IF p \in {"peer", "recov"}
+    THEN IF lv = "b" THEN BKind(p) ELSE WKind(p)
+    ELSE KindOf(p)
+
+\* In English: "The act of p's request for the turn at level lv: the Request
+\* input. A rollback's write request under the parent rule also names the
+\* boundary turn it is inside (RequestWithin's parent): the requester's own,
+\* held by identity, so the field is the requester's name."
+\* Literally: "Request with the kind; with within = p when the parent rule is
+\*   on and p's step asks for the write turn as a rollback."
+ReqAct(p, lv) ==
+    IF lv = "w" /\ ParentOn /\ RbWrite(p)
+    THEN [input |-> [op |-> "Request", by |-> p, level |-> LvName(lv),
+                     kind |-> ReqKind(p, lv), within |-> p]]
+    ELSE [input |-> [op |-> "Request", by |-> p, level |-> LvName(lv),
+                     kind |-> ReqKind(p, lv)]]
+
 \* In English: "The turns the step gave to p, and the turns it took from p."
 \* Literally: "the turn locks (rbm, tem) whose owner next is p and was not,
 \*   and the ones whose owner was p and next is not."
@@ -1086,13 +1111,11 @@ TurnAct(p, dflt) ==
                        /\ ~(\E i \in 1..Len(waitq') : waitq'[i] = Ticket(p, v))
            IN [input |-> [op |-> "Abandon", by |-> p, level |-> LvName(lv)]]
     ELSE IF Len(waitq') > Len(waitq)
-      THEN [input |-> [op |-> "Request", by |-> p,
-                       level |-> LvName(waitq'[Len(waitq')].lv), kind |-> KindOf(p)]]
+      THEN ReqAct(p, waitq'[Len(waitq')].lv)
     ELSE IF Gained(p) # {}
       THEN LET l == CHOOSE x \in Gained(p) : TRUE
            IN IF waitq' = waitq
-                THEN [input |-> [op |-> "Request", by |-> p,
-                                 level |-> LvName(Lv(l)), kind |-> KindOf(p)]]
+                THEN ReqAct(p, Lv(l))
                 ELSE [shell |-> "Granted", by |-> p, level |-> LvName(Lv(l))]
     ELSE dflt
 
