@@ -53,6 +53,13 @@
 (*   [D8] ledger/chainsync.go blockfetchEventCurrent: a block is current   *)
 (*        when the latch is not on its connection, its ID is not released  *)
 (*        and its connection is the active one.                            *)
+(*   [D9] ledger/chainsync.go blockfetchRequestRangeCleanup (second run    *)
+(*        after the batch ended, active request already nil) and           *)
+(*        releaseBlockfetchRequestLocked with a nil done: falls back to    *)
+(*        completeBlockfetchRequestLocked, which removes the connection's  *)
+(*        oldest entry, recording nothing: an unbound pre-queued request   *)
+(*        is neither remembered by ID nor latched, and no longer holds the *)
+(*        connection, so its answers are taken by the next batch on it.    *)
 (*                                                                         *)
 (* Not modelled: the near-tip shadow and closes (BlockfetchClient.tla),    *)
 (* dispatch errors, rollback generations (a refused promotion stands for   *)
@@ -77,9 +84,17 @@ CONSTANTS
                       \* the first waits [D7]; FALSE keeps one
     UseLatch,         \* TRUE as in Dingo; FALSE never arms the discard
                       \* latch (a probe of whether attribution needs it)
-    PerConnLatch      \* TRUE with the fix: the latch counts abandoned
+    PerConnLatch,     \* TRUE with the fix: the latch counts abandoned
                       \* requests per connection; FALSE is Dingo, whose
                       \* latch holds one connection and replaces it
+    MaxResyncs,       \* teardowns with no active request allowed [D9]
+    NilRelease,       \* what that teardown does with the oldest request:
+                      \* "drop" removes it and records nothing (Dingo),
+                      \* "record" removes it and remembers it by ID, "keep"
+                      \* leaves a request whose ID is not yet bound tracked
+    ResyncBound       \* TRUE lets that teardown also act when the oldest
+                      \* request's ID is bound (a gap kept open: Dingo drops
+                      \* it unrecorded); FALSE limits it to an unbound one
 
 \* In English: "The continuation workers: one, or two when TwoWorkers."
 \* Literally: "Workers is {"w", "w2"} if TwoWorkers, else {"w"}."
@@ -143,7 +158,9 @@ Answer(r) == << [kind |-> "blk", req |-> r], [kind |-> "done", req |-> r] >>
 \* released with the latch armed; unb, for a request removed before its ID
 \* was bound, whether its terminal event was "seen"; ln, the latch's count
 \* of abandoned requests on each connection (Dingo's latch names one
-\* connection, so at most one count is non-zero)."
+\* connection, so at most one count is non-zero); rs, the teardowns with no
+\* active request so far; lost, a history flag: such a teardown removed a
+\* tracked request whose ID was not yet bound and recorded nothing."
 \* Literally: "BkType is defined as the set of records with those fields
 \*   drawn from those sets."
 \* ([f : S, g : T] is the set of all records whose field f is in S and g
@@ -151,7 +168,7 @@ Answer(r) == << [kind |-> "blk", req |-> r], [kind |-> "done", req |-> r] >>
 BkType == [trk : [Conns -> SUBSET Reqs], bnd : SUBSET Reqs,
            rel : [Conns -> SUBSET Reqs], rlat : SUBSET Reqs,
            unb : [Reqs -> {"none", "seen", "unseen"}],
-           ln : [Conns -> 0..MaxReq]]
+           ln : [Conns -> 0..MaxReq], rs : 0..MaxResyncs, lost : BOOLEAN]
 
 \* In English: "Every variable holds a value of the expected kind."
 \* Literally: "TypeOK is defined as: each variable is in its set."
@@ -182,7 +199,8 @@ Init ==
     /\ evq = [c \in Conns |-> << >>]
     /\ bk = [trk |-> [c \in Conns |-> {}], bnd |-> {},
              rel |-> [c \in Conns |-> {}], rlat |-> {},
-             unb |-> [r \in Reqs |-> "none"], ln |-> [c \in Conns |-> 0]]
+             unb |-> [r \in Reqs |-> "none"], ln |-> [c \in Conns |-> 0],
+             rs |-> 0, lost |-> FALSE]
     /\ nreq = 0 /\ nb = 0 /\ batch = 0
     /\ active = None /\ activeReq = 0 /\ next = 0 /\ nextConn = None
     /\ reqBatch = [r \in Reqs |-> 0]
@@ -287,6 +305,30 @@ Cleanup(s) ==
     LET s1 == Release(s, active, activeReq, FALSE) IN
     IF next # 0 THEN Mark(Release(s1, nextConn, next, TRUE), nextConn)
     ELSE s1
+
+\* In English: "A teardown with no active request acts on the connection's
+\* oldest tracked request [D9] (releaseBlockfetchRequestLocked with a nil
+\* done). A request whose ID is bound is removed without a record, as in
+\* every mode (its late answers meet the discard latch). One whose ID is not
+\* yet bound is the prefetch whose dispatch is still out: "drop" removes it
+\* and records nothing, "record" removes it and remembers it as released,
+\* "keep" leaves it tracked for its dispatch to bind and latch."
+\* Literally: "ReleaseOldest(s, c) is defined as: with u the smallest
+\*   request c tracks, s with the teardown counted and, if u is bound or
+\*   NilRelease is "drop", u removed from trk[c] and bnd (lost set when u
+\*   was unbound); if NilRelease is "record", u released unlatched; if
+\*   "keep", nothing else."
+ReleaseOldest(s, c) ==
+    LET u == Min(s.trk[c])
+        t == [s EXCEPT !.rs = @ + 1]
+    IN
+    IF u \in s.bnd
+    THEN [t EXCEPT !.trk[c] = @ \ {u}, !.bnd = @ \ {u}]
+    ELSE IF NilRelease = "drop"
+         THEN [t EXCEPT !.trk[c] = @ \ {u}, !.lost = TRUE]
+         ELSE IF NilRelease = "record"
+              THEN [Release(t, c, u, FALSE) EXCEPT !.rs = @]
+              ELSE t
 
 (***************************************************************************)
 (* Dispatch                                                                *)
@@ -590,6 +632,26 @@ Abandon ==
                    pending, wconn, sub, sreq, sconn, sbatch, restarts,
                    accepted, latchAteLive, overwrote, wrongRelease>>
 
+\* In English: "A second teardown after the batch ended, while its connection
+\* still tracks a request (a resync during the continuation-pending window,
+\* or a range-unavailable drop) [D9]: no batch runs, so the active request is
+\* nil and the connection's oldest tracked request is released through the
+\* fallback; the active connection is then cleared."
+\* Literally: "Resync is defined as: no batch runs, the active connection c is
+\*   set, resyncs remain, c tracks a request whose ID is unbound (or
+\*   ResyncBound); bk becomes
+\*   ReleaseOldest(bk, c); the active connection becomes None."
+Resync ==
+    /\ batch = 0 /\ active # None /\ bk.rs < MaxResyncs
+    /\ bk.trk[active] # {}
+    /\ ResyncBound \/ Min(bk.trk[active]) \notin bk.bnd
+    /\ bk' = ReleaseOldest(bk, active)
+    /\ active' = None
+    /\ UNCHANGED <<evq, nreq, nb, batch, activeReq, next, nextConn, reqBatch,
+                   pc, pconn, preq, pbatch, pending, wconn, sub, sreq, sconn,
+                   sbatch, restarts, abandons, accepted, latchAteLive,
+                   overwrote, wrongRelease>>
+
 \* In English: "Any one step."
 \* Literally: "Next is defined as: some step above happens."
 Next ==
@@ -599,6 +661,7 @@ Next ==
     \/ BindTopup
     \/ \E c \in Conns : HandleBlock(c) \/ HandleDone(c)
     \/ Abandon
+    \/ Resync
 
 \* In English: "Each goroutine keeps running: the subscriber handles
 \* events, every dispatch and bind finishes, the worker starts, and some
@@ -665,6 +728,12 @@ AbandonedLatched ==
 \* In English: "A terminal event releases its own request's entry."
 \* Literally: "ReleasesAttributed is defined as: wrongRelease is FALSE."
 ReleasesAttributed == ~wrongRelease
+
+\* In English: "A teardown with no active request never drops a tracked
+\* request whose ID is not yet bound without a record: the prefetch's
+\* answers stay recognisable, or the request keeps holding its connection."
+\* Literally: "UnboundNotDropped is defined as: bk.lost is FALSE."
+UnboundNotDropped == ~bk.lost
 
 \* In English: "At most one continuation worker is past WorkerStart. A
 \* reachability probe: with TwoWorkers it fails, showing a second worker
