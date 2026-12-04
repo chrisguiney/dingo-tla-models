@@ -68,7 +68,7 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
-    Mode,        \* "current" | "target"
+    Mode,        \* "current" | "target" | "machine" (target at 9963ede29)
     Mut,         \* mutations of the target step lists
     PeerRounds,  \* peer rollbacks
     ReconOn,     \* a runtime reconciliation may run
@@ -81,10 +81,12 @@ CONSTANTS
     InitLen,     \* blocks applied before the run
     MaxBlocks    \* blocks the chain receives during the run
 
-ASSUME Mode \in {"current", "target"}
+ASSUME Mode \in {"current", "target", "machine"}
 ASSUME PeerRounds \in 0..2
 ASSUME Mut \subseteq {"NoSetRestore", "ClearBeforeUndo", "NoIntent",
-                      "PublishBeforeTruncate", "NoHeal"}
+                      "PublishBeforeTruncate", "NoHeal",
+                      \* machine only
+                      "TruncBeforeUndo", "RolloverNoBoundary", "RolloverUngated"}
 
 NONE == "none"
 \* In English: "No intent is pending (a record, so it compares with one)."
@@ -136,7 +138,10 @@ Heal == IF "NoHeal" \in Mut THEN <<>> ELSE <<"heal">>
 TruncPub == IF "PublishBeforeTruncate" \in Mut
             THEN <<"pub", "trunc">> ELSE <<"trunc", "pub">>
 PeerSteps ==
-    <<"pre", "undo", "chain", "unlockW", "read">> \o TruncPub \o Heal
+    (IF "TruncBeforeUndo" \in Mut
+     THEN <<"pre", "chain", "undo", "unlockW", "read">>
+     ELSE <<"pre", "undo", "chain", "unlockW", "read">>)
+        \o TruncPub \o Heal
         \o <<"clear", "unlock">>
 
 \* In English: "The reconciliation [R3]: preflight with the in-memory
@@ -161,14 +166,14 @@ VARIABLES
     base, pending, roBase,  \* chunk and rollover state
     rb, tem,                \* rollbackMutex, writer mutex holders
     win,                    \* a chunk is between its tip check and its post
-    okDurable, okExcl, okPubTrunc,
+    okDurable, okExcl, okPubTrunc, okIntent, okUndo,
     truncd,                 \* the goroutine's truncation has committed
     forked, recDone, roDone, crashed, closed,
     work, late              \* bracket-exit work outstanding; work after Close
 
 vars == <<chain, nextId, added, dur, sets, cur, pub, ev, intent, bnd, pc,
           kind, step, pt, ub, base, pending, roBase, rb, tem, win, okDurable,
-          okExcl, okPubTrunc, truncd, forked, recDone, roDone, crashed,
+          okExcl, okPubTrunc, okIntent, okUndo, truncd, forked, recDone, roDone, crashed,
           closed, work, late>>
 
 \* In English: "The blocks applied before the run, numbered from 1."
@@ -188,6 +193,7 @@ Init ==
     /\ base = <<>> /\ pending = <<>> /\ roBase = <<>>
     /\ rb = NONE /\ tem = NONE /\ win = FALSE
     /\ okDurable = TRUE /\ okExcl = TRUE /\ okPubTrunc = TRUE
+    /\ okIntent = TRUE /\ okUndo = TRUE
     /\ truncd = [p \in Procs |-> FALSE]
     /\ forked = FALSE /\ recDone = FALSE /\ roDone = FALSE
     /\ crashed = FALSE /\ closed = FALSE /\ work = 0 /\ late = FALSE
@@ -205,7 +211,7 @@ ExtAdd ==
     /\ added' = added + 1
     /\ UNCHANGED <<dur, sets, cur, pub, ev, intent, bnd, pc, kind, step, pt,
                    ub, base, pending, roBase, rb, tem, win, okDurable, okExcl,
-                   okPubTrunc, truncd, forked, recDone, roDone, crashed,
+                   okPubTrunc, okIntent, okUndo, truncd, forked, recDone, roDone, crashed,
                    closed, work, late>>
 
 \* In English: "Chain selection switches the chain once: a fresh block replaces everything above some height."
@@ -217,12 +223,15 @@ ExtFork ==
     /\ nextId' = nextId + 1 /\ forked' = TRUE
     /\ UNCHANGED <<added, dur, sets, cur, pub, ev, intent, bnd, pc, kind,
                    step, pt, ub, base, pending, roBase, rb, tem, win,
-                   okDurable, okExcl, okPubTrunc, truncd, recDone, roDone,
+                   okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, recDone, roDone,
                    crashed, closed, work, late>>
 
 \* ---- the apply goroutine [R4] ----
+AVarsNoRb == <<nextId, added, intent, kind, step, pt, ub, okExcl,
+               okPubTrunc, okIntent, okUndo, truncd, forked, recDone, crashed,
+               closed, work, late>>
 AVars == <<nextId, added, intent, kind, step, pt, ub, rb, okExcl,
-           okPubTrunc, truncd, forked, recDone, crashed, closed, work, late>>
+           okPubTrunc, okIntent, okUndo, truncd, forked, recDone, crashed, closed, work, late>>
 
 \* In English: "The apply goroutine gathers the next chain block above its in-memory tip."
 \* Literally: "idle, cur a prefix of a longer chain; base := cur, pending := cur plus the next block."
@@ -286,25 +295,45 @@ APub ==
 \* In English: "The rollover gathers its base from the in-memory tip and
 \* commits the boundary row with no writer and no tip check."
 \* Literally: "two steps; the second writes bnd."
+RoBoundary == Mode = "machine" /\ "RolloverNoBoundary" \notin Mut
+\* In English: "The live chain-iterator loop's rollover checks that the base
+\* is still on the primary chain before it commits (state.go 8870, opts.gated,
+\* set at 7981); the gate is what rejects a base left by a stale publish
+\* (F-W1). Other rollovers are ungated: RolloverUngated."
+\* Literally: "cur is a prefix of the chain, or the gate is off."
+RoGate == "RolloverUngated" \in Mut \/ IsPrefix(cur, chain)
 ARoStart ==
     /\ RolloverOn /\ ~roDone /\ pc["apply"] = "idle" /\ Len(cur) > 0
+    /\ (~RoBoundary \/ (rb = NONE /\ RoGate))
     /\ roBase' = cur /\ roDone' = TRUE
+    /\ rb' = IF RoBoundary THEN "apply" ELSE rb
     /\ pc' = [pc EXCEPT !["apply"] = "roCommit"]
     /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, bnd, base, pending, tem,
-                   win, okDurable>> /\ UNCHANGED AVars
+                   win, okDurable>> /\ UNCHANGED AVarsNoRb
 
 \* In English: "The rollover commits its boundary row on the base it gathered."
 \* Literally: "bnd := {roBase}."
 ARoCommit ==
     /\ pc["apply"] = "roCommit"
-    /\ bnd' = {roBase} /\ pc' = [pc EXCEPT !["apply"] = "idle"]
+    /\ bnd' = {roBase}
+    /\ pc' = [pc EXCEPT !["apply"] = IF RoBoundary THEN "roEnd" ELSE "idle"]
     /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, base, pending, roBase, tem,
                    win, okDurable, roDone>> /\ UNCHANGED AVars
+
+\* In English: "The rollover leaves the boundary after its publication
+\* (state.go 8869-8894 at 9963ede29: withRollbackBoundary spans admission,
+\* the commit and publishEpochRollover)."
+\* Literally: "rb becomes free."
+ARoEnd ==
+    /\ pc["apply"] = "roEnd"
+    /\ rb' = NONE /\ pc' = [pc EXCEPT !["apply"] = "idle"]
+    /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, bnd, base, pending, roBase,
+                   tem, win, okDurable, roDone>> /\ UNCHANGED AVarsNoRb
 
 \* In English: "Any step of the apply goroutine."
 \* Literally: "the disjunction of its actions."
 Apply == AGather \/ ALockW \/ ACheck \/ ACommit \/ APost \/ APub
-         \/ ARoStart \/ ARoCommit
+         \/ ARoStart \/ ARoCommit \/ ARoEnd
 
 \* ---- rollbacks: one step interpreter for every kind ----
 RVars == <<nextId, added, base, pending, roBase, win, forked, roDone,
@@ -324,7 +353,7 @@ RStart(p, k, point) ==
     /\ truncd' = [truncd EXCEPT ![p] = FALSE]
     /\ pc' = [pc EXCEPT ![p] = "run"]
     /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, intent, bnd, ub,
-                   okDurable, okExcl, okPubTrunc, recDone, closed, work,
+                   okDurable, okExcl, okPubTrunc, okIntent, okUndo, recDone, closed, work,
                    late>> /\ UNCHANGED RVars
 
 \* In English: "A peer rollback to any chain prefix below the tip."
@@ -361,6 +390,15 @@ UndoList(p) ==
 \* Literally: "dur' is dur cut at Len(pt)."
 Cut(p) == SubSeq(dur, 1, Min(Len(dur), Len(pt[p])))
 
+\* In English: "Position of a step name in p's list; whether p has emitted
+\* its undo before a truncation step (the reconciliation emits after its
+\* commit by design, so it is exempt)."
+\* Literally: "the index of the name; the kind is recon, or no undo is owed,
+\* or the step counter is past the undo."
+IdxOf(p, n) == CHOOSE i \in 1..Len(Steps(p)) : Steps(p)[i] = n
+UndoFirst(p) ==
+    kind[p] = "recon" \/ ub[p] = <<>> \/ step[p] > IdxOf(p, "undo")
+
 \* In English: "One step of p's rollback list, by step name; the unlock step ends it and starts (current) or queues (target) the bracket-exit work."
 \* Literally: "a CASE on StepName(p)."
 RunStep(p) ==
@@ -374,24 +412,26 @@ RunStep(p) ==
                            ELSE intent
               /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, bnd, tem, rb,
-                             okDurable, okExcl, okPubTrunc, truncd, pc>>
+                             okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, pc>>
          [] s = "undo" ->
               /\ ev' = ev \o Undos(ub[p])
               /\ okExcl' = (okExcl /\ ~(win /\ ub[p] # <<>>))
+              /\ okIntent' = (okIntent /\ (ub[p] = <<>> \/ intent.on))
               /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, cur, pub, intent, bnd, tem,
-                             rb, ub, okDurable, okPubTrunc, truncd, pc>>
+                             rb, ub, okDurable, okPubTrunc, okUndo, truncd, pc>>
          [] s = "chain" ->
               /\ chain' = IF IsPrefix(pt[p], chain) THEN pt[p]
                           ELSE Common(chain, pt[p])
               /\ okExcl' = (okExcl /\ ~(win /\ chain' # chain))
+              /\ okUndo' = (okUndo /\ UndoFirst(p))
               /\ Next1(p)
               /\ UNCHANGED <<dur, sets, cur, pub, ev, intent, bnd, tem, rb,
-                             ub, okDurable, okPubTrunc, truncd, pc>>
+                             ub, okDurable, okPubTrunc, okIntent, truncd, pc>>
          [] s = "unlockW" ->
               /\ tem' = NONE /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, intent, bnd, rb,
-                             ub, okDurable, okExcl, okPubTrunc, truncd, pc>>
+                             ub, okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, pc>>
          [] s = "read" ->
               \* same-tip return compares the point with the in-memory tip
               \* (4709-4733); a point above the durable tip skips the
@@ -401,17 +441,18 @@ RunStep(p) ==
                     THEN CHOOSE i \in 1..Len(Steps(p)) : Steps(p)[i] = "clear"
                     ELSE @ + 1]
               /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, intent, bnd,
-                             tem, rb, ub, okDurable, okExcl, okPubTrunc,
+                             tem, rb, ub, okDurable, okExcl, okPubTrunc, okIntent, okUndo,
                              truncd, pc>>
          [] s = "trunc" ->
               /\ dur' = Cut(p)
               /\ sets' = IF "NoSetRestore" \in Mut THEN sets ELSE Cut(p)
               /\ bnd' = {b \in bnd : IsPrefix(b, Cut(p))}
               /\ okExcl' = (okExcl /\ ~win)
+              /\ okUndo' = (okUndo /\ UndoFirst(p))
               /\ truncd' = [truncd EXCEPT ![p] = TRUE]
               /\ Next1(p)
               /\ UNCHANGED <<chain, cur, pub, ev, intent, tem, rb, ub,
-                             okDurable, okPubTrunc, pc>>
+                             okDurable, okPubTrunc, okIntent, pc>>
          [] s = "pub" ->
               \* the new tip is the truncation's; the nonce row may be gone
               /\ cur' = Cut(p)
@@ -421,16 +462,16 @@ RunStep(p) ==
               /\ okExcl' = (okExcl /\ ~win)
               /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, ev, intent, bnd, tem, rb, ub,
-                             truncd, pc>>
+                             okIntent, okUndo, truncd, pc>>
          [] s = "heal" ->
               /\ pub' = [pub EXCEPT !.nonce = TRUE]
               /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, cur, ev, intent, bnd, tem, rb,
-                             ub, okDurable, okExcl, okPubTrunc, truncd, pc>>
+                             ub, okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, pc>>
          [] s = "clear" ->
               /\ intent' = NoIntentRec /\ Next1(p)
               /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, bnd, tem, rb,
-                             ub, okDurable, okExcl, okPubTrunc, truncd, pc>>
+                             ub, okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, pc>>
          [] s = "unlock" ->
               \* the bracket's exit: job work started (current) or queued
               /\ rb' = NONE
@@ -438,7 +479,7 @@ RunStep(p) ==
               /\ pc' = [pc EXCEPT ![p] = IF p = "apply" THEN "idle"
                                          ELSE "done"]
               /\ UNCHANGED <<chain, dur, sets, cur, pub, ev, intent, bnd, ub,
-                             okDurable, okExcl, okPubTrunc, truncd, step>>
+                             okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, step>>
     /\ recDone' = (recDone \/ (p = "apply" /\ StepName(p) = "unlock"))
     /\ work' = IF StepName(p) = "unlock" /\ (Mode = "current" \/ ~closed)
                THEN work + 1 ELSE work
@@ -457,7 +498,7 @@ Crash ==
     /\ work' = 0
     /\ UNCHANGED <<chain, nextId, added, dur, sets, ev, intent, bnd, kind,
                    step, pt, ub, base, pending, roBase, okDurable, okExcl,
-                   okPubTrunc, truncd, forked, recDone, roDone, closed, late>>
+                   okPubTrunc, okIntent, okUndo, truncd, forked, recDone, roDone, closed, late>>
 
 \* In English: "recoverRollbackIntent: an intent ahead of the tip or off
 \* the chain gets its undo and is cleared; otherwise the chain is rewound
@@ -480,7 +521,7 @@ BootIntent ==
                     /\ intent' = NoIntentRec
     /\ pc' = [pc EXCEPT !["boot"] = "reconcile"]
     /\ UNCHANGED <<nextId, added, kind, step, pt, ub, base, pending, roBase,
-                   rb, tem, win, okDurable, okExcl, okPubTrunc, truncd,
+                   rb, tem, win, okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd,
                    forked, recDone, roDone, crashed, closed, work, late>>
 
 \* In English: "Start-up reconciliation: a ledger tip off the chain is
@@ -498,7 +539,7 @@ BootReconcile ==
             /\ bnd' = {b \in bnd : IsPrefix(b, a)}
     /\ pc' = [pc EXCEPT !["boot"] = "done"]
     /\ UNCHANGED <<nextId, added, intent, kind, step, pt, ub, base, pending,
-                   roBase, rb, tem, win, okDurable, okExcl, okPubTrunc,
+                   roBase, rb, tem, win, okDurable, okExcl, okPubTrunc, okIntent, okUndo,
                    truncd, forked, recDone, roDone, crashed, closed, work,
                    late>>
 
@@ -512,7 +553,7 @@ CloseStart ==
     /\ closed' = TRUE /\ pc' = [pc EXCEPT !["closer"] = "join"]
     /\ UNCHANGED <<chain, nextId, added, dur, sets, cur, pub, ev, intent, bnd,
                    kind, step, pt, ub, base, pending, roBase, rb, tem, win,
-                   okDurable, okExcl, okPubTrunc, truncd, forked, recDone,
+                   okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, forked, recDone,
                    roDone, crashed, work, late>>
 
 \* In English: "Close returns: at once today, after the job runner drained in the target."
@@ -522,7 +563,7 @@ CloseJoin ==
     /\ pc' = [pc EXCEPT !["closer"] = "done"]
     /\ UNCHANGED <<chain, nextId, added, dur, sets, cur, pub, ev, intent, bnd,
                    kind, step, pt, ub, base, pending, roBase, rb, tem, win,
-                   okDurable, okExcl, okPubTrunc, truncd, forked, recDone,
+                   okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, forked, recDone,
                    roDone, crashed, closed, work, late>>
 
 \* In English: "One unit of bracket-exit work runs; after Close has
@@ -534,7 +575,7 @@ JobRun ==
     /\ late' = (late \/ pc["closer"] = "done")
     /\ UNCHANGED <<chain, nextId, added, dur, sets, cur, pub, ev, intent, bnd,
                    pc, kind, step, pt, ub, base, pending, roBase, rb, tem,
-                   win, okDurable, okExcl, okPubTrunc, truncd, forked,
+                   win, okDurable, okExcl, okPubTrunc, okIntent, okUndo, truncd, forked,
                    recDone, roDone, crashed, closed>>
 
 \* ---- next ----
@@ -599,6 +640,16 @@ PublishedIsDurable == okDurable
 \* chain or emits an undo between a chunk's passed check and its
 \* post-commit steps."
 RollbackExcluded == okExcl
+
+\* In English: "IntentBeforeUndo: the durable intent is on whenever a
+\* rollback with blocks to undo emits their undo."
+\* Literally: "the flag recorded at each undo step."
+IntentBeforeUndo == okIntent
+
+\* In English: "UndoBeforeTruncate: a peer or recovery rollback emits its
+\* undo before the chain truncation and before the ledger truncation."
+\* Literally: "the flag recorded at each chain and truncation step."
+UndoBeforeTruncate == okUndo
 
 \* In English: "A rollback publishes only after its truncation committed."
 RollbackPubAfterTrunc == okPubTrunc

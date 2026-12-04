@@ -2558,7 +2558,7 @@ removed; `LedgerStateBlocks`' `Base` is unchanged at 3,392,139 / 62.
 
 Two standalone modules next to `LedgerStateBlockFetchPromote`, at the Dingo
 commit `6bbf055c1`. They model `batches.Machine` alone, not the whole
-coordinator; `D56` and `D57` in `DRIFT.md` list what they leave out.
+coordinator; `D61` and `D62` in `DRIFT.md` list what they leave out.
 
 `LedgerStateBlockFetchAbandon` (Q3). `Route.Abandon` ends the running batch
 for a fork restart and keeps `ActiveTicket`; `ClearActive` clears the
