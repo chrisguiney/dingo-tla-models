@@ -2716,6 +2716,33 @@ properties hold. A closed connection's `Forget` and a range end's
 continuation stay in the step: Dingo's `Wake` effect is part of those
 steps. `RetryBy = "tear"` is the earlier atomic retry.
 
+**ReleasedEndedEarly (D70, DC50).** A batch request released by a
+candidate's claim while its `Send` is out, and the candidate's request that
+begins at once on the connection: the peer answers the released one first.
+`Owner` gives that event to the oldest live request without an ID, the
+candidate's, so `Settle` ends the candidate's request, and the released
+request's entry (`unbound`, then `byID` at its `Bind`) waits for an event
+that has been consumed. The connection never drains, `BeginIdle` refuses it
+for ever and the alternative cannot use it. `Attribute = "live"` is the
+code; `DrainsEnd` (no draining entry without its event still to come:
+queued at the peer, its dispatch in flight, a stalled or closed connection)
+fails: `ReleasedEndedEarlyBug`. `Attribute = "all"` takes the oldest unbound
+request of the connection among the live and the released ones;
+`ReleasedEndedEarly` passes `DrainsEnd`, `CandOwnEvents` (the old probe
+`CandOwnBug` is the same misattribution seen from the candidate: it fails
+with `"live"`), `AltOnlyIdle`, `AltNotDraining`, `NoStartOverLive` and
+`OneLiveUnboundPerConn`.
+
+The repair for the code: `requests.Machine.Owner` places an event whose ID
+names no live or released-bound request. It must pick the oldest request
+whose dispatch has not returned, by ticket sequence, over both `link.reqs`
+with `id == 0` and `link.unbound`. When that is a released one it returns
+that ticket as a stale route (`Route{owner, ticket, stale: true}`), so
+`Terminal` drops the event and `Settle(k, eventID)` moves that request from
+`unbound` to `ended` with its own event ID; its late `Bind` then drains
+nothing. The candidate's request is left alone, and its own event, which
+comes next, is its.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`

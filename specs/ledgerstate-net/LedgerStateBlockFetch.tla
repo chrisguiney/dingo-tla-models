@@ -55,7 +55,7 @@
 (* Code at c0aae9ab9 (dingo refactor/ledgerstate-q8; the machines exist    *)
 (* there under ledger/internal/blockfetch/{requests,batches,candidates,    *)
 (* internal/state} and shell.go, shell_ranges.go). Where the model         *)
-(* describes that code and not the design, DRIFT.md D68-D69 says so:       *)
+(* describes that code and not the design, DRIFT.md D68-D70 says so:       *)
 (*   EndEarly, AltOrph   a batch request ended before its dispatch         *)
 (*                       returns stays undrained (requests/machine.go      *)
 (*                       Settle 376, Bind 325); the promoted alternative   *)
@@ -63,6 +63,8 @@
 (*   TearBy, ShRetry     a teardown by an expiry or a failed send leaves   *)
 (*                       the retry to the shell, a later input of the      *)
 (*                       same caller (shell_ranges.go Continue 428)        *)
+(*   Attribute           which unbound request takes a terminal event      *)
+(*                       (requests/machine.go Owner 523); DrainsEnd        *)
 (*                                                                         *)
 (* Abstractions as in LedgerStateBlocks: one range of headers at a time;   *)
 (* a request is answered by one block and its range end, queued by the     *)
@@ -125,6 +127,11 @@ CONSTANTS
                     \* down decides in a later input, as Dingo's shell does at
                     \* c0aae9ab9); "tear" (the teardown itself: the design
                     \* before the code, kept for comparison)
+    Attribute,      \* which unbound requests of a connection a terminal event
+                    \* is attributed to when the dispatches have not returned:
+                    \* "all" (the oldest of the live and the released ones:
+                    \* the fix); "live" (the oldest live one only: Dingo's
+                    \* requests.Machine.Owner at c0aae9ab9)
     AltPeers,       \* #7071: the alternative is chosen among peers that have
                     \* observed the range's "end" header ("start": mutation)
     VerifyGate,     \* Verified holds a block only while its ticket is current
@@ -335,6 +342,23 @@ EndEarly(t, id) ==
                         THEN {[id |-> r.id, c |-> r.c, by |-> id] : r \in U} ELSE {}]
 
 Drained(t, id, k) == IF k = "e" THEN [t EXCEPT !.dr = {d \in @ : d.id # id}] ELSE t
+
+\* In English: "A terminal event of id on x that the owner rule gave to a
+\* live unbound request of x (the oldest) is that request's end: it clears
+\* nothing of id's own entry. Only with Attribute "live": an event of a
+\* request that is neither live nor remembered as released-bound, while a
+\* live unbound request is on x, is taken by that request."
+\* Literally: "id names no request in out or rel, and some request of out
+\* on x is unbound."
+Stolen(t, x, id) ==
+    /\ ~\E r \in t.out : r.id = id
+    /\ ~\E r \in t.rel : r.id = id
+    /\ \E r \in t.out : r.c = x /\ ~r.bd
+
+\* In English: "The entry of the event's own request drains, unless the owner
+\* rule gave the event to another request (Stolen)."
+DrainedBy(t, x, id, k) ==
+    IF Attribute = "live" /\ Stolen(t, x, id) THEN t ELSE Drained(t, id, k)
 Undrained(t, y) == \E d \in t.dr \cup t.du : d.c = y
 Free(t, x, o) == IF x # None /\ t.cl[x] = o /\ Idle(t, x) THEN [t EXCEPT !.cl[x] = "N"] ELSE t
 
@@ -345,8 +369,16 @@ OwnerOf(t, x, id) ==
     LET B == {r \in t.out : r.id = id /\ r.bd}
         R == {r \in t.rel : r.id = id}
         U == {r \in t.out : r.c = x /\ ~r.bd}
+        \* the released requests of x whose dispatch has not returned and
+        \* whose terminal event has not been handled (requests/machine.go:
+        \* link.unbound); Attribute "all" lets them take an event as well
+        D == {u \in t.du : u.c = x /\ u.by = 0}
+        olderD == /\ Attribute = "all" /\ D # {}
+                  /\ \A r \in U : \E u \in D : u.id < r.id
+        own == \E r \in t.out : r.id = id
     IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE]
          [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE]
+         [] olderD /\ ~own -> [o |-> "B", st |-> TRUE]
          [] U # {} -> [o |-> (CHOOSE r \in U : \A s \in U : r.id <= s.id).o, st |-> FALSE]
          [] OTHER -> [o |-> "B", st |-> FALSE]
 
@@ -1025,11 +1057,11 @@ SubEvent(x) ==
            h1 == [h0 EXCEPT !.relCur = @ \/ (cur /\ \E r \in rq.rel : r.id = e.id),
                             !.lateCur = @ \/ (cur /\ rsv)]
        IN CASE rt.o = "C" ->
-                 LET c == CandEff(Drained(rq, e.id, e.k), x, e.id, e.k, rt.st) IN
+                 LET c == CandEff(DrainedBy(rq, x, e.id, e.k), x, e.id, e.k, rt.st) IN
                  Out("sub", c.t, bt, c.q, c.e, [h0 EXCEPT !.cfor = @ \/ c.cfor], a)
             [] ~cur ->
-                 Out("sub", Drained(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
-                                    ELSE rq, e.id, e.k), bt, cd, <<>>, h1, a)
+                 Out("sub", DrainedBy(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
+                                      ELSE rq, x, e.id, e.k), bt, cd, <<>>, h1, a)
             [] e.k = "b" ->
                  LET T == {bt.tk, bt.shk}
                      dup == /\ DedupeAt = "arrived"
@@ -1550,6 +1582,23 @@ ContNotLost ==
     bt.cont /\ pc["fw"] = "loop" /\ Rest("fw") => env.wake \/ PendFxOf("WakeLoop")
 ForkNotLost ==
     ForkOn /\ cd.fe > 0 /\ pc["fk"] = "sl" => env.frk \/ PendFxOf("ForkReady")
+
+\* In English: "DrainsEnd: no released request is left draining that no
+\* terminal event can reach: each entry of the connection's draining set
+\* (a request released or ended ahead of its terminal event) has its event
+\* still to come: queued at the peer's answers, its RequestRange not
+\* returned yet, a stalled connection that answers nothing, or a closed
+\* one (whose Forget clears the entry). An entry whose event another
+\* request took stays for ever, and with it the connection is lost to
+\* the alternative (35.31 #1)."
+\* Literally: "for every d in rq.dr, a range end of d.id is in srv[d.c], or
+\* d.id is in flight, or the connection is the stalled one, or it is down."
+DrainsEnd ==
+    \A d \in rq.dr :
+        \/ \E i \in 1..Len(srv[d.c]) : srv[d.c][i].id = d.id /\ srv[d.c][i].k = "e"
+        \/ InFlight(d.id)
+        \/ env.stuck = d.c
+        \/ ~up[d.c]
 
 \* In English: "A send to a recycled connection ends as RequestFailed: no
 \* request stays on a closed connection whose Forget has run, unless its
