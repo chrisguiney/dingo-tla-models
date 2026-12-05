@@ -1022,6 +1022,36 @@ before the violation and varies a little between runs with 12 workers.
 | `MachineSealHandleBug` (today) | Bug | fails `NoHandleAfterClose` | 2,004 | 11 | 1s |
 | `MachineSealNoBoundaryBug`, `SealNoRequestRefusalBug`, `SealProbeBug` (rerun on this spec) | Bug | fail `SealExcludesSwitch`, `NoRequestAfterSeal`, `SealNeverRefuses` | 2,535; 909; 16,709 | 15; 9; 17 | 1-2s |
 
+#### Corpus (Close)
+
+The Seal traces (`LedgerWriteMachineSeal.sim000-011`, `SealNoBoundaryBug`,
+`SealNoRequestRefusalBug`, `SealProbeBug`) were removed from `corpus/tip` and
+`corpus/tip-replay`; the Close traces replace them. Generated with spec hash
+`458c09b941fa...`:
+
+```sh
+scripts/model-traces.py simulate specs/ledgerstate-write/LedgerWriteMachineClose.cfg \
+    --num 60 --depth 150 --seed 1 --workers 12 --out corpus/tip/ledgerstate-write
+for c in NoRequestRefusalBug KeepsQueueBug NoDrainBug RefuseProbeBug; do
+  scripts/model-traces.py counterexample \
+      specs/ledgerstate-write/LedgerWriteMachineClose$c.cfg \
+      --workers 12 --out corpus/tip/ledgerstate-write
+done
+rm -rf corpus/tip-replay/ledgerstate-*
+scripts/model-traces.py project corpus/tip --out corpus/tip-replay
+```
+
+60 simulations, not 12: the closer's input is enabled from the first state,
+so most runs close at once. At 12, one trace had Close with a turn held and
+none had a queued ticket at Close or a commit; at 60, 16 traces close with
+the boundary held, 6 with the write turn held, 3 with a queued ticket (one
+refused fork switch, one rollback write ticket kept inside its boundary,
+`sim021`, `sim032`), and 6 run a commit (`Committing`, `StepsStarted`,
+`StepsDone`). Actions no Close trace covers: `Abandon` (the closer refuses
+instead) and the `Seal` input (gone). The other corpus files are unchanged:
+`MachineSeal`, `Machine` and `MachineLive` keep their state counts on this
+spec, and the re-projection changes no other file.
+
 #### Does folding Seal into Close shrink the state space?
 
 Measured on identical constants, base `model/ledgerstate` `9afb667` (a copy

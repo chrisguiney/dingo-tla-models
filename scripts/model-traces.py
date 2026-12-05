@@ -316,12 +316,14 @@ def project_write(d):
     or Leave causes have been made (settled)."""
     kinds = {}  # (process, level) -> kind of its latest Request
     # Only a config with Seal or Close in its mutations refuses at the
-    # closer's c_held step; in the others the closer's pc still reaches
-    # c_wait and done, which are not a refusal. Under Close the closer
+    # closer's c_held step (the Close configs are the LedgerWriteMachineClose*
+    # ones; SubmitIgnoresCloseBug is not one); in the others the closer's pc
+    # still reaches c_wait and done, which are not a refusal. Under Close the closer
     # reaches c_held by the Close input (it takes no turn); "sealed" keeps
     # its name and means the coordinator's refusal is in force
     # (View.Turns.Sealed today, Closed after the Q24 change).
-    seal_cfg = "Seal" in d["config"] or "Close" in d["config"]
+    seal_cfg = ("Seal" in d["config"]
+                or d["config"].startswith("LedgerWriteMachineClose"))
     out = []
     for s in d["steps"]:
         inp = (s["action"] or {}).get("input")
