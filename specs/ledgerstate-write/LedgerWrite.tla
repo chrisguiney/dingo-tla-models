@@ -17,7 +17,7 @@
 (* StartPin and StartTransition; the post-commit steps still run from the  *)
 (* database AfterCommit/OnFinish callbacks until R9). Line numbers for the *)
 (* machine plan below are of that commit's ledger/state.go unless a file   *)
-(* is named. Map of the actions the review changed (DRIFT D72-D75):        *)
+(* is named. Map of the actions the review changed (DRIFT D78-D81):        *)
 (*   PeerStartM, PeerGrantB, PeerPick  state.go 5459-5470 (kind, StartTurn)*)
 (*       and 5548-5600 (gather 5560, drain 5595, settle 5599)              *)
 (*   PeerIntent, PeerIntentGrant, PeerIntentLeave   settlePriorRollback-   *)
@@ -3028,7 +3028,7 @@ Hdr ==
    body, recoverRollbackIntentLocked, runs a ledger rollback of its own; only
    its turns and the lock waits of its publication are modelled (it waits for
    ls and the fence's write side, as the peer's settle does). What it changes
-   in the chain and the ledger is not modelled: DRIFT D75. *)
+   in the chain and the ledger is not modelled: DRIFT D81. *)
 
 \* In English: "The variables the intent user's steps leave alone."
 \* Literally: "every variable except pc, owner and the turn variables."

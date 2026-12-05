@@ -26,7 +26,10 @@
 (*                                                                         *)
 (* Effect classes (DESIGN-state-pattern.md 9 item 4), as modelled:         *)
 (*   SendRange      acknowledged: Bound or RequestFailed; the alternative  *)
-(*                  is emitted only at the primary's Bound (AltAfterBind)  *)
+(*                  is emitted only at the primary's Bound (AltAfterBind); *)
+(*                  before the call the shell steps Sending (SendOrder),   *)
+(*                  which gives the ticket the connection's next send      *)
+(*                  sequence, and calls RequestRange in that sequence      *)
 (*   Verify         acknowledged: Verified; a block's header verification, *)
 (*                  emitted at its arrival after the dedupe (VerifyGate);  *)
 (*                  it may fail (VerifyErr), and the dedupe's note then    *)
@@ -51,6 +54,27 @@
 (* (KeepUnbound), #7027 (candidate deadline at begin, recycle if unbound,  *)
 (* CandCloseRecycle), #7028 (SealRefuses), deadlines in the machines with  *)
 (* time as input (35.27, DESIGN-state-pattern.md 8.7 item 3).              *)
+(*                                                                         *)
+(* Code at c0aae9ab9 (dingo refactor/ledgerstate-q8; the machines exist    *)
+(* there under ledger/internal/blockfetch/{requests,batches,candidates,    *)
+(* internal/state} and shell.go, shell_ranges.go). Where the model         *)
+(* describes that code and not the design, DRIFT.md D72-D75 says so:       *)
+(*   EndEarly, AltOrph   a batch request ended before its dispatch         *)
+(*                       returns stays undrained (requests/machine.go      *)
+(*                       Settle 376, Bind 325); the promoted alternative   *)
+(*                       stays an orphan (batches/orphans.go release 54)   *)
+(*   TearBy, ShRetry     a teardown by an expiry or a failed send leaves   *)
+(*                       the retry to the shell, a later input of the      *)
+(*                       same caller (shell_ranges.go Continue 428)        *)
+(*   Attribute,          which unbound request takes a terminal event      *)
+(*   SendOrder           (requests/machine.go Owner, e83bf489c: the oldest *)
+(*                       by begin order, D76); the design records the send *)
+(*                       order before each RequestRange (Sending) and      *)
+(*                       calls them in that order (D77); DrainsEnd,        *)
+(*                       EventToItsRequest                                 *)
+(*   InsertGate          a start is refused while an insert is unanswered  *)
+(*                       (internal/state/machine.go refusal 158, shell.go  *)
+(*                       awaitIdle 675); RefusedBegins, ContBegins         *)
 (*                                                                         *)
 (* Abstractions as in LedgerStateBlocks: one range of headers at a time;   *)
 (* a request is answered by one block and its range end, queued by the     *)
@@ -108,6 +132,40 @@ CONSTANTS
     ContSplit,      \* the batch loop reads a due continuation and begins it
                     \* in two steps, the begin not checking for a live batch
                     \* (FALSE: one step; TRUE: mutation)
+    RetryBy,        \* who makes the retry of a batch torn down by an expiry
+                    \* or a failed send due: "shell" (the caller that tore it
+                    \* down decides in a later input, as Dingo's shell does at
+                    \* c0aae9ab9); "tear" (the teardown itself: the design
+                    \* before the code, kept for comparison)
+    Attribute,      \* which unbound requests of a connection a terminal event
+                    \* is attributed to when the dispatches have not returned:
+                    \* "sent" (the oldest sent of the live and the released ones,
+                    \* by the connection's send sequence: the design that
+                    \* needs SendOrder "turn"); "begin" (the oldest of both by
+                    \* begin order: Dingo's requests.Machine.Owner at
+                    \* e83bf489c); "live" (the oldest live one only: Owner at
+                    \* c0aae9ab9)
+    SendOrder,      \* how a connection's SendRange calls are ordered: "turn"
+                    \* (each is recorded in a coordinator step, Sending, that
+                    \* gives it the connection's next send sequence, and the
+                    \* shell calls RequestRange in that sequence: the design);
+                    \* "free" (recorded, called in any order: mutation);
+                    \* "keep" (as "turn", but a call that fails does not
+                    \* hand the turn on: mutation);
+                    \* "atomic" (the record and the call are one step, so the
+                    \* sequence is the call order: as "turn" for what the
+                    \* attribution reads, without the steps between the two;
+                    \* for configs whose subject is elsewhere and whose state
+                    \* space would pass 20 million with them);
+                    \* "none" (no record: Dingo at e83bf489c, and with
+                    \* Attribute "sent" the sequence assigned at Sent, which
+                    \* is too late for an unbound request: mutation)
+    InsertGate,     \* a batch start is refused while the chain has blocks it
+                    \* has not answered for, and the caller waits for the
+                    \* answer ("refuse": Dingo's ErrInserting at c0aae9ab9);
+                    \* "none": no refusal, the design before the code
+    InsertLost,     \* the chain never answers an insert (TRUE: mutation; the
+                    \* shell's wait for Inserted has no time limit)
     AltPeers,       \* #7071: the alternative is chosen among peers that have
                     \* observed the range's "end" header ("start": mutation)
     VerifyGate,     \* Verified holds a block only while its ticket is current
@@ -188,7 +246,7 @@ NoHist == [lost |-> FALSE, misroute |-> FALSE, cfor |-> FALSE, relCur |-> FALSE,
            freed |-> FALSE, altTear |-> FALSE, altEmpty |-> FALSE,
            over |-> FALSE, altShort |-> FALSE, reVer |-> FALSE,
            foreign |-> FALSE, gOld |-> FALSE, vlost |-> FALSE, lend |-> FALSE,
-           lendNR |-> FALSE]
+           lendNR |-> FALSE, wrongReq |-> FALSE, sendOrd |-> FALSE]
 
 Init ==
     /\ pc = [p \in Procs |-> Home(p)]
@@ -196,12 +254,13 @@ Init ==
     /\ fx = [p \in Procs |-> <<>>]
     /\ todo = [p \in Procs |-> <<>>]
     /\ rq = [cl |-> [x \in Conns |-> "N"], out |-> {}, rel |-> {}, dr |-> {},
-             du |-> {}, nx |-> 0]
+             du |-> {}, nx |-> 0, sq |-> [x \in Conns |-> 0]]
     /\ bt = [on |-> FALSE, c |-> None, tk |-> 0, sh |-> None, shk |-> 0,
              cont |-> FALSE, hq |-> 0, rg |-> 0, sealed |-> FALSE,
              closed |-> FALSE, ends |-> 0, al |-> FALSE, g |-> 0, held |-> {},
              pdl |-> "off", orph |-> {}, ins |-> 0, rdy |-> <<>>, sq |-> 0,
-             vf |-> {}, gv |-> 0, nt |-> {}, cp |-> 0, fl |-> 0, pf |-> FALSE, lk |-> 0]
+             vf |-> {}, gv |-> 0, nt |-> {}, cp |-> 0, fl |-> 0, pf |-> FALSE, lk |-> 0,
+             rt |-> {}]
     /\ cd = [rq |-> NoQ, fe |-> 0, closed |-> FALSE]
     /\ ch = [gen |-> 0, n |-> 0, ap |-> {}, last |-> 0]
     /\ cap = [now |-> NoRd, bc |-> FALSE]
@@ -213,7 +272,7 @@ Init ==
                  stuck |-> s, nrc |-> 0, rsy |-> 0, wake |-> FALSE,
                  frk |-> FALSE, lclosed |-> FALSE, fwc |-> FALSE,
                  tmc |-> FALSE, fkc |-> FALSE, seen |-> [x \in Conns |-> 0],
-                 vfl |-> 0] :
+                 vfl |-> 0, iss |-> [x \in Conns |-> 0]] :
                 s \in IF Stall # "none" THEN Conns ELSE {None}}
     /\ hist = NoHist
     /\ act = [init |-> TRUE]
@@ -270,8 +329,21 @@ OnConn(t, x) == {r \in t.out : r.c = x}
 Idle(t, x) == OnConn(t, x) = {}
 
 \* In English: "The machine tracks released and early-ended requests until
-\* they drain only where the alternative's idle rule reads it (35.31 #1)."
-TrackDr == Alternative /\ AltRule \in {"idle", "released"}
+\* they drain. Dingo's always does (link.unbound, link.ended, link.byID); the
+\* model leaves it off only under the alternative's mutation rules, which do
+\* not read it (35.31 #1), so that the attribution of an event reads them."
+TrackDr == AltRule \in {"idle", "released"}
+
+\* In English: "The send sequence of ticket id's request (0: not recorded, or
+\* no such request)."
+SnOf(t, id) == IF \E r \in t.out : r.id = id THEN (CHOOSE r \in t.out : r.id = id).sn ELSE 0
+
+\* In English: "Record ticket id as the n-th request sent on its connection x
+\* (Sending): its request, live or released and unbound, carries n."
+Recorded(t, id, x, n) ==
+    [t EXCEPT !.out = {IF r.id = id THEN [r EXCEPT !.sn = n] ELSE r : r \in @},
+              !.du = {IF u.id = id /\ u.by = 0 THEN [u EXCEPT !.sn = n] ELSE u : u \in @},
+              !.sq[x] = n]
 
 \* In English: "Release R ahead of their terminal events (Drop): a bound
 \* one's ID is remembered as released; with TrackDr each stays undrained
@@ -281,11 +353,11 @@ Drop(t, R) ==
     [t EXCEPT !.out = @ \ R,
               !.rel = @ \cup {[id |-> r.id, o |-> r.o] : r \in {s \in R : s.bd}},
               !.dr = @ \cup IF TrackDr THEN {[id |-> r.id, c |-> r.c] : r \in R} ELSE {},
-              !.du = @ \cup IF TrackDr THEN {[id |-> r.id, c |-> r.c, by |-> 0] :
+              !.du = @ \cup IF TrackDr THEN {[id |-> r.id, c |-> r.c, by |-> 0, sn |-> r.sn] :
                                              r \in {s \in R : ~s.bd}}
                              ELSE {}]
 
-NewReq(t, x, o) == [id |-> t.nx + 1, c |-> x, o |-> o, bd |-> FALSE, rs |-> FALSE]
+NewReq(t, x, o) == [id |-> t.nx + 1, c |-> x, o |-> o, bd |-> FALSE, rs |-> FALSE, sn |-> 0]
 Begun(t, x, o) == [t EXCEPT !.out = @ \cup {NewReq(t, x, o)}, !.nx = @ + 1]
 
 \* In English: "Bind id (its RequestRange returned): mark it bound, or
@@ -303,21 +375,85 @@ BoundT(t, id, o) ==
 
 Ended(t, id) == [t EXCEPT !.out = {r \in @ : r.id # id}, !.dr = {d \in @ : d.id # id},
                           !.du = {u \in @ : u.id # id}]
+
+\* In English: "A batch request ended by its terminal event: it leaves the
+\* connection's requests, but one whose dispatch has not returned stays
+\* undrained until it does (Settle, requests/machine.go:376: the request
+\* moves to the connection's ended set, which Bind removes)."
+\* Literally: "Ended, then (where the machine tracks draining) a du entry
+\* for the request if it was unbound, marked as ended by its own event."
+EndEarly(t, id) ==
+    LET U == {r \in t.out : r.id = id /\ ~r.bd}
+    IN [Ended(t, id) EXCEPT
+          !.du = @ \cup IF TrackDr /\ AltRule = "idle"
+                        THEN {[id |-> r.id, c |-> r.c, by |-> id, sn |-> r.sn] : r \in U} ELSE {}]
+
 Drained(t, id, k) == IF k = "e" THEN [t EXCEPT !.dr = {d \in @ : d.id # id}] ELSE t
+
+\* In English: "A terminal event of id on x that the owner rule gave to a
+\* live unbound request of x (the oldest) is that request's end: it clears
+\* nothing of id's own entry. Only with Attribute "live": an event of a
+\* request that is neither live nor remembered as released-bound, while a
+\* live unbound request is on x, is taken by that request."
+\* Literally: "id names no request in out or rel, and some request of out
+\* on x is unbound."
+Stolen(t, x, id) ==
+    /\ ~\E r \in t.out : r.id = id
+    /\ ~\E r \in t.rel : r.id = id
+    /\ \E r \in t.out : r.c = x /\ ~r.bd
+
+\* In English: "The entry of the event's own request drains, unless the owner
+\* rule gave the event to another request (Stolen)."
+DrainedBy(t, x, id, k) ==
+    IF Attribute = "live" /\ Stolen(t, x, id) THEN t ELSE Drained(t, id, k)
 Undrained(t, y) == \E d \in t.dr \cup t.du : d.c = y
 Free(t, x, o) == IF x # None /\ t.cl[x] = o /\ Idle(t, x) THEN [t EXCEPT !.cl[x] = "N"] ELSE t
 
 \* In English: "Owner(conn, id), inside the step: a bound ID goes to its
-\* owner; a released one is stale; otherwise the owner of the connection's
-\* oldest unbound request, else Batches."
+\* owner; a released one is stale; otherwise the oldest of the connection's
+\* requests whose dispatch has not returned, else Batches. k is the request
+\* the event is given to (0: none). The request's own ID is unknown to the
+\* machine while it is unbound, so the choice reads only what Go has: the
+\* live unbound requests (requests.Machine link.reqs with no ID) and the
+\* released ones whose dispatch has not returned (link.unbound, here the du
+\* entries not ended by an event), ordered by Attribute: "begin" by the
+\* ticket's sequence (here the request's id as a ticket), "sent" by the
+\* connection's send sequence, those not yet recorded being absent (the peer
+\* cannot have answered them), "live" the live ones only by begin order. A
+\* released one that wins is stale; its terminal event moves it to the ended
+\* set (Settle), so it is no longer a candidate."
+\* Literally: "B, R: the bound and released IDs; else the least key of Pool."
 OwnerOf(t, x, id) ==
     LET B == {r \in t.out : r.id = id /\ r.bd}
         R == {r \in t.rel : r.id = id}
         U == {r \in t.out : r.c = x /\ ~r.bd}
-    IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE]
-         [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE]
-         [] U # {} -> [o |-> (CHOOSE r \in U : \A s \in U : r.id <= s.id).o, st |-> FALSE]
-         [] OTHER -> [o |-> "B", st |-> FALSE]
+        D == {u \in t.du : u.c = x /\ u.by = 0}
+        Pool == CASE Attribute = "sent" ->
+                       {[key |-> r.sn, id |-> r.id, lv |-> TRUE, o |-> r.o] : r \in {s \in U : s.sn # 0}}
+                       \cup {[key |-> u.sn, id |-> u.id, lv |-> FALSE, o |-> "B"] : u \in {v \in D : v.sn # 0}}
+                  [] Attribute = "begin" ->
+                       {[key |-> r.id, id |-> r.id, lv |-> TRUE, o |-> r.o] : r \in U}
+                       \cup {[key |-> u.id, id |-> u.id, lv |-> FALSE, o |-> "B"] : u \in D}
+                  [] OTHER -> {[key |-> r.id, id |-> r.id, lv |-> TRUE, o |-> r.o] : r \in U}
+        P == CHOOSE p \in Pool : \A q \in Pool : p.key <= q.key
+    IN CASE B # {} -> [o |-> (CHOOSE r \in B : TRUE).o, st |-> FALSE, k |-> id]
+         [] R # {} -> [o |-> (CHOOSE r \in R : TRUE).o, st |-> TRUE, k |-> id]
+         [] Pool # {} -> [o |-> P.o, st |-> ~P.lv, k |-> P.id]
+         [] OTHER -> [o |-> "B", st |-> FALSE, k |-> 0]
+
+\* In English: "The event of a request the machine still has without an ID
+\* (live and unbound, or released and not yet bound or ended)."
+UnboundOwn(t, id) ==
+    \/ \E r \in t.out : r.id = id /\ ~r.bd
+    \/ \E u \in t.du : u.id = id /\ u.by = 0
+
+\* In English: "A released unbound request that took its terminal event is
+\* ended by it (Settle moves it from unbound to ended, marked by the event):
+\* it no longer takes events."
+SettleD(t, rt, e) ==
+    IF Attribute \in {"begin", "sent"} /\ rt.st /\ e.k = "e"
+    THEN [t EXCEPT !.du = {IF u.id = rt.k /\ u.by = 0 THEN [u EXCEPT !.by = e.id] ELSE u : u \in @}]
+    ELSE t
 
 \* In English: "Base's routing (LedgerStateBlocks C5), on the same state."
 C5(x, id) ==
@@ -397,6 +533,21 @@ OnLapse(t, m) ==
       [] OTHER -> [t |-> t, m |-> m]
 AltTear(t, m) == Lapsed(t, m) /\ t.cl[m.c] = "B"
 
+\* In English: "Tear the batch down for an input of caller p whose shell
+\* decides the retry (an expiry, a failed send). With RetryBy "shell" the
+\* teardown makes no continuation due: Dingo's machine tears the batch down
+\* and the shell, in a later input of the same caller, asks for the retry
+\* (Ranges.Continue, shell_ranges.go:428) if headers are queued; p owes that
+\* decision until it makes it (bt.rt). With "tear" the teardown makes the
+\* continuation due itself."
+\* Literally: "Tear with the retry in it, or Tear without it and p added to
+\* the owed retries when headers are queued and the machine is not sealed."
+TearBy(p, t, m) ==
+    LET d == Tear(t, m, RetryBy = "tear")
+    IN [t |-> d.t,
+        m |-> IF RetryBy = "shell" /\ m.hq > 0 /\ ~m.sealed
+              THEN [d.m EXCEPT !.rt = @ \cup {p}] ELSE d.m]
+
 \* In English: "Take blocks bl for the chain at the batch's stamp: emitted
 \* now, or (InsertAck) queued while an insert is in flight."
 TakeIns(m, bl) ==
@@ -438,7 +589,7 @@ Track == VerifyErr # "off" \/ NoteScope = "batch"
 \* ends and the alternative becomes the batch's primary, its copies held
 \* for it."
 Handoff(t, m, id) ==
-    [t |-> Free(Ended(t, id), m.c, "B"),
+    [t |-> Free(EndEarly(t, id), m.c, "B"),
      m |-> [m EXCEPT !.c = m.sh, !.tk = m.shk, !.sh = None, !.shk = 0, !.pf = FALSE],
      e |-> <<>>, pe |-> FALSE, ae |-> FALSE, le |-> FALSE, lnr |-> FALSE]
 
@@ -451,12 +602,19 @@ Handoff(t, m, id) ==
 Done0(t, m, id, c) ==
     LET ins == {b \in m.held : b.tk \in {m.tk, m.shk}}
         prom == IF AltEndBy = "conn" THEN c = m.sh ELSE id = m.shk
-        t0 == Ended(t, id)
+        t0 == EndEarly(t, id)
+        \* the promoted alternative's own dispatch may still be out: its
+        \* release at the batch's end keeps its deadline, as a teardown keeps
+        \* an orphan's (batches/orphans.go release, with the batch's deadline
+        \* cleared by the range end)
+        altOrph == IF KeepUnbound /\ prom /\ \E r \in t.out : r.id = m.shk /\ ~r.bd
+                   THEN {[id |-> m.shk, c |-> m.sh, dl |-> "on"]} ELSE {}
         t1 == IF prom THEN Free(Free(Reserve(t0, m.tk), m.sh, "B"), m.c, "B")
               ELSE TearT(t0, m)
         applied == ins # {}
         hq == IF applied /\ HeldFetched THEN 0 ELSE m.hq
-        m0 == IF prom THEN TearM([t0 EXCEPT !.out = {}], m, FALSE) ELSE TearM(t0, m, FALSE)
+        m0 == IF prom THEN [TearM([t0 EXCEPT !.out = {}], m, FALSE) EXCEPT !.orph = @ \cup altOrph]
+              ELSE TearM(t0, m, FALSE)
         m1 == [m0 EXCEPT !.hq = hq, !.cont = hq > 0 /\ ~m.sealed]
         I == IF applied THEN TakeIns(m1, {[h |-> b.h, tk |-> b.tk, ag |-> b.ag] : b \in ins})
              ELSE [m |-> m1, e |-> <<>>]
@@ -539,7 +697,7 @@ CandEff(t, x, id, k, st) ==
          [] OTHER ->
               LET t1 == DiscT(Ended(t, q.tk), q) IN
               [t |-> IF TrackDr /\ AltRule = "idle" /\ ~q.bd /\ q.tk # 0
-                     THEN [t1 EXCEPT !.du = @ \cup {[id |-> q.tk, c |-> x, by |-> id]}]
+                     THEN [t1 EXCEPT !.du = @ \cup {[id |-> q.tk, c |-> x, by |-> id, sn |-> SnOf(t, q.tk)]}]
                      ELSE t1,
                q |-> [cd EXCEPT !.rq = NoQ, !.fe = @ + IF q.got THEN 1 ELSE 0],
                cfor |-> id # q.tk,
@@ -548,8 +706,11 @@ CandEff(t, x, id, k, st) ==
 -----------------------------------------------------------------------------
 \* The shell
 
-\* In English: "p is between calls: nothing pending."
-Rest(p) == fx[p] = <<>> /\ todo[p] = <<>>
+\* In English: "p is between calls: nothing pending, and no retry decision
+\* owed (RetryBy "shell"): the shell's call has returned."
+Rest(p) == fx[p] = <<>> /\ todo[p] = <<>> /\ p \notin bt.rt
+\* In English: "p has nothing pending but perhaps a retry decision it owes."
+Settled(p) == fx[p] = <<>> /\ todo[p] = <<>>
 \* In English: "p may act: always, or with "locked" only while no other
 \* caller is in the middle of a run."
 Can(p) == Perform # "locked" \/ \A q \in Procs \ {p} : Rest(q)
@@ -596,13 +757,47 @@ Answer(id, h, s) == <<[id |-> id, k |-> "b", h |-> h, s |-> s],
 PerfSend(p, e) ==
     LET x == e.c
         res(k) == [R0 EXCEPT !.k = k, !.tk = e.tk, !.s = e.s]
-    IN CASE ~up[x] -> Push(p, res("RequestFailed")) /\ UNCHANGED <<srv, ch, hist>>
-         [] env.stuck = x /\ Stall = "block" -> FALSE
-         [] env.stuck = x -> Push(p, res("Bound")) /\ UNCHANGED <<srv, ch, hist>>
-         [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o
-                                      IF HasRange(x, e.h) THEN Answer(e.tk, e.h, e.s)
-                                      ELSE <<Answer(e.tk, e.h, e.s)[2]>>]
-                     /\ Push(p, res("Bound")) /\ UNCHANGED <<ch, hist>>
+        \* the call is out of the recorded order: its sequence is not the
+        \* next one on the connection (only where a sequence was recorded)
+        late == SendOrder \in {"turn", "free", "keep"} /\ e.sq # env.iss[x] + 1
+    IN /\ hist' = [hist EXCEPT !.sendOrd = @ \/ late]
+       /\ CASE ~up[x] -> Push(p, res("RequestFailed")) /\ UNCHANGED <<srv, ch>>
+            [] env.stuck = x /\ Stall = "block" -> FALSE
+            [] env.stuck = x -> Push(p, res("Bound")) /\ UNCHANGED <<srv, ch>>
+            [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o
+                                         IF HasRange(x, e.h) THEN Answer(e.tk, e.h, e.s)
+                                         ELSE <<Answer(e.tk, e.h, e.s)[2]>>]
+                        /\ Push(p, res("Bound")) /\ UNCHANGED <<ch>>
+
+\* In English: "A recorded send may call RequestRange: with SendOrder "turn"
+\* only when every send recorded before it on its connection has returned
+\* (the connection's turn is its sequence); with "free" at any time; with
+\* "none" there is nothing recorded."
+\* Literally: "e.sq is not 0 and, for "turn", is one past the calls made."
+SendReady(e) ==
+    CASE SendOrder \in {"turn", "keep"} -> e.sq # 0 /\ e.sq = env.iss[e.c] + 1
+      [] SendOrder = "free" -> e.sq # 0
+      [] OTHER -> TRUE   \* "none", "atomic"
+
+\* In English: "Sending(k): the shell, about to call RequestRange for the
+\* SendRange at the head of its pending effects, tells the coordinator, in
+\* a step under the lock, that ticket k is the next one sent on its
+\* connection. The requests machine gives it the connection's next send
+\* sequence, on the live request or the released unbound one. The step is
+\* the caller's own input; no effect comes of it. Until the call has been
+\* made the caller is not at rest."
+\* Literally: "head of fx[p] is a SendRange with sq = 0; rq.sq[c] rises by one
+\* and the request of the ticket carries it; the effect keeps it."
+SendRecord(p) ==
+    /\ SendOrder \in {"turn", "free", "keep"} /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
+    /\ Perform = "depth" => todo[p] = <<>>
+    /\ LET e == Head(fx[p])
+           n == rq.sq[e.c] + 1
+       IN /\ e.k = "SendRange" /\ e.sq = 0
+          /\ rq' = Recorded(rq, e.tk, e.c, n)
+          /\ fx' = [fx EXCEPT ![p] = <<[e EXCEPT !.sq = n]>> \o Tail(@)]
+          /\ act' = [input |-> "Sending", by |-> p, id |-> e.tk, conn |-> e.c, seq |-> n]
+    /\ UNCHANGED <<pc, arg, todo, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
 
 \* In English: "The chain insert: with InsertPin the stamp is checked under
 \* the generation pin, atomically with the write, and a stale one dropped.
@@ -621,7 +816,8 @@ PerfIns(p, e) ==
                                !.foreign = @ \/ (ok /\ \E b \in e.bl : b.ag # e.g),
                                !.dup = @ \/ (ok /\ twice),
                                !.insOrder = @ \/ e.sq < ch.last]
-       /\ Push(p, [R0 EXCEPT !.k = "Inserted", !.sq = e.sq])
+       /\ IF InsertLost THEN UNCHANGED todo
+          ELSE Push(p, [R0 EXCEPT !.k = "Inserted", !.sq = e.sq])
        /\ UNCHANGED srv
 
 \* In English: "The capacity receiver keeps a reading only if it is not
@@ -659,6 +855,7 @@ Perform1(p) ==
     /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
     /\ Perform = "depth" => todo[p] = <<>>
     /\ LET e == Head(fx[p]) IN
+       /\ e.k = "SendRange" => SendReady(e)
        /\ fx' = [fx EXCEPT ![p] = Tail(@)]
        /\ act' = IF e.k = "SetGauges"
                  THEN [perform |-> e.k, by |-> p, version |-> e.gv, inFlight |-> e.gd.n,
@@ -666,7 +863,9 @@ Perform1(p) ==
                  ELSE [perform |-> e.k, by |-> p, id |-> e.tk, conn |-> e.c, h |-> e.h,
                        stamp |-> e.g, seq |-> e.sq, ends |-> e.rd.e, idle |-> e.rd.i]
        /\ CASE e.k = "SendRange" ->
-                 PerfSend(p, e) /\ UNCHANGED <<cap, gg, rp, env>>
+                 /\ PerfSend(p, e) /\ UNCHANGED <<cap, gg, rp>>
+                 /\ env' = IF SendOrder \in {"none", "atomic"} \/ (SendOrder = "keep" /\ ~up[e.c]) THEN env
+                           ELSE [env EXCEPT !.iss[e.c] = @ + 1]
             [] e.k = "InsertBlocks" ->
                  PerfIns(p, e) /\ UNCHANGED <<cap, gg, rp, env>>
             [] e.k = "RecycleConn" ->
@@ -693,7 +892,10 @@ Perform1(p) ==
                    /\ UNCHANGED <<srv, ch, cap, gg, rp, hist>>
             [] e.k = "SetGauges" ->
                  PerfGauge(e) /\ UNCHANGED <<todo, srv, ch, cap, rp, env>>
-    /\ UNCHANGED <<pc, arg, rq, bt, cd, up>>
+    /\ rq' = IF SendOrder = "atomic" /\ Head(fx[p]).k = "SendRange"
+             THEN Recorded(rq, Head(fx[p]).tk, Head(fx[p]).c, rq.sq[Head(fx[p]).c] + 1)
+             ELSE rq
+    /\ UNCHANGED <<pc, arg, bt, cd, up>>
 
 -----------------------------------------------------------------------------
 \* Results stepped as inputs (one coordinator step each)
@@ -729,7 +931,7 @@ StepFailed(p, r) ==
         m0 == [bt EXCEPT !.orph = {z \in @ : z.id # tk}]
         a == [input |-> "RequestFailed", by |-> p, id |-> tk]
     IN CASE bt.on /\ bt.tk = tk ->
-              LET d == Tear(t0, m0, TRUE) IN
+              LET d == TearBy(p, t0, m0) IN
               Out(p, d.t, d.m, cd, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
          [] bt.on /\ bt.shk = tk ->
               Out(p, Free(t0, bt.sh, "B"), [m0 EXCEPT !.sh = None, !.shk = 0], cd, <<>>, hist, a)
@@ -825,16 +1027,28 @@ InHdr ==
             ELSE UNCHANGED <<pc, arg>>
     /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up>>
 
+\* In English: "The chain has blocks it was asked for and has not answered:
+\* an InsertBlocks is in flight or queued behind the one in flight."
+\* Literally: "bt.ins is the sequence number of the insert emitted and not
+\* acknowledged (0: none), bt.rdy the inserts queued behind it."
+InsPending == bt.ins # 0 \/ bt.rdy # <<>>
+
 \* In English: "Fetch(x), the direct start: refused when a batch runs or
 \* once sealed (#7028); begun if the rank rule grants x, else given up
 \* (the AwaitIdle limit). live: whether the begin checks for a running
 \* batch (only ContSplit's second step does not). A begin over a running
-\* batch is recorded."
+\* batch is recorded. While the chain has blocks it has not answered for the
+\* start is refused (ErrInserting, internal/state/machine.go refusal, after
+\* the busy, claimed and not-idle refusals) and the caller waits, with no
+\* time limit, for the view to change and starts again (shell.go awaitIdle,
+\* noInserts): the action is not enabled until the chain answers, and the
+\* caller keeps its place (pc and arg) meanwhile."
 Fetch(p, x, live, a) ==
     CASE (live /\ bt.on) \/ Gated(p, bt) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
       [] ~Grant(rq, x) ->
            Out(p, rq, [bt EXCEPT !.cont = IF p = "in" THEN @ ELSE FALSE], cd, <<>>, hist, a)
+      [] InsertGate = "refuse" /\ InsPending -> FALSE
       [] OTHER ->
            LET b == BeginB(rq, bt, x)
                h == [hist EXCEPT !.beginSealed = @ \/ bt.sealed,
@@ -958,6 +1172,7 @@ SubEvent(x) ==
     /\ LET e == Head(srv[x])
            rt == OwnerOf(rq, x, e.id)
            h0 == [hist EXCEPT !.misroute = @ \/ (~rt.st /\ rt.o # C5(x, e.id)),
+                              !.wrongReq = @ \/ (Attribute \in {"begin", "sent"} /\ rt.k # e.id /\ UnboundOwn(rq, e.id)),
                               !.altMis = @ \/ (/\ \E r \in rq.out : r.id = e.id
                                                /\ \/ e.s = "A" /\ rt.o = "C"
                                                   \/ e.s = "C" /\ rt.o = "B")]
@@ -969,11 +1184,12 @@ SubEvent(x) ==
            h1 == [h0 EXCEPT !.relCur = @ \/ (cur /\ \E r \in rq.rel : r.id = e.id),
                             !.lateCur = @ \/ (cur /\ rsv)]
        IN CASE rt.o = "C" ->
-                 LET c == CandEff(Drained(rq, e.id, e.k), x, e.id, e.k, rt.st) IN
+                 LET c == CandEff(DrainedBy(rq, x, e.id, e.k), x, e.id, e.k, rt.st) IN
                  Out("sub", c.t, bt, c.q, c.e, [h0 EXCEPT !.cfor = @ \/ c.cfor], a)
             [] ~cur ->
-                 Out("sub", Drained(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
-                                    ELSE rq, e.id, e.k), bt, cd, <<>>, h1, a)
+                 Out("sub", SettleD(DrainedBy(IF rsv /\ e.k = "e" THEN Free(Ended(rq, e.id), x, "B")
+                                              ELSE rq, x, e.id, e.k), rt, e),
+                     bt, cd, <<>>, h1, a)
             [] e.k = "b" ->
                  LET T == {bt.tk, bt.shk}
                      dup == /\ DedupeAt = "arrived"
@@ -1037,6 +1253,24 @@ FwBegin ==
              [input |-> "Begin", by |-> "fw", conn |-> arg["fw"].c, alt |-> None])
     /\ GoHome("fw")
     /\ UNCHANGED <<todo, ch, cap, gg, rp, srv, up, env>>
+\* In English: "The shell's retry decision of p, in an input after the one
+\* that tore the batch down (RetryBy "shell"): if headers are still queued,
+\* the machine is not sealed and no continuation is due, one is made due and
+\* the loop woken (Ranges.Continue: not when one already is or the machine
+\* is sealed); otherwise nothing. p makes it once its effects and results
+\* are done."
+\* Literally: "p owes a retry, has nothing pending; the owed retry is
+\* cleared and, if hq > 0, not sealed and not due, cont is set and WakeLoop
+\* emitted."
+ShRetry(p) ==
+    /\ p \in bt.rt /\ Settled(p) /\ Can(p)
+    /\ LET m1 == [bt EXCEPT !.rt = @ \ {p}]
+           go == bt.hq > 0 /\ ~bt.sealed /\ ~bt.cont
+       IN Out(p, rq, IF go THEN [m1 EXCEPT !.cont = TRUE] ELSE m1, cd,
+              IF go THEN <<EWake>> ELSE <<>>, hist,
+              [input |-> "Continue", by |-> p, conn |-> None, alt |-> None])
+    /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up, env>>
+
 \* In English: "A loop exits at rest, or with CloseWait "effects" with its
 \* effects or results still pending."
 Exits(p) == Rest(p) \/ CloseWait = "effects"
@@ -1076,7 +1310,7 @@ ExpireK(k) ==
          [] k.w = "P" /\ bt.sealed ->
               Out("tm", rq, [bt EXCEPT !.pdl = "off"], cd, <<>>, hist, a)
          [] k.w = "P" ->
-              LET d == Tear(rq, bt, TRUE) IN
+              LET d == TearBy("tm", rq, bt) IN
               Out("tm", d.t, d.m, cd, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
          [] k.w = "O" ->
               Out("tm", rq, [bt EXCEPT !.orph = {IF z.id = k.id THEN [z EXCEPT !.dl = "off"] ELSE z : z \in @}],
@@ -1277,7 +1511,7 @@ FkStep == FkLoop \/ FkSleep \/ FkExit \/ FkCheck \/ FkRollback \/ FkReset \/ FkI
 WtStep == WtObs \/ WtAwait \/ WtWake \/ WtCancel
 
 Step(p) ==
-    \/ Perform1(p) \/ Resume(p)
+    \/ Perform1(p) \/ SendRecord(p) \/ Resume(p) \/ ShRetry(p)
     \/ p = "in" /\ InStep
     \/ p = "sub" /\ \E x \in Conns : SubEvent(x)
     \/ p = "fw" /\ (FwWake \/ FwBegin \/ FwExit)
@@ -1477,6 +1711,64 @@ ContNotLost ==
 ForkNotLost ==
     ForkOn /\ cd.fe > 0 /\ pc["fk"] = "sl" => env.frk \/ PendFxOf("ForkReady")
 
+\* In English: "EventToItsRequest: an event of a request the machine still has
+\* without an ID (live, or released before its dispatch returned) is given
+\* to that request, not to another unbound request of the connection. The
+\* peer answers a connection's requests in the order they were sent, so the
+\* route is right only if the machine orders the unbound requests the way
+\* they were sent."
+\* Literally: "no event arrives for which the route's request k differs from
+\* the event's own id while the event's request is unbound in the table."
+EventToItsRequest == ~hist.wrongReq
+
+\* In English: "SendsInRecordedOrder: on every connection the shell calls
+\* RequestRange in the order the coordinator recorded the sends (Sending):
+\* a call is never made while an earlier-recorded one on its connection has
+\* not been."
+SendsInRecordedOrder == ~hist.sendOrd
+
+\* In English: "Probe: no connection has two requests whose dispatch has not
+\* returned and whose events are to come (live, or released and unbound)."
+TwoUnboundProbe ==
+    \A x \in Conns : Cardinality({r \in OnConn(rq, x) : ~r.bd})
+                     + Cardinality({u \in rq.du : u.c = x /\ u.by = 0}) < 2
+
+\* In English: "Probe: no connection has two recorded requests, unbound, whose
+\* send order is the reverse of their begin order: the case the begin order
+\* misattributes."
+ReorderedPairProbe ==
+    \A x \in Conns :
+        LET Q == {[id |-> r.id, sn |-> r.sn] : r \in {s \in OnConn(rq, x) : ~s.bd /\ s.sn # 0}}
+                 \cup {[id |-> u.id, sn |-> u.sn] : u \in {v \in rq.du : v.c = x /\ v.by = 0 /\ v.sn # 0}}
+        IN ~\E a, b \in Q : a.id < b.id /\ a.sn > b.sn
+
+\* In English: "DrainsEnd: no released request is left draining that no
+\* terminal event can reach: each entry of the connection's draining set
+\* (a request released or ended ahead of its terminal event) has its event
+\* still to come: queued at the peer's answers, its RequestRange not
+\* returned yet, a stalled connection that answers nothing, or a closed
+\* one (whose Forget clears the entry). An entry whose event another
+\* request took stays for ever, and with it the connection is lost to
+\* the alternative (35.31 #1)."
+\* Literally: "for every d in rq.dr, a range end of d.id is in srv[d.c], or
+\* d.id is in flight, or the connection is the stalled one, or it is down."
+DrainsEnd ==
+    \A d \in rq.dr :
+        \/ \E i \in 1..Len(srv[d.c]) : srv[d.c][i].id = d.id /\ srv[d.c][i].k = "e"
+        \/ InFlight(d.id)
+        \/ env.stuck = d.c
+        \/ ~up[d.c]
+
+\* In English: "SendTurnComes: a send recorded and waiting to call RequestRange
+\* (or blocked in it) is eventually called: no recorded send waits for ever
+\* behind another on its connection. Needs the turn to pass on when a call
+\* returns, failed or not. The next send of the caller is recorded in a step
+\* of its own, so the head is unrecorded between two calls."
+\* Literally: "for each caller, always: if the head of its pending effects is
+\* a SendRange with a sequence, eventually it is not."
+RecordedHead(p) == fx[p] # <<>> /\ Head(fx[p]).k = "SendRange" /\ Head(fx[p]).sq # 0
+SendTurnComes == \A p \in Procs : [](RecordedHead(p) => <>~RecordedHead(p))
+
 \* In English: "A send to a recycled connection ends as RequestFailed: no
 \* request stays on a closed connection whose Forget has run, unless its
 \* dispatch has not settled."
@@ -1490,6 +1782,20 @@ CandNeverWaits == pc["in"] # "qb"
 \* Liveness
 CloseReturns == CloseOn => <>(pc["cl"] = "done")
 CandBegins == [](cd.rq.ph = "cl" => <>(cd.rq.ph # "cl"))
+
+\* In English: "RefusedBegins: a direct start refused while the chain has
+\* blocks it has not answered for waits, and begins (or is given up) once
+\* the chain has answered; it does not wait for ever. Needs the chain to
+\* answer (InsertLost FALSE): the shell's wait has no time limit, so a chain
+\* that never answers holds the caller for ever, as in the code it replaces."
+\* Literally: "always, if intake is at its start (pc fa) with an insert
+\* pending, it eventually leaves pc fa."
+RefusedBegins == [](pc["in"] = "fa" => <>(pc["in"] # "fa"))
+
+\* In English: "ContBegins: a continuation due while the chain has blocks it
+\* has not answered for is consumed once the chain has answered: the loop's
+\* start waits for the answer and then runs."
+ContBegins == [](bt.cont => <>~bt.cont)
 LapseSeen == [](Lapsed(rq, bt) => <>~Lapsed(rq, bt))
 SendReturns == \A p \in Procs : [](fx[p] # <<>> /\ Head(fx[p]).k = "SendRange"
                                    => <>(fx[p] = <<>> \/ Head(fx[p]).k # "SendRange"))

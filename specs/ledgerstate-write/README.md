@@ -66,7 +66,7 @@ reconcile row is a new difference that `Mut = {"RecovIns"}` models.
 | # | What the code does at `9963ede29` | Where | Model before | Now |
 | --- | --- | --- | --- | --- |
 | R1 | The write turn's sites are as in the model: chunk `lockTxnEvent` 791, peer 5647 under `blockInsertMutex` 5644 and `rollbackMutex` 5500, iterator 5867, reconcile 12569 and 12723, recovery rewinds 1139 and 1329 | `state.go`, `replay_recovery.go` | same | unchanged |
-| R2 | The reconciliation's common-ancestor branch takes `blockInsertMutex` (and advances the generation) between the gather lock and the write turn, and holds it to the end of the function. The `ad15becff` model, and the README text above, say the reconciliation takes no `blockInsertMutex` | `state.go` 12713-12718; the branch that rewinds the ledger tip only (12560-12570) still takes none | `Recov*` takes gather and the write turn, no `ins` | **drift, now the default in the machine plan** (`RecovInsLock`; the `RecovIns` mutation and `MachineRecovIns` are retired, D73); the other plans are unchanged |
+| R2 | The reconciliation's common-ancestor branch takes `blockInsertMutex` (and advances the generation) between the gather lock and the write turn, and holds it to the end of the function. The `ad15becff` model, and the README text above, say the reconciliation takes no `blockInsertMutex` | `state.go` 12713-12718; the branch that rewinds the ledger tip only (12560-12570) still takes none | `Recov*` takes gather and the write turn, no `ins` | **drift, now the default in the machine plan** (`RecovInsLock`; the `RecovIns` mutation and `MachineRecovIns` are retired, D79); the other plans are unchanged |
 | R3 | The epoch rollover holds `rollbackMutex` from admission through publication (`withRollbackBoundary` around `submitBlockApplyDBTxn` and `publishEpochRollover`), and the write turn only inside the chunk transaction | `state.go` 8869-8894 | the rollover is a chunk without a tip check and without the boundary | **not modelled**: priority 3, see "Not reached" |
 | R4 | `settleIntentReleasingRewindLocks` (A12) unlocks the write turn and `blockInsertMutex`, settles (which takes both itself), and relocks both, inside the windowed rewind | `rollback_intent.go` 507-522; `replay_recovery.go` 1245 | one rewind; `IntentPending` is only a wait for `ls` and the fence | **not modelled**: the window between the two segment turns is where another holder could be granted the write turn |
 | R5 | `markClosed` takes `rollbackMutex`, stores `closed`, releases; a later rollback sees it in its preflight | `state.go` 4508-4512 | `Close` joins the workers only | **not modelled** (seal, priority 3) |
@@ -1314,7 +1314,7 @@ corpus trace is exported for a Broadcast config.
 The tip-model review (T1-T13) changed the machine plan; base is now dingo
 `ledgerstate-writer` `e3846ec09` (header of `LedgerWrite.tla` has the line map).
 The tables above are as of `9c9d678` and stay as history; counts below replace
-them for the machine plan. Every difference from Go is in `DRIFT.md` D72-D76.
+them for the machine plan. Every difference from Go is in `DRIFT.md` D78-D82.
 
 | Finding | What changed | Evidence |
 | --- | --- | --- |
