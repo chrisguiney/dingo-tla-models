@@ -162,6 +162,14 @@
 (*              (CloseDrained); closed is stored after (Stored). A         *)
 (*              proposal: at ecf30968c Seal is still the code              *)
 (*              (tip_turns.go 109-120, turns/machine.go 176, 262-271).     *)
+(*              Q24b (re-read at dingo ledgerstate-writer 8c87b0061, where *)
+(*              the same lines hold): LedgerState.Close first stops and    *)
+(*              joins the producers, rollback sources before the apply     *)
+(*              loop that heals after them (CloseStop, CloseRollbacks,     *)
+(*              CloseProducers, ApplyStop), then gives tip.Close its one   *)
+(*              input (CloseInput, CloseDrained). The                      *)
+(*              mutation TipFirst is the first pass's order (tip.Close     *)
+(*              first, the producers stopped after).                       *)
 (*   MultiBlock a chunk takes up to BatchMax blocks; its post-commit       *)
 (*              steps are in registration order, marker(b1), sets,         *)
 (*              events(b1), marker(b2), events(b2) (delta.go 425; D7).     *)
@@ -237,7 +245,7 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "GatherUnderWrite", "RecovApplied",
                       "SubmitIgnoresClose",
                       "Close", "CloseKeepsQueue", "CloseNoDrain",
-                      "CloseNoRequestRefusal"}
+                      "CloseNoRequestRefusal", "TipFirst", "StopNoHeal", "ApplyFirst"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -272,7 +280,7 @@ ASSUME "IntentNoBoundary" \in Mut => "IntentUser" \in Mut
 \* mutations need it. It is modelled for the processes of the Seal configs:
 \* not with the Intent user, the fused grant or the broadcast wake (DRIFT).
 ASSUME Mut \cap {"Close", "CloseKeepsQueue", "CloseNoDrain",
-                 "CloseNoRequestRefusal"} # {}
+                 "CloseNoRequestRefusal", "TipFirst", "StopNoHeal", "ApplyFirst"} # {}
           => (Plan = "machine" /\ Mode = "target" /\ "Close" \in Mut)
 ASSUME "Close" \in Mut
           => Mut \cap {"Seal", "SealNoBoundary", "SealNoRequestRefusal",
@@ -481,6 +489,33 @@ SealOn == Machine /\ ("Seal" \in Mut \/ "Close" \in Mut)
 \* closed after that. Without it, Seal is the code at ecf30968c."
 \* Literally: "Machine and Close is a feature."
 CloseOn == Machine /\ "Close" \in Mut
+
+\* In English: "The Close feature in the close order the user ruled (Q24b):
+\* LedgerState.Close stops the producers (the apply loop, peer rollbacks,
+\* reconciliation) and joins them, so their in-flight write turns finish and
+\* publish, before tip.Close refuses anything. The mutation TipFirst is the
+\* first pass's order: tip.Close refuses first, the producers run on until
+\* refused or done."
+\* Literally: "CloseOn and TipFirst is not in Mut."
+OrderedClose == CloseOn /\ "TipFirst" \notin Mut
+
+\* In English: "Ordered Close has begun: the rollback sources (peer rollbacks,
+\* reconciliation) are told to stop; the facade refuses a new rollback. Work
+\* already started runs on. The flag is not a variable: it is true exactly
+\* from the closer's first step on."
+\* Literally: "OrderedClose and the closer has left c_idle."
+Stopping == OrderedClose /\ pc["closer"] # "c_idle"
+
+\* In English: "The apply loop's context is cancelled: after the rollback
+\* sources were joined (CloseRollbacks), because the apply loop is the one
+\* that heals a stale publish a rollback left (F-W1), so it must outlive
+\* them. Mutation ApplyFirst cancels it together with the rollback sources."
+\* Literally: "OrderedClose and the closer is past c_stop (past c_idle under
+\*   ApplyFirst)."
+ApplyStopping ==
+    /\ OrderedClose
+    /\ pc["closer"] \notin ({"c_idle"} \cup
+                             (IF "ApplyFirst" \in Mut THEN {} ELSE {"c_stop"}))
 
 \* In English: "The chain-sync rollback is a fork switch that checks the
 \* sealed flag in its preflight (fork_candidate.go 104)."
@@ -1426,6 +1461,7 @@ ApplyVars == <<chain, nextId, dur, gen, csnap, tsnap, pubSet, rlocks, queue,
 \*   the chain blocks after cur, at most BatchMax of them."
 ApplyGather ==
     /\ pc["apply"] = "a_idle"
+    /\ ~ApplyStopping
     /\ cur = dur /\ IsPrefix(cur, chain) /\ Len(chain) > Len(cur)
     /\ batch = <<>>
     /\ Free("gather")
@@ -1446,6 +1482,7 @@ ApplyGather ==
 \*   rest; apply goes to a_begin."
 ApplyStart ==
     /\ pc["apply"] = "a_idle"
+    /\ ~ApplyStopping
     /\ batch # <<>>
     /\ cur = dur
     /\ snap' = cur
@@ -1471,6 +1508,7 @@ ApplyStart ==
 ApplyStartRo ==
     /\ "Rollover" \in Mut
     /\ pc["apply"] = "a_idle"
+    /\ ~ApplyStopping
     /\ ro = "none"
     /\ batch # <<>>
     /\ cur = dur /\ Len(cur) = 1
@@ -1859,6 +1897,27 @@ ApplyRefused ==
                    okDurable, okMono, okChunk, okPost, okPostCom, okSets,
                    okExcl>>
 
+\* In English: "Ordered Close: the apply loop observes its cancelled context at
+\* rest and returns. It starts no new chunk (ApplyGather, ApplyStart and
+\* ApplyStartRo are off once ApplyStopping) and drops a batch it gathered. It
+\* returns only with the in-memory tip equal to the durable one: a stale
+\* publish (F-W1) left by its last chunk is healed first (ApplyHeal stays
+\* enabled), so the heal is in-flight work Close waits for, not work it
+\* refuses. Mutation StopNoHeal: the loop returns with a stale publish in
+\* place. Go (8c87b0061): ledgerProcessBlocks returns on processCtx
+\* (state.go 3194) without that check; the design adds it."
+\* Literally: "ApplyStopping, apply is at a_idle and cur is dur (any tip under
+\*   StopNoHeal); the batch empties
+\*   and apply goes to done."
+ApplyStop ==
+    /\ ApplyStopping
+    /\ pc["apply"] = "a_idle"
+    /\ "StopNoHeal" \in Mut \/ cur = dur
+    /\ batch' = <<>>
+    /\ Goto("apply", "done")
+    /\ UNCHANGED <<cur, owner, snap, cand, res>> /\ UNCHANGED ApplyVars
+    /\ UNCHANGED turn
+
 \* In English: "Any step of the apply goroutine."
 \* Literally: "the disjunction of its actions."
 Apply == ~ReplayBusy /\
@@ -1878,6 +1937,7 @@ Apply == ~ReplayBusy /\
      \/ ApplyHealUndo /\ act' = TurnAct("apply", Sh("ApplyHealUndo", "apply"))
      \/ ApplyHeal1 /\ act' = TurnAct("apply", Sh("ApplyHeal1", "apply"))
      \/ ApplyDone /\ act' = TurnAct("apply", Sh("ApplyDone", "apply"))
+     \/ ApplyStop /\ act' = TurnAct("apply", Sh("ApplyStop", "apply"))
      \/ ApplyHealGrantB /\ act' = TurnAct("apply", Sh("ApplyHealGrantB", "apply"))
      \/ ApplyHealGrantW /\ act' = TurnAct("apply", Sh("ApplyHealGrantW", "apply"))
      \/ ApplyHealSkip /\ act' = TurnAct("apply", Sh("ApplyHealSkip", "apply"))
@@ -1934,13 +1994,17 @@ PeerStart ==
 \* recovery rewind needs the apply goroutine idle. It then waits for the
 \* boundary turn. Or no rollback happens. The caller reads nothing of the chain
 \* here: whether there is anything to roll back is found out after the grant
-\* (PeerPick); AbandonLate restores the guard of the earlier model."
-\* Literally: "peer is idle; intake becomes peer's (or apply is idle); peer
-\*   goes to p_bq; or peer goes to done."
+\* (PeerPick); AbandonLate restores the guard of the earlier model. Once
+\* ordered Close is Stopping a new rollback does not start: the facade
+\* refuses it before any turn request (the chain-sync handler's subscription
+\* is removed and waited for, state.go 3666-3693 at 8c87b0061)."
+\* Literally: "peer is idle; unless Stopping, intake becomes peer's (or apply
+\*   is idle) and peer goes to p_bq; or peer goes to done."
 PeerStartM ==
     /\ Machine
     /\ pc["peer"] = "p_idle"
-    /\ \/ /\ "AbandonLate" \in Mut => Len(chain) >= 1
+    /\ \/ /\ ~Stopping
+          /\ "AbandonLate" \in Mut => Len(chain) >= 1
           /\ IF PeerKind = "peer"
              THEN /\ Free("intake")
                   /\ owner' = [owner EXCEPT !["intake"] = "peer"]
@@ -2359,12 +2423,15 @@ RecovStart ==
 \* In English: "Machine plan: reconciliation decides to run and waits for the
 \* boundary turn, or does not run. Whether the ledger holds anything to roll
 \* back is found out after the grant (RecovPick); AbandonLate restores the
-\* earlier model's guard on the durable ledger."
-\* Literally: "recov is idle; recov goes to q_bq, or recov goes to done."
+\* earlier model's guard on the durable ledger. Once ordered Close is
+\* Stopping it does not start (as the peer)."
+\* Literally: "recov is idle; unless Stopping recov goes to q_bq; or recov
+\*   goes to done."
 RecovStartM ==
     /\ Machine
     /\ pc["recov"] = "q_idle"
-    /\ \/ /\ ("AbandonLate" \in Mut => Len(dur) >= 1) /\ Goto("recov", "q_bq")
+    /\ \/ /\ ~Stopping
+          /\ ("AbandonLate" \in Mut => Len(dur) >= 1) /\ Goto("recov", "q_bq")
        \/ /\ Goto("recov", "done")
     /\ UNCHANGED <<chain, cur, owner, queue, res, lane, evHist, rbP, undoQ,
                    okExcl, turn>>
@@ -3309,6 +3376,48 @@ CloseSealRel ==
     /\ Goto("closer", "c_sealed")
     /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED SealVars
 
+\* In English: "Ordered Close, step 1 (LedgerState.Close computes its one
+\* deadline and cancels the producers' context): from here on the producers
+\* start nothing new (Stopping). Go (8c87b0061): today's Close cancels
+\* processBlocks (state.go 3572) only after markClosed (3474); the design moves that
+\* cancel, the event-bus unsubscribe and the reconcile and intent stops to the
+\* front."
+\* Literally: "OrderedClose and closer is at c_idle; closer goes to c_stop."
+CloseStop ==
+    /\ OrderedClose
+    /\ pc["closer"] = "c_idle"
+    /\ Goto("closer", "c_stop")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
+    /\ UNCHANGED turn
+
+\* In English: "Ordered Close, step 2: join the rollback sources (the peer
+\* rollback and reconciliation return, each with its write turn's commit,
+\* post-commit steps and publication finished), then cancel the apply loop's
+\* context. Under ApplyFirst the apply loop was cancelled at step 1 and is
+\* joined here too."
+\* Literally: "closer is at c_stop, peer and recov are done (and apply under
+\*   ApplyFirst); closer goes to c_apply."
+CloseRollbacks ==
+    /\ OrderedClose
+    /\ pc["closer"] = "c_stop"
+    /\ \A p \in {"peer", "recov"} : pc[p] = "done"
+    /\ "ApplyFirst" \in Mut => pc["apply"] = "done"
+    /\ Goto("closer", "c_apply")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
+    /\ UNCHANGED turn
+
+\* In English: "Ordered Close, step 3: join the apply loop, which returned
+\* with its last chunk published and any stale publish healed. Only then does
+\* tip.Close run."
+\* Literally: "closer is at c_apply and apply is done; closer goes to c_tip."
+CloseProducers ==
+    /\ OrderedClose
+    /\ pc["closer"] = "c_apply"
+    /\ pc["apply"] = "done"
+    /\ Goto("closer", "c_tip")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
+    /\ UNCHANGED turn
+
 \* In English: "Close feature: tip.Close's one input (turns.Machine.Close in the
 \* design). Every later top-level request is refused from here on (Sealed),
 \* and every queued ticket is refused now: its waiter's StartTurn returns the
@@ -3316,15 +3425,19 @@ CloseSealRel ==
 \* A write ticket of the boundary's holder (RequestWithin) is kept: that
 \* holder's rollback runs whole. Close takes no turn. The input runs on a
 \* settled machine (Go grants inside Leave, so no level is free with a ticket
-\* waiting). CloseKeepsQueue refuses only later requests."
-\* Literally: "closer is at c_idle; no free level has a ticket; gone is every
+\* waiting). CloseKeepsQueue refuses only later requests. Under ordered Close
+\* it runs at c_tip, after the producers were joined, so it finds nothing
+\* held or queued (CloseNeverRefuses holds, MachineCloseOrderedNoRefusal);
+\* under TipFirst it runs first, at c_idle."
+\* Literally: "closer is at c_tip (ordered) or c_idle (TipFirst); no free
+\*   level has a ticket; gone is every
 \*   process with a ticket other than the boundary holder's write; unless
 \*   CloseKeepsQueue, waitq next keeps only the boundary holder's write
 \*   ticket and each process in gone releases its locks and goes to done;
 \*   closer goes to c_held."
 CloseInput ==
     /\ CloseOn
-    /\ pc["closer"] = "c_idle"
+    /\ pc["closer"] = IF OrderedClose THEN "c_tip" ELSE "c_idle"
     /\ \A lv \in {"b", "w"} :
           Free(IF lv = "b" THEN "rbm" ELSE "tem") => NoTicketAt(lv)
     /\ LET kept(t) == t.lv = "w" /\ t.who = boundary
@@ -3364,6 +3477,9 @@ CloseSeal ==
                                 THEN [input |-> [op |-> "Seal", by |-> "closer"]]
                                 ELSE Sh("CloseSealGrant", "closer")
     \/ CloseSealRel /\ act' = TurnAct("closer", Sh("CloseSealRel", "closer"))
+    \/ CloseStop /\ act' = Sh("CloseStop", "closer")
+    \/ CloseRollbacks /\ act' = Sh("CloseRollbacks", "closer")
+    \/ CloseProducers /\ act' = Sh("CloseProducers", "closer")
     \/ CloseInput /\ act' = [input |-> [op |-> "Close", by |-> "closer"]]
     \/ CloseDrained /\ act' = Sh("CloseDrained", "closer")
     \/ TurnReq("closer") /\ act' = TurnAct("closer", Sh("TurnReq", "closer"))
@@ -3760,28 +3876,29 @@ InsertExcluded ==
     [][nextId' # nextId => owner["ins"] \in {"none", "ext"}]_vars
 
 \* In English: "Once everything has run, the published tip is the durable
-\* tip. Close feature: when Close refused the apply goroutine's heal (the
-\* iterator rollback that repairs a stale publish, F-W1), the published tip is
-\* the in-memory tip and the durable tip may differ; start-up reads the
-\* durable tip. HealNeeded at the end means exactly that, because the apply
-\* goroutine ends normally only with cur = dur on the chain (ApplyDone)."
-\* Literally: "Terminated (and no pool refusal) implies tsnap's tip is cur
-\*   when CloseOn and HealNeeded, and dur otherwise."
+\* tip. A run in which the pool refused a submit (closed = refused: Close cut
+\* the work short) is exempt, except under ordered Close, where the pool is
+\* shut only after the producers were joined, so the exemption never applies
+\* and the property is unconditional ("Close means Close", Q24b). The first
+\* pass's exemption for a heal Close refused (DRIFT D86) is gone: under
+\* TipFirst that run fails here (MachineCloseTipFirstBug)."
+\* Literally: "Terminated, and either no pool refusal or OrderedClose,
+\*   implies tsnap's tip is dur."
 ConvergedTip ==
-    (Terminated /\ closed # "refused")
-        => tsnap.tip = IF CloseOn /\ HealNeeded THEN cur ELSE dur
+    (Terminated /\ (closed # "refused" \/ OrderedClose))
+        => tsnap.tip = dur
 
 \* In English: "Once everything has run, the subscriber's view of the lane
 \* (blocks with more Applies than Undos) is the durable ledger."
 \* Literally: "Terminated implies: the set of applied blocks b whose Apply
 \*   count in evHist exceeds their Undo count equals the set of dur's
-\*   blocks (cur's, after a heal refused by Close, as ConvergedTip)."
+\*   blocks; the exemption as ConvergedTip's."
 ConvergedEvents ==
-    (Terminated /\ closed # "refused") =>
+    (Terminated /\ (closed # "refused" \/ OrderedClose)) =>
         {b \in Range(applyLog) :
             CountBefore(Len(evHist) + 1, "apply", b)
               > CountBefore(Len(evHist) + 1, "undo", b)}
-          = Range(IF CloseOn /\ HealNeeded THEN cur ELSE dur)
+          = Range(dur)
 
 \* In English: "Machine plan: while a process runs its transaction's
 \* post-commit steps it holds the write turn (the shell may release its lock

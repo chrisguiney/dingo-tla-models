@@ -1052,6 +1052,108 @@ instead) and the `Seal` input (gone). The other corpus files are unchanged:
 `MachineSeal`, `Machine` and `MachineLive` keep their state counts on this
 spec, and the re-projection changes no other file.
 
+### Close ordered: producers first (Q24b)
+
+The user's rulings on the first pass (Go re-read at dingo
+`ledgerstate-writer` `8c87b0061`): "Close means Close" -- after
+`LedgerState.Close` returns the published tip is the durable tip -- and it
+is reached by close order, not by narrowing `ConvergedTip`. The `Close`
+feature now models that order; the first pass's order is the mutation
+`TipFirst`.
+
+| Closer step (pc) | Go (design) | Model |
+| --- | --- | --- |
+| `CloseStop` (`c_idle` -> `c_stop`) | compute the one deadline; refuse new rollbacks (unsubscribe the chain-sync handlers, stop reconcile and intent) | `Stopping`: `PeerStartM`, `RecovStartM` only end |
+| `CloseRollbacks` (`c_stop` -> `c_apply`) | wait for the handlers and fork switches (`UnsubscribeAndWait`, `forkValidations.Wait`) | `peer`, `recov` at `done`; then `ApplyStopping` |
+| `ApplyStop` (apply `a_idle` -> `done`) | the apply loop returns on its cancelled context, but only with the in-memory tip equal to the durable one: a stale publish (F-W1) is healed first | guard `cur = dur` (mutation `StopNoHeal` drops it) |
+| `CloseProducers` (`c_apply` -> `c_tip`) | join the apply loop (`processBlocksWG`) | `apply` at `done` |
+| `CloseInput` (`c_tip` -> `c_held`) | `tip.Shell.Close(ctx)`'s one input | finds nothing held or queued |
+| `CloseDrained`, `CloseShut`, `CloseJoin` | wait idle, store `closed`, pool shutdown, join workers | as before |
+
+`ConvergedTip` and `ConvergedEvents` lose the first pass's exemption (D86):
+the published tip is the durable tip at the end of every run. The pool
+refusal exemption (`closed = "refused"`) does not apply under the ordered
+Close (the pool is shut only after the producers were joined), so the
+property is unconditional there.
+
+The order inside the producers matters. The first ordered run, with the apply
+loop stopped together with the rollback sources, failed `ConvergedTip`
+(312,150 states, depth 57): the peer rollback's truncation job and a chunk's
+commit raced in the pool, the chunk published `<<1>>` and the apply loop
+returned; the peer then published `<<>>` against a durable `<<1>>`, and no
+heal was left to run. The rollback sources are joined first and the apply
+loop, which heals after them, last (`MachineCloseApplyFirstBug` keeps that
+run).
+
+| Property | Meaning | Mutation (config) |
+| --- | --- | --- |
+| `ConvergedTip` (unnarrowed) | the published tip is the durable tip once everything has run | `TipFirst` (`MachineCloseTipFirstBug`: the heal refused, D86's run), `ApplyFirst` (`MachineCloseApplyFirstBug`), `StopNoHeal` (`MachineCloseStopNoHealBug`) |
+| `CloseNeverRefuses` (now in `MachineClose`) | under the ordered Close no producer reaches the shell's refusal: it is a backstop | `TipFirst` (`MachineCloseRefuseProbeBug`) |
+
+The first pass's Bug configs of the refusal (`KeepsQueueBug`, `NoDrainBug`,
+`NoRequestRefusalBug`, `RefuseProbeBug`) now carry `TipFirst`: under the
+ordered Close the refusal finds nothing, so their mutations show only in
+the first pass's order. They no longer list `ConvergedTip`, which
+`TipFirst` fails first.
+
+#### Results (Close, Q24b)
+
+`-workers 12`, heap 6g, TLC 2.19, one run at a time. Bug counts vary a
+little between runs with 12 workers.
+
+| Config | Expected | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `MachineClose` (all invariants, `ConvergedTip` unnarrowed, `CloseNeverRefuses`; `InsertExcluded NoGrantWhileHeld FifoGrant NoWorkAfterClose NoRequestAfterClose`) | pass | ok | 1,052,773 | 142 | 12s |
+| `MachineClosePreflight` (`TypeOK SealNeverRefuses`) | pass | ok | 1,052,773 | 142 | 8s |
+| `MachineCloseTipFirstBug` | Bug | fails `ConvergedTip` | 293,112 | 56 | 4s |
+| `MachineCloseApplyFirstBug` | Bug | fails `ConvergedTip` | 326,899 | 58 | 3s |
+| `MachineCloseStopNoHealBug` | Bug | fails `ConvergedTip` | 316,283 | 58 | 4s |
+| `MachineCloseKeepsQueueBug` (`TipFirst`) | Bug | fails `NoWorkAfterClose` | 2,070 | 11 | 1s |
+| `MachineCloseNoDrainBug` (`TipFirst`) | Bug | fails `NoHandleAfterClose` | 531 | 9 | 1s |
+| `MachineCloseNoRequestRefusalBug` (`TipFirst`) | Bug | fails `NoRequestAfterClose` | 209 | 7 | 1s |
+| `MachineCloseRefuseProbeBug` (`TipFirst`) | probe | fails `CloseNeverRefuses` | 137 | 7 | 1s |
+| `MachineSeal`, `Machine` (rerun) | pass | ok | 3,143,772; 1,921,531 | 141; 136 | 42s; 28s |
+
+Before and after on identical constants (`MachineSeal`'s): the first pass
+(`fea9c67`) `MachineClose` 1,048,081 states, depth 139; this branch with
+`TipFirst` and the same invariants less `ConvergedTip` (a scratch config,
+not kept) 1,048,081, depth 139, so the first pass's behaviour is unchanged
+under the mutation; the ordered `MachineClose` 1,052,773, depth 142 (+0.4%:
+the three closer steps and the producers' stops, against the requests the
+first pass refused and that no longer happen). `MachineSeal` and `Machine`
+are unchanged.
+
+#### Corpus (Close, Q24b)
+
+The Close simulations and counterexamples were re-exported (the closer has
+new shell steps `CloseStop`, `CloseRollbacks`, `CloseProducers` and the
+apply loop `ApplyStop`; the projection's fields are unchanged and `sealed`
+is still true from the `Close` input on):
+
+```sh
+scripts/model-traces.py simulate specs/ledgerstate-write/LedgerWriteMachineClose.cfg \
+    --num 60 --depth 150 --seed 1 --workers 12 --out corpus/tip/ledgerstate-write
+for c in KeepsQueueBug NoDrainBug NoRequestRefusalBug RefuseProbeBug \
+         TipFirstBug ApplyFirstBug StopNoHealBug; do
+  scripts/model-traces.py counterexample \
+      specs/ledgerstate-write/LedgerWriteMachineClose$c.cfg \
+      --workers 12 --out corpus/tip/ledgerstate-write
+done
+scripts/model-traces.py project corpus/tip --out corpus/tip-replay
+```
+
+Spec hash (module) `45769926b6d1...`. In the 60 simulations every trace
+runs `CloseStop`, `CloseRollbacks`, `CloseProducers`, `Close`; 51 end the
+apply loop by `ApplyStop` and 9 by `ApplyDone`; 5 heal. No simulation has a
+refused `Request` or a queued ticket at `Close` (the ordered Close refuses
+nothing); those inputs are covered only by the `TipFirst` counterexamples.
+Actions no Close trace covers: `Abandon`, a refused `Request` outside the
+counterexamples, `ApplyRefused`. The three new counterexamples fail
+`ConvergedTip`, a property of the facade's order, not of the turn machine:
+the Go replay is not expected to diverge on them (their turn states are
+legal), so they belong in its `notShown` list. The other corpus files keep
+their earlier spec hash; their configs' state counts are unchanged.
+
 #### Does folding Seal into Close shrink the state space?
 
 Measured on identical constants, base `model/ledgerstate` `9afb667` (a copy
