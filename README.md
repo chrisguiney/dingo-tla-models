@@ -83,6 +83,9 @@ make models      # check every config, Bug ones expected to fail
 
 ### Ledger
 
+- [Tip shell lifecycle](specs/ledgerstate-close/README.md): what the tip
+  shell's single `Close(ctx)` refuses and waits for, when `closed` is stored,
+  and the kept-open validation transition (Q24).
 - [Ledger write path](specs/ledgerstate-write/README.md): block-apply
   chunks, the two rollback paths and background writers against
   `transactionEventMutex` and the database pool; post-commit order, event

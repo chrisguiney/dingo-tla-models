@@ -472,3 +472,32 @@ Plain-language definitions, with a Go comparison where one helps.
   that still runs from the database's `AfterCommit` or `OnFinish` callbacks in
   the code the model is pinned to. The refactor moves those steps to the tip
   commit in its R9 step; the property stays, the pin moves.
+
+**`LET d == e IN body`**
+: A local definition: `d` means `e` inside `body` only, like a local variable
+  that is never reassigned. `LET T(x) == ... IN SelectSeq(s, T)` defines a
+  test for `SelectSeq` on the spot.
+
+**`WF_vars(A)`** (weak fairness)
+: "If `A` stays enabled forever, it eventually happens." Put on each goroutine
+  that must make progress, so a liveness property cannot fail only because
+  that goroutine stopped taking steps.
+
+**Handle** (tip shell)
+: A value a `Start` method hands out and its owner ends with `End`: a turn
+  ticket, a `Commit`, a `Transition`, a `Publication`, a `Pin`. Outstanding
+  while handed out and not ended; a queued ticket and a parked writer count.
+  development-guidelines 0.11.0: none is outstanding when the shell's `Close`
+  returns (`NoHandleAfterClose`).
+
+**Refusal** (tip shell `Close`; `refT`, `refH`, `Sealed` under `Close`)
+: The shell's answer `ErrClosed` to a `Start` call after `Close` began, and to
+  a ticket or parked writer still waiting when it began. Turn requests are
+  refused at once; transitions, publications and pins once no turn is held
+  (a rollback in its boundary still needs them).
+
+**Fenced** (`fenced`, `Poison`, Go `Transition.Fence`)
+: Permanent state of the tip shell after a rollback's nonce repair failed:
+  the validation transition is ended, and no pin is granted again until
+  restart. Replaces a transition left open for good, which `Close` would
+  wait for forever.
