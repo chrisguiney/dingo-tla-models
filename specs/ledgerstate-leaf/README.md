@@ -308,3 +308,12 @@ With `Broadcast` in `Mut` the shell's wake steps are shell steps too:
 the writer). `wk` stays in the `VIEW` (the wake steps read it) and every
 Broadcast config carries `VIEW vw`; no corpus trace is exported for a
 Broadcast config, so no Broadcast action appears in `corpus/tip`.
+
+## Pin and `EXPECT` lines (review T6, T13)
+
+The header of `LedgerLeaf.tla` now names dingo `ledgerstate-writer` `e3846ec09` and
+maps each of F1-F7 to its place there: the fence lives in `tip.Shell`
+(`StartPublish`, `StartPin`, `StartTransition`). The `Owner = "gate"` configs
+describe that code; the `Owner = "ledger"` configs describe `9c3aae104`, kept as the
+history the Bug configs name. Every `*Bug.cfg` carries an `\* EXPECT:` line naming the
+property it must violate, which `scripts/run-model.sh` checks.

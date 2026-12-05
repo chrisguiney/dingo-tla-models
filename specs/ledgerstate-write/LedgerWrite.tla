@@ -11,6 +11,32 @@
 (* also go through the writer). Base 9c3aae104 of the first version of     *)
 (* this model: see DRIFT.md (W1..W7) for what moved.                       *)
 (*                                                                         *)
+(* Pin: the tip machine (Plan = "machine") models the P6 writer phase at   *)
+(* dingo ledgerstate-writer commit e3846ec09 (R1-R8: the fence is folded   *)
+(* into tip.Shell, so production publishes through StartPublish,           *)
+(* StartPin and StartTransition; the post-commit steps still run from the  *)
+(* database AfterCommit/OnFinish callbacks until R9). Line numbers for the *)
+(* machine plan below are of that commit's ledger/state.go unless a file   *)
+(* is named. Map of the actions the review changed (DRIFT D72-D75):        *)
+(*   PeerStartM, PeerGrantB, PeerPick  state.go 5459-5470 (kind, StartTurn)*)
+(*       and 5548-5600 (gather 5560, drain 5595, settle 5599)              *)
+(*   PeerIntent, PeerIntentGrant, PeerIntentLeave   settlePriorRollback-   *)
+(*       Intent, rollback_intent.go 488-516 (startWrite(Intent) 492)       *)
+(*   PeerGather, PeerLockF   blockInsertMutex 5623, generation 5625,       *)
+(*       startWriteIn(PeerRewind) 5626, chain truncation 5631              *)
+(*   PeerBegin, PeerSub, PeerRefused   transition 4398 and the truncation  *)
+(*       job 4891, DatabaseWorkerPool.Submit 330-340, 5708 (error path)    *)
+(*   RecovStartM, RecovPick   reconcile 12485 (boundary kind 12478)        *)
+(*   RecovGather, RecovInsLock, RecovLockM   gather 12684, drain 12687,    *)
+(*       ins 12700, generation 12702, startWriteIn(Reconcile) 12710        *)
+(*   RecovFence, RecovBegin, RecovSub   fence 4797 and transition 4889     *)
+(*       inside the write turn                                             *)
+(*   IntentStart .. IntentLeaveB   rollback_intent.go 193-194, 474-475,    *)
+(*       654-655 (withRollbackBoundary(Intent) then startWrite(Intent))    *)
+(*   CloseShut, WorkExit   Close state.go 3442, markClosed tip_turns.go    *)
+(*       109, DatabaseWorkerPool.Shutdown 820                              *)
+(* The other plans (current, owner, single) keep their earlier pins.       *)
+(*                                                                         *)
 (* Dingo (base 9c3aae104):                                                 *)
 (*   [D1] ledger/state.go submitBlockApplyDBTxn 729-767: under             *)
 (*        transactionEventMutex, check the in-memory tip and the block,    *)
@@ -108,7 +134,8 @@
 (*                       refused before stepped)                           *)
 (*   PeerStartM, PeerGrantB, RecovStartM, RecovGrantB, ApplyHealGrantB/W   *)
 (*                       the rollbacks' waits for their turns              *)
-(*   RecovLockM with RecovIns   reconcile takes blockInsertMutex too       *)
+(*   RecovGather, RecovInsLock, RecovLockM   reconcile takes gather, then   *)
+(*                       blockInsertMutex, then asks for the write turn    *)
 (*                       (state.go 12713, new since ad15becff)             *)
 (* The shell's own lock is not modelled: each input is one atomic action.  *)
 (*                                                                         *)
@@ -189,7 +216,7 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "InsInsideWriter", "PinTakesIns",
                       "LeaveBeforeSteps", "GrantWhileHeld",
                       "GrantDuringCommit", "Barge", "UndoOutsideTurn",
-                      "StepsUnacked", "RecovIns", "NoBoundary",
+                      "StepsUnacked", "NoBoundary",
                       "PinIgnoresWriters", "HealRecheck",
                       "Rollover", "Seal", "MultiBlock",
                       "RolloverNoBoundary", "RolloverUngated",
@@ -198,7 +225,10 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "Broadcast", "WakeTakeLate", "WakeBeforeGrant",
                       "WakeDropped",
                       "ParentRule", "KindMatch", "StaleParent",
-                      "LeaveWithChild"}
+                      "LeaveWithChild",
+                      "AbandonLate", "IntentUser", "IntentNoBoundary",
+                      "GatherUnderWrite", "RecovApplied",
+                      "SubmitIgnoresClose"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -221,11 +251,18 @@ ASSUME Mut \cap {"ParentRule", "KindMatch", "StaleParent", "LeaveWithChild"}
           # {} => (Plan = "machine" /\ Mode = "target")
 ASSUME Mut \cap {"KindMatch", "StaleParent", "LeaveWithChild"} # {}
           => "ParentRule" \in Mut
+\* The turn-level features added with the e3846ec09 re-pin exist in the
+\* machine plan only: the abandon mutation, the Intent boundary user, the
+\* gather-order mutation, the recovery kinds and the close-race mutation.
+ASSUME Mut \cap {"AbandonLate", "IntentUser", "IntentNoBoundary",
+                 "GatherUnderWrite", "RecovApplied", "SubmitIgnoresClose"}
+          # {} => (Plan = "machine" /\ Mode = "target")
+ASSUME "IntentNoBoundary" \in Mut => "IntentUser" \in Mut
 ASSUME ~("KindMatch" \in Mut /\ "StaleParent" \in Mut)
 
 \* In English: "The goroutines with a fixed name."
 \* Literally: "Named is the set of these six strings."
-Named == {"apply", "peer", "recov", "ext", "sub", "closer", "hdr"}
+Named == {"apply", "peer", "recov", "ext", "sub", "closer", "hdr", "intent"}
 
 \* In English: "Every goroutine of the model."
 \* Literally: "Procs is the union of Named, Submitters, Workers, Readers."
@@ -282,7 +319,8 @@ VARIABLES
     sj,        \* submitter -> jobs it has finished
     rres,      \* reader -> the tip it last read
     rcg,       \* reader -> consensus generation it loaded
-    closed,    \* the pool is shut down
+    closed,    \* the pool: "open", "shut" (Shutdown ran) or "refused" (a submit
+               \* after Shutdown was refused: the run ended by shutdown)
     okDurable, \* every publish so far named the durable tip
     okMono,    \* no publish lowered the block number except a rollback
     okChunk,   \* every chunk publish named a committed block
@@ -434,6 +472,15 @@ RoFlight == {"a_rg", "a_begin", "a_lockW", "a_check", "a_prepub", "a_submit",
 \* exactly from the closer's sealing step on."
 \* Literally: "the closer is at c_held, c_sealed, c_wait or done."
 Sealed == pc["closer"] \in {"c_held", "c_sealed", "c_wait", "done"}
+
+\* In English: "The pool refuses a submit: the machine plan, the pool has been
+\* shut down, and the pool is the real one (not the SubmitIgnoresClose
+\* mutation, a pool that queues an operation nobody will run).
+\* DatabaseWorkerPool.Submit answers an operation submitted after Shutdown with
+\* an error result (state.go 330-340) and the caller returns that error."
+\* Literally: "Machine, closed is not "open", and SubmitIgnoresClose is not a
+\*   mutation."
+PoolRefuses == Machine /\ closed # "open" /\ "SubmitIgnoresClose" \notin Mut
 
 \* In English: "The boundary turn, which was rollbackMutex: who holds it. The
 \* machine keeps the holder in the same map as the locks, so the owner plan
@@ -614,16 +661,28 @@ BKind(p) ==
     CASE p = "peer" -> IF PeerKind = "peer" THEN (IF ForkOn THEN "ForkSwitch"
                                                   ELSE "PeerRewind")
                                             ELSE "RecoveryRewind"
-      [] p = "recov" -> "RecoveryRewind"
+      [] p = "recov" -> IF "RecovApplied" \in Mut THEN "RecoveryRewind"
+                                                  ELSE "Reconcile"
       [] p = "apply" -> IF ro = "live" THEN "Rollover" ELSE "IteratorRollback"
       [] p = "closer" -> "Close"
+      [] p = "intent" -> "Intent"
       [] OTHER -> "Chunk"
 
-\* In English: "The kind of the write request p makes as a rollback: the
-\* applied-state rollback writes as AppliedRollback (rollbackAppliedStateWithUndo,
-\* block_event.go 993-1027), the others as their own boundary kind."
-\* Literally: "AppliedRollback for recov, else BKind(p)."
-WKind(p) == IF p = "recov" THEN "AppliedRollback" ELSE BKind(p)
+\* In English: "The kind of the write request p makes as a rollback (e3846ec09):
+\* the chain-sync rewind writes as PeerRewind inside a ForkSwitch or PeerRewind
+\* boundary (state.go 5626 startWriteIn(PeerRewind)); the recovery rewind as
+\* RecoveryRewind (replay_recovery.go 1198, 1380); reconciliation as Reconcile
+\* (state.go 12554, 12710); the applied-state rollback of the recovery path as
+\* AppliedRollback inside a RecoveryRewind boundary (block_event.go 997), which
+\* is the shape the RecovApplied mutation gives recov; the iterator rollback as
+\* IteratorRollback (state.go 5849)."
+\* Literally: "PeerRewind for peer under PeerKind peer; AppliedRollback for recov
+\*   under RecovApplied; else BKind(p) except that the boundary kind
+\*   ForkSwitch is not a write kind."
+WKind(p) ==
+    CASE p = "peer" /\ PeerKind = "peer" -> "PeerRewind"
+      [] p = "recov" /\ "RecovApplied" \in Mut -> "AppliedRollback"
+      [] OTHER -> BKind(p)
 
 \* In English: "The check made when p asks for the write turn as a rollback.
 \* The rule: the boundary held now is the one p names (its own, by identity).
@@ -716,6 +775,9 @@ NeedTurns(p) ==
       [] p = "apply" /\ pc[p] = "a_hw" -> {"w"}
       [] p = "peer" /\ pc[p] = "p_bq" /\ "NoBoundary" \notin Mut -> {"b"}
       [] p = "peer" /\ pc[p] = "p_lockW" /\ "UndoOutsideTurn" \notin Mut -> {"w"}
+      [] p = "peer" /\ pc[p] = "p_iq" -> {"w"}
+      [] p = "intent" /\ pc[p] = "i_bq" -> {"b"}
+      [] p = "intent" /\ pc[p] = "i_wq" -> {"w"}
       [] p = "recov" /\ pc[p] = "q_bq" -> {"b"}
       [] p = "recov" /\ pc[p] = "q_lock" -> {"w"}
       [] OTHER -> {}
@@ -726,20 +788,16 @@ NeedTurns(p) ==
 \* ticket (request and grant in one step, the design's Request input on a free
 \* turn); the ticket is still taken whenever the grant has to wait."
 \* Literally: "for each level p needs: no ticket of that level, and its lock is
-\*   free (the write turn also when held, under GrantWhileHeld); plus the
-\*   extra guard of the grant step: gather free at a_hw, a non-empty chain at
-\*   p_bq, a non-empty durable ledger at q_bq, gather (and ins under RecovIns)
-\*   free at q_lock."
+\*   free (the write turn also when held, under GrantWhileHeld); plus, under
+\*   AbandonLate only, the earlier model's guard of the grant step: a
+\*   non-empty chain at p_bq, a non-empty durable ledger at q_bq."
 GrantReady(p) ==
     /\ \A lv \in NeedTurns(p) :
           /\ NoTicketAt(lv)
           /\ \/ Free(IF lv = "b" THEN "rbm" ELSE "tem")
              \/ /\ lv = "w" /\ "GrantWhileHeld" \in Mut
-    /\ CASE p = "apply" /\ pc[p] = "a_hw" -> Free("gather")
-         [] p = "peer" /\ pc[p] = "p_bq" -> Len(chain) >= 1
-         [] p = "recov" /\ pc[p] = "q_bq" -> Len(dur) >= 1
-         [] p = "recov" /\ pc[p] = "q_lock" ->
-               Free("gather") /\ ("RecovIns" \notin Mut \/ Free("ins"))
+    /\ CASE p = "peer" /\ pc[p] = "p_bq" /\ "AbandonLate" \in Mut -> Len(chain) >= 1
+         [] p = "recov" /\ pc[p] = "q_bq" /\ "AbandonLate" \in Mut -> Len(dur) >= 1
          [] OTHER -> TRUE
 
 \* In English: "The peer's boundary Request is refused: it is a fork switch
@@ -794,7 +852,7 @@ ReplayBusy == PeerKind = "replay" /\ pc["peer"] \notin {"p_idle", "done"}
 
 \* In English: "Where the rollback goes once its preflight accepted it."
 \* Literally: "p_intent if IntentPending, else p_undo."
-AfterChk == IF IntentPending THEN "p_intent" ELSE "p_undo"
+AfterChk == IF IntentPending /\ ~Machine THEN "p_intent" ELSE "p_undo"
 
 \* In English: "Where the rollback goes once it holds its locks: to the fork
 \* switch's sealed check (Seal feature), else to finish a pending rollback
@@ -808,6 +866,30 @@ AfterLocks == IF ForkOn THEN "p_sealchk" ELSE AfterChk
 \* the InsInsideWriter mutation."
 \* Literally: "p_lockW under InsInsideWriter, else p_lockF."
 FirstLock == IF "InsInsideWriter" \in Mut THEN "p_lockW" ELSE "p_lockF"
+
+\* In English: "Where the peer goes once it holds the gather lock (a chain-sync
+\* rollback) or its boundary (a recovery rewind): in the machine plan to settle
+\* a pending rollback intent first, as a write turn of kind Intent
+\* (settlePriorRollbackIntent, rollback_intent.go 488-492, called at state.go
+\* 5599 and replay_recovery.go 1119, 1134), and then to its first lock; in the
+\* other plans straight to its first lock (they settle the intent later, at
+\* AfterChk)."
+\* Literally: "p_iq if the machine is on and IntentPending, else FirstLock."
+AfterGather == IF Machine /\ IntentPending THEN "p_iq" ELSE FirstLock
+
+\* In English: "Where the peer goes once the boundary turn is its own and it
+\* has picked a rollback point: a chain-sync rollback takes the gather lock; a
+\* recovery rewind goes on to settle its intent or to its first lock."
+\* Literally: "p_gather for PeerKind peer, else AfterGather."
+AfterPick == IF PeerKind = "peer" THEN "p_gather" ELSE AfterGather
+
+\* In English: "Machine plan (e3846ec09): the durable transition's Begin comes
+\* after the chain truncation, in the ledger half (state.go 4889
+\* beginTxValidationTransition, after the fence bump at 4833), not before the
+\* peer's locks. A recovery or reconciliation takes it inside its write turn
+\* (rollbackWithBlocksRetainingIntent runs inside the write turn)."
+\* Literally: "Machine."
+BeginLate == Machine
 
 -----------------------------------------------------------------------------
 (* Publication [D3], tip.Store.Publish in the target *)
@@ -976,6 +1058,7 @@ Init ==
                  [] p = "ext"    -> "x_idle"
                  [] p = "sub"    -> "u_idle"
                  [] p = "closer" -> "c_idle"
+                 [] p = "intent" -> IF "IntentUser" \in Mut THEN "i_idle" ELSE "done"
                  [] p = "hdr"    -> IF Pin THEN "h_idle" ELSE "done"
                  [] p \in Submitters -> "s_idle"
                  [] p \in Workers    -> "w_idle"
@@ -1012,7 +1095,7 @@ Init ==
     /\ sj = [s \in Submitters |-> 0]
     /\ rres = [r \in Readers |-> <<>>]
     /\ rcg = [r \in Readers |-> 0]
-    /\ closed = FALSE
+    /\ closed = "open"
     /\ okDurable = TRUE
     /\ okMono = TRUE
     /\ okChunk = TRUE
@@ -1055,32 +1138,32 @@ Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 \* Literally: "Boundary for b, Write for w."
 LvName(lv) == IF lv = "b" THEN "Boundary" ELSE "Write"
 
-\* In English: "The kind of operation process p's turn request is for (the
-\* turns.Kind constants): the apply goroutine runs chunks, the rollover and
-\* the iterator rollback; peer is the chain-sync or recovery rewind; recov is
-\* the reconciliation; closer is Close."
-\* Literally: "a name chosen by p and its step."
-KindOf(p) ==
-    CASE p = "apply" /\ pc[p] \in {"a_hq", "a_hw"} -> "IteratorRollback"
-      [] p = "apply" /\ (pc[p] = "a_rq" \/ ro = "live") -> "Rollover"
-      [] p = "apply" -> "Chunk"
-      [] p = "closer" -> "Close"
-      [] p = "peer" -> IF PeerKind = "peer" THEN "PeerRewind"
-                                             ELSE "RecoveryRewind"
-      [] p = "recov" -> "Reconcile"
-      [] OTHER -> "Chunk"
+\* In English: "The kind (turns.Kind) of a request that is neither a rollback's
+\* nor an Intent step's: the apply goroutine's chunk, which a rollover also
+\* writes as (tip_commit.go 45 startWrite(Chunk) inside the Rollover
+\* boundary), and Close's boundary request. The rollover's and the iterator
+\* rollback's boundary kinds are BKind's."
+\* Literally: "Close for the closer, else Chunk."
+KindOf(p) == IF p = "closer" THEN "Close" ELSE "Chunk"
 
 \* In English: "The kind (turns.Kind) p passes when it requests the turn at
-\* level lv. The rewinds name their own kinds, as BKind and WKind do (the peer
-\* rewind is a ForkSwitch when the ledger can seal; the applied-state rollback
-\* is RecoveryRewind at the boundary and AppliedRollback at the write turn);
-\* every other request is KindOf."
-\* Literally: "for peer and recov, BKind at the boundary and WKind at the write
-\*   turn; for the others, KindOf."
+\* level lv, the kind e3846ec09 passes at that call: the rewinds name their
+\* own kinds (BKind at the boundary, WKind at the write turn: a ForkSwitch
+\* boundary holds a PeerRewind write), the peer's Intent settle is a plain
+\* Intent write (rollback_intent.go 492), the Intent boundary user passes
+\* Intent at both levels, a rollover's write is a Chunk, and the iterator
+\* rollback is IteratorRollback at both levels."
+\* Literally: "Intent for the intent user and for the peer at p_iq; BKind at the
+\*   boundary and WKind at the write turn for peer, recov and the iterator
+\*   rollback; the apply goroutine's boundary request at a_rq is Rollover;
+\*   every other request is KindOf."
 ReqKind(p, lv) ==
-    IF p \in {"peer", "recov"}
-    THEN IF lv = "b" THEN BKind(p) ELSE WKind(p)
-    ELSE KindOf(p)
+    CASE p = "intent" -> "Intent"
+      [] p = "peer" /\ pc[p] = "p_iq" -> "Intent"
+      [] p \in {"peer", "recov"} -> IF lv = "b" THEN BKind(p) ELSE WKind(p)
+      [] p = "apply" /\ lv = "b" -> BKind(p)
+      [] p = "apply" /\ pc[p] = "a_hw" -> "IteratorRollback"
+      [] OTHER -> KindOf(p)
 
 \* In English: "The act of p's request for the turn at level lv: the Request
 \* input. A rollback's write request under the parent rule also names the
@@ -1429,6 +1512,7 @@ ApplyPrePub ==
 \*   cand on snap; apply goes to a_wait."
 ApplySubmit ==
     /\ pc["apply"] = "a_submit"
+    /\ ~PoolRefuses
     /\ queue' = Append(queue, [kind |-> "chunk", own |-> "apply",
                                blk |-> cand, base |-> snap, fence |-> FALSE])
     /\ Goto("apply", "a_wait")
@@ -1550,14 +1634,14 @@ ApplyHealGrantB ==
     /\ UNCHANGED <<cur, batch, snap, cand, res>> /\ UNCHANGED ApplyVars
 
 \* In English: "Machine plan: then the write turn (its ticket is the oldest of
-\* its level and the turn is free) with the gather lock free; the rollback
-\* starts."
-\* Literally: "apply is at a_hw and gather is free; TakeT gives apply the write
-\*   turn; apply goes to a_heal."
+\* its level and the turn is free); the rollback starts. The earlier model also
+\* required the gather lock to be free; it always is while apply holds the
+\* boundary, because every holder of gather holds the boundary too."
+\* Literally: "apply is at a_hw; TakeT gives apply the write turn; apply goes
+\*   to a_heal."
 ApplyHealGrantW ==
     /\ Machine
     /\ pc["apply"] = "a_hw"
-    /\ Free("gather")
     /\ TakeT("apply", "tem", {})
     /\ Goto("apply", "a_heal")
     /\ UNCHANGED <<cur, batch, snap, cand, res>> /\ UNCHANGED ApplyVars
@@ -1684,6 +1768,29 @@ ApplyDone ==
     /\ UNCHANGED <<cur, owner, batch, snap, cand, res>> /\ UNCHANGED ApplyVars
     /\ UNCHANGED turn
 
+\* In English: "The pool refused the chunk's submit: the chunk fails with the
+\* pool's error, the write turn and the boundary (a rollover's) are left by the
+\* deferred endWrite and the boundary's End, and the block-apply goroutine ends
+\* with the batch dropped (Close is shutting the ledger down). Nothing repairs
+\* the ledger after this, so closed becomes "refused", which exempts the
+\* convergence properties: they describe a run that ends by itself, not one
+\* that Close cut short."
+\* Literally: "apply is at a_submit and PoolRefuses; closed next is refused; it
+\*   releases what it holds, empties its batch and goes to done."
+ApplyRefused ==
+    /\ pc["apply"] = "a_submit"
+    /\ PoolRefuses
+    /\ closed' = "refused"
+    /\ ReleaseT(Holds("apply"))
+    /\ batch' = <<>>
+    /\ Goto("apply", "done")
+    /\ UNCHANGED <<cur, snap, cand, res>>
+    /\ UNCHANGED <<chain, nextId, dur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, rbP, rbTip, undoQ, sj, rres, rcg,
+                   okDurable, okMono, okChunk, okPost, okPostCom, okSets,
+                   okExcl>>
+
 \* In English: "Any step of the apply goroutine."
 \* Literally: "the disjunction of its actions."
 Apply == ~ReplayBusy /\
@@ -1706,6 +1813,7 @@ Apply == ~ReplayBusy /\
      \/ ApplyHealGrantB /\ act' = TurnAct("apply", Sh("ApplyHealGrantB", "apply"))
      \/ ApplyHealGrantW /\ act' = TurnAct("apply", Sh("ApplyHealGrantW", "apply"))
      \/ ApplyHealSkip /\ act' = TurnAct("apply", Sh("ApplyHealSkip", "apply"))
+     \/ ApplyRefused /\ act' = TurnAct("apply", Sh("ApplyRefused", "apply"))
      \/ ApplyStep /\ act' = TurnAct("apply", [perform |-> "PostCommitStep", by |-> "apply", n |-> mi["apply"] + 1])
      \/ TurnReq("apply") /\ act' = TurnAct("apply", Sh("TurnReq", "apply"))
      \/ ApplyLeave /\ act' = TurnAct("apply", Sh("ApplyLeave", "apply"))
@@ -1756,13 +1864,15 @@ PeerStart ==
 \* In English: "Machine plan: the peer rollback decides to run. A chain-sync
 \* rollback is reached with chainsyncMutex held, so it takes intake now; a
 \* recovery rewind needs the apply goroutine idle. It then waits for the
-\* boundary turn. Or no rollback happens."
-\* Literally: "peer is idle; the chain is not empty; intake becomes peer's (or
-\*   apply is idle); peer goes to p_bq; or peer goes to done."
+\* boundary turn. Or no rollback happens. The caller reads nothing of the chain
+\* here: whether there is anything to roll back is found out after the grant
+\* (PeerPick); AbandonLate restores the guard of the earlier model."
+\* Literally: "peer is idle; intake becomes peer's (or apply is idle); peer
+\*   goes to p_bq; or peer goes to done."
 PeerStartM ==
     /\ Machine
     /\ pc["peer"] = "p_idle"
-    /\ \/ /\ Len(chain) >= 1
+    /\ \/ /\ "AbandonLate" \in Mut => Len(chain) >= 1
           /\ IF PeerKind = "peer"
              THEN /\ Free("intake")
                   /\ owner' = [owner EXCEPT !["intake"] = "peer"]
@@ -1775,29 +1885,54 @@ PeerStartM ==
     /\ UNCHANGED PeerVars
 
 \* In English: "Machine plan: the peer rollback is granted the boundary turn
-\* (its ticket is the oldest of that level and the turn is free) and picks a
-\* rollback point below the chain tip."
-\* Literally: "peer is at p_bq and the chain is not empty; some p below its
-\*   length becomes rbP of peer; TakeT gives peer the boundary turn; peer goes
-\*   to p_begin."
+\* (its ticket is the oldest of that level and the turn is free). The grant
+\* looks at nothing: StartTurn returns when the machine has granted (shell.go
+\* start), whatever the chain holds. AbandonLate restores the earlier model's
+\* guard on the grant, which read the chain the waiter does not hold."
+\* Literally: "peer is at p_bq (and, under AbandonLate, the chain is not
+\*   empty); TakeT gives peer the boundary turn; peer goes to p_pick."
 PeerGrantB ==
     /\ Machine
     /\ pc["peer"] = "p_bq"
-    /\ Len(chain) >= 1
-    /\ \E p \in 0..(Len(chain) - 1) : rbP' = [rbP EXCEPT !["peer"] = p]
+    /\ "AbandonLate" \in Mut => Len(chain) >= 1
     /\ IF "NoBoundary" \in Mut
        THEN UNCHANGED <<owner, turn>>
        ELSE TakeT("peer", "rbm", {})
-    /\ Goto("peer", "p_begin")
+    /\ Goto("peer", "p_pick")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ, okExcl>>
+    /\ UNCHANGED PeerVars
+
+\* In English: "Machine plan: holding the boundary, the peer looks at the chain
+\* (resolveRollbackTarget under the boundary: rollbacks truncate the chain only
+\* inside it) and either picks a rollback point below its tip, or finds nothing
+\* to roll back and leaves the boundary and intake (the caller returns an
+\* error). Granted and then empty is a state Go has: the chain can be empty
+\* when the turn is granted."
+\* Literally: "peer is at p_pick; if the chain is not empty, some p below its
+\*   length becomes rbP of peer and peer goes to AfterPick; otherwise peer
+\*   releases everything it holds and goes to done."
+PeerPick ==
+    /\ Machine
+    /\ pc["peer"] = "p_pick"
+    /\ IF Len(chain) >= 1
+       THEN /\ \E p \in 0..(Len(chain) - 1) : rbP' = [rbP EXCEPT !["peer"] = p]
+            /\ Goto("peer", AfterPick)
+            /\ UNCHANGED <<owner, turn>>
+       ELSE /\ ReleaseT(Holds("peer"))
+            /\ Goto("peer", "done")
+            /\ UNCHANGED rbP
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbTip, undoQ, okExcl>>
     /\ UNCHANGED PeerVars
 
-\* In English: "Machine plan: the chain was rewound to nothing while the peer
-\* waited, so its rollback has no target: it abandons its ticket and ends."
+\* In English: "AbandonLate (the earlier model; Go never does this): the chain
+\* was rewound to nothing while the peer waited, so its rollback has no target:
+\* it abandons its ticket and ends. Production abandons nothing: every turn
+\* request uses context.WithoutCancel (tip_turns.go 110, 132, 154, 171) and the
+\* machine refuses an Abandon of a ticket that was granted (ErrNotQueued)."
 \* Literally: "peer is at p_bq and the chain is empty; the ticket (if any) is
 \*   dropped; peer releases intake and goes to done."
 PeerAbandon ==
-    /\ Machine
+    /\ Machine /\ "AbandonLate" \in Mut
     /\ pc["peer"] = "p_bq"
     /\ chain = <<>>
     /\ waitq' = IF Queued("peer", "b") THEN Remove(waitq, "peer", "b")
@@ -1825,13 +1960,18 @@ PeerRefuseReq ==
     /\ UNCHANGED PeerVars
 
 \* In English: "Begin the durable transition (the generation fence's write
-\* side, taken and dropped: it waits for a header pin to be released)."
-\* Literally: "peer is at p_begin and no pin is held; a chain-sync rollback
-\*   goes to p_gather, a recovery to its first lock."
+\* side, taken and dropped: it waits for a header pin to be released). In the
+\* machine plan this is the ledger half's Begin (state.go 4889), reached from
+\* p_read with the boundary, intake and gather held and ins and the write turn
+\* given back; in the other plans it comes first, as at ad15becff."
+\* Literally: "peer is at p_begin and no pin is held; in the machine plan it
+\*   goes to p_sub, else a chain-sync rollback goes to p_gather and a recovery
+\*   to its first lock."
 PeerBegin ==
     /\ pc["peer"] = "p_begin"
     /\ Free("pin")
-    /\ Goto("peer", IF PeerKind = "peer" THEN "p_gather" ELSE FirstLock)
+    /\ Goto("peer", IF BeginLate THEN "p_sub"
+                    ELSE IF PeerKind = "peer" THEN "p_gather" ELSE FirstLock)
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl, owner>>
     /\ UNCHANGED PeerVars
@@ -1839,12 +1979,11 @@ PeerBegin ==
 
 \* In English: "Take blockPipelineGatherMutex's write side for the rest of
 \* the rollback (a chain-sync rollback only)."
-\* Literally: "peer is at p_gather and takes gather; it goes to its first
-\*   lock."
+\* Literally: "peer is at p_gather and takes gather; it goes to AfterGather."
 PeerGather ==
     /\ pc["peer"] = "p_gather"
     /\ Take("peer", "gather")
-    /\ Goto("peer", FirstLock)
+    /\ Goto("peer", AfterGather)
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl>>
     /\ UNCHANGED PeerVars
@@ -1906,11 +2045,37 @@ PeerSealCheck ==
 PeerIntent ==
     /\ pc["peer"] = "p_intent"
     /\ Free("ls") /\ rlocks = {} /\ Free("pin")
-    /\ Goto("peer", "p_undo")
+    /\ Goto("peer", IF Machine THEN "p_il" ELSE "p_undo")
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl, owner>>
     /\ UNCHANGED PeerVars
     /\ UNCHANGED turn
+
+\* In English: "Machine plan: the peer's settle of a prior intent asks for the
+\* write turn as an Intent request, naming no boundary (startWrite, not
+\* startWriteIn): it is granted in request order behind a chunk that holds the
+\* turn (rollback_intent.go 492)."
+\* Literally: "peer is at p_iq; TakeT gives peer the write turn; peer goes to
+\*   p_intent."
+PeerIntentGrant ==
+    /\ Machine
+    /\ pc["peer"] = "p_iq"
+    /\ TakeT("peer", "tem", {})
+    /\ Goto("peer", "p_intent")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ, okExcl>>
+    /\ UNCHANGED PeerVars
+
+\* In English: "Machine plan: the settle returns and its write turn is left
+\* (endWrite), the boundary kept; the peer goes on to take blockInsertMutex."
+\* Literally: "peer is at p_il; it releases the write turn and goes to
+\*   FirstLock."
+PeerIntentLeave ==
+    /\ Machine
+    /\ pc["peer"] = "p_il"
+    /\ ReleaseT({"tem"} \cap Holds("peer"))
+    /\ Goto("peer", FirstLock)
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ, okExcl>>
+    /\ UNCHANGED PeerVars
 
 \* In English: "Emit each undo event on the ordered lane (blocking while it
 \* is full), then truncate the chain and release both mutexes."
@@ -1943,13 +2108,14 @@ PeerUndo ==
 \* otherwise take rewardPrecomputeWriteMu briefly to bump the fences."
 \* Literally: "peer is at p_read; if cur is rbTip, release every lock and
 \*   go to done; otherwise fence is free and peer goes to p_lockW2 in the
-\*   target (not in the fix), else p_sub."
+\*   target (not in the fix), to p_begin in the machine plan, else p_sub."
 PeerRead ==
     /\ pc["peer"] = "p_read"
     /\ IF cur = rbTip
        THEN /\ ReleaseT(Holds("peer")) /\ Goto("peer", "done")
        ELSE /\ Free("fence")
-            /\ Goto("peer", IF Single /\ ~Fix THEN "p_lockW2" ELSE "p_sub")
+            /\ Goto("peer", IF Single /\ ~Fix THEN "p_lockW2"
+                         ELSE IF BeginLate THEN "p_begin" ELSE "p_sub")
             /\ UNCHANGED <<owner, turn>>
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, rbTip, undoQ,
                    okExcl>>
@@ -1971,6 +2137,7 @@ PeerLockW2 ==
 \*   rbP; peer goes to p_wait."
 PeerSub ==
     /\ pc["peer"] = "p_sub"
+    /\ ~PoolRefuses
     /\ queue' = Append(queue, [kind |-> "trunc", own |-> "peer",
                                tgt |-> rbP["peer"], fence |-> FALSE])
     /\ Goto("peer", "p_wait")
@@ -2044,6 +2211,25 @@ PeerPub2 ==
                    closed, okDurable, okMono, okChunk, okPost, okPostCom,
                    okSets, okExcl>>
 
+\* In English: "The pool refused the peer's truncation job after its chain
+\* truncation: the ledger half returns an error with the chain rewound and the
+\* ledger not (reportFailedLedgerRollbackAfterTruncation, state.go 5700-5720),
+\* which is fatal for the process. The peer leaves its turns and locks and ends;
+\* closed becomes "refused", which exempts the convergence properties."
+\* Literally: "peer is at p_sub and PoolRefuses; closed next is fatal; peer
+\*   releases everything it holds and goes to done."
+PeerRefused ==
+    /\ pc["peer"] = "p_sub"
+    /\ PoolRefuses
+    /\ closed' = "refused"
+    /\ ReleaseT(Holds("peer"))
+    /\ Goto("peer", "done")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, okDurable, okMono, okChunk, okPost, okPostCom,
+                   okSets, okExcl>>
+
 \* In English: "Any step of the peer rollback."
 \* Literally: "the disjunction of its actions."
 Peer ==
@@ -2063,6 +2249,10 @@ Peer ==
     \/ PeerStartM /\ act' = TurnAct("peer", Sh("PeerStartM", "peer"))
     \/ PeerGrantB /\ act' = TurnAct("peer", Sh("PeerGrantB", "peer"))
     \/ PeerAbandon /\ act' = TurnAct("peer", Sh("PeerAbandon", "peer"))
+    \/ PeerPick /\ act' = TurnAct("peer", Sh("PeerPick", "peer"))
+    \/ PeerRefused /\ act' = TurnAct("peer", Sh("PeerRefused", "peer"))
+    \/ PeerIntentGrant /\ act' = TurnAct("peer", Sh("PeerIntentGrant", "peer"))
+    \/ PeerIntentLeave /\ act' = TurnAct("peer", Sh("PeerIntentLeave", "peer"))
     \/ PeerRefuseReq
        /\ act' = [input |-> [op |-> "Request", by |-> "peer",
                             level |-> "Boundary", kind |-> "ForkSwitch",
@@ -2098,40 +2288,63 @@ RecovStart ==
     /\ UNCHANGED turn
     /\ UNCHANGED RecovVars
 
-\* In English: "Machine plan: reconciliation decides to run (the durable
-\* ledger is not empty) and waits for the boundary turn, or does not run."
-\* Literally: "recov is idle; dur is not empty and recov goes to q_bq, or recov
-\*   goes to done."
+\* In English: "Machine plan: reconciliation decides to run and waits for the
+\* boundary turn, or does not run. Whether the ledger holds anything to roll
+\* back is found out after the grant (RecovPick); AbandonLate restores the
+\* earlier model's guard on the durable ledger."
+\* Literally: "recov is idle; recov goes to q_bq, or recov goes to done."
 RecovStartM ==
     /\ Machine
     /\ pc["recov"] = "q_idle"
-    /\ \/ /\ Len(dur) >= 1 /\ Goto("recov", "q_bq")
+    /\ \/ /\ ("AbandonLate" \in Mut => Len(dur) >= 1) /\ Goto("recov", "q_bq")
        \/ /\ Goto("recov", "done")
     /\ UNCHANGED <<chain, cur, owner, queue, res, lane, evHist, rbP, undoQ,
                    okExcl, turn>>
     /\ UNCHANGED RecovVars
 
-\* In English: "Machine plan: reconciliation is granted the boundary turn and
-\* picks an ancestor below the durable tip."
-\* Literally: "recov is at q_bq and dur is not empty; some p below its length
-\*   becomes rbP of recov; TakeT gives recov the boundary turn; recov goes to
-\*   q_begin."
+\* In English: "Machine plan: reconciliation is granted the boundary turn. The
+\* grant reads nothing (AbandonLate restores the earlier guard on the durable
+\* ledger, state the waiter does not hold)."
+\* Literally: "recov is at q_bq (and, under AbandonLate, dur is not empty);
+\*   TakeT gives recov the boundary turn; recov goes to q_pick."
 RecovGrantB ==
     /\ Machine
     /\ pc["recov"] = "q_bq"
-    /\ Len(dur) >= 1
-    /\ \E p \in 0..(Len(dur) - 1) : rbP' = [rbP EXCEPT !["recov"] = p]
+    /\ "AbandonLate" \in Mut => Len(dur) >= 1
     /\ TakeT("recov", "rbm", {})
-    /\ Goto("recov", "q_begin")
+    /\ Goto("recov", "q_pick")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, undoQ, okExcl>>
+    /\ UNCHANGED RecovVars
+
+\* In English: "Machine plan: holding the boundary, reconciliation compares the
+\* chain tip with the ledger tip (reconcilePrimaryChainTipWithLedgerTipLocked,
+\* state.go 12476-12480) and either picks an ancestor below the durable tip, or
+\* finds nothing to reconcile and leaves the boundary."
+\* Literally: "recov is at q_pick; if the durable ledger is not empty, some p
+\*   below its length becomes rbP of recov and recov goes to q_gather (to
+\*   q_lock under GatherUnderWrite);
+\*   otherwise recov releases the boundary and goes to done."
+RecovPick ==
+    /\ Machine
+    /\ pc["recov"] = "q_pick"
+    /\ IF Len(dur) >= 1
+       THEN /\ \E p \in 0..(Len(dur) - 1) : rbP' = [rbP EXCEPT !["recov"] = p]
+            /\ Goto("recov", IF "GatherUnderWrite" \in Mut THEN "q_lock"
+                                                           ELSE "q_gather")
+            /\ UNCHANGED <<owner, turn>>
+       ELSE /\ ReleaseT(Holds("recov"))
+            /\ Goto("recov", "done")
+            /\ UNCHANGED rbP
     /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, undoQ, okExcl>>
     /\ UNCHANGED RecovVars
 
-\* In English: "Machine plan: the durable ledger was emptied while
-\* reconciliation waited: it abandons its ticket and ends."
+\* In English: "AbandonLate (the earlier model; Go never does this): the durable
+\* ledger was emptied while reconciliation waited: it abandons its ticket and
+\* ends. See PeerAbandon."
 \* Literally: "recov is at q_bq and dur is empty; the ticket (if any) is
 \*   dropped; recov goes to done."
 RecovAbandon ==
-    /\ Machine
+    /\ Machine /\ "AbandonLate" \in Mut
     /\ pc["recov"] = "q_bq"
     /\ dur = <<>>
     /\ waitq' = IF Queued("recov", "b") THEN Remove(waitq, "recov", "b")
@@ -2141,13 +2354,43 @@ RecovAbandon ==
                    okExcl, stage, mi, ms>>
     /\ UNCHANGED RecovVars
 
-\* In English: "Begin the durable transition: wait for a header pin."
-\* Literally: "recov is at q_begin and no pin is held; recov goes to
-\*   q_lock."
+\* In English: "Machine plan: reconciliation takes blockPipelineGatherMutex's
+\* write side (state.go 12684; the heal branch's 12546), then the chain insert
+\* mutex (12700), and only then asks for the write turn (12710): Go's order,
+\* where the earlier model took the turn, gather and ins in one step. Under
+\* GatherUnderWrite the gather lock is taken after the write turn."
+\* Literally: "recov is at q_gather and takes gather; it goes to q_ins."
+RecovGather ==
+    /\ Machine
+    /\ pc["recov"] = "q_gather"
+    /\ Take("recov", "gather")
+    /\ Goto("recov", "q_ins")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, undoQ, okExcl>>
+    /\ UNCHANGED RecovVars
+    /\ UNCHANGED turn
+
+\* In English: "Machine plan: reconciliation takes blockInsertMutex."
+\* Literally: "recov is at q_ins and takes ins; it goes to q_lock, or to q_view
+\*   under GatherUnderWrite."
+RecovInsLock ==
+    /\ Machine
+    /\ pc["recov"] = "q_ins"
+    /\ Take("recov", "ins")
+    /\ Goto("recov", IF "GatherUnderWrite" \in Mut THEN "q_view" ELSE "q_lock")
+    /\ UNCHANGED <<chain, cur, queue, res, lane, evHist, rbP, undoQ, okExcl>>
+    /\ UNCHANGED RecovVars
+    /\ UNCHANGED turn
+
+\* In English: "Begin the durable transition: wait for a header pin. In the
+\* machine plan it follows the fence bump, with the boundary, gather, ins and
+\* the write turn held (state.go 4889 inside the write turn of 12710); in the
+\* other plans it comes first."
+\* Literally: "recov is at q_begin and no pin is held; recov goes to q_sub in
+\*   the machine plan, else to q_lock."
 RecovBegin ==
     /\ pc["recov"] = "q_begin"
     /\ Free("pin")
-    /\ Goto("recov", "q_lock")
+    /\ Goto("recov", IF BeginLate THEN "q_sub" ELSE "q_lock")
     /\ UNCHANGED <<cur, owner, queue, res, lane, evHist, rbP, undoQ, okExcl>>
     /\ UNCHANGED <<chain, RecovVars>>
     /\ UNCHANGED turn
@@ -2165,18 +2408,16 @@ RecovLock ==
     /\ UNCHANGED turn
     /\ UNCHANGED <<chain, RecovVars>>
 
-\* In English: "Machine plan: reconciliation is granted the write turn and
-\* takes the gather lock in the same step (and, under RecovIns, the chain
-\* insert mutex: the common-ancestor branch at 9963ede29 takes it, which the
-\* ad15becff model did not)."
-\* Literally: "recov is at q_lock; TakeT gives recov the write turn and gather
-\*   (and ins); recov goes to q_view."
+\* In English: "Machine plan: reconciliation, holding gather and ins, is
+\* granted the write turn (its ticket was requested at q_lock, behind any
+\* chunk that holds the turn), as startWriteIn(Reconcile) does."
+\* Literally: "recov is at q_lock; TakeT gives recov the write turn; recov goes
+\*   to q_view, or to q_gather under GatherUnderWrite."
 RecovLockM ==
     /\ Machine
     /\ pc["recov"] = "q_lock"
-    /\ TakeT("recov", "tem", IF "RecovIns" \in Mut THEN {"gather", "ins"}
-                                                   ELSE {"gather"})
-    /\ Goto("recov", "q_view")
+    /\ TakeT("recov", "tem", {})
+    /\ Goto("recov", IF "GatherUnderWrite" \in Mut THEN "q_gather" ELSE "q_view")
     /\ UNCHANGED <<cur, queue, res, lane, evHist, rbP, undoQ, okExcl>>
     /\ UNCHANGED <<chain, RecovVars>>
 
@@ -2201,11 +2442,12 @@ RecovView ==
 
 \* In English: "Bump the job fences under rewardPrecomputeWriteMu, with the
 \*   writer mutex held (order: writer, then the job's leaf lock)."
-\* Literally: "recov is at q_fence and fence is free; recov goes to q_sub."
+\* Literally: "recov is at q_fence and fence is free; recov goes to q_begin in
+\*   the machine plan, else to q_sub."
 RecovFence ==
     /\ pc["recov"] = "q_fence"
     /\ Free("fence")
-    /\ Goto("recov", "q_sub")
+    /\ Goto("recov", IF BeginLate THEN "q_begin" ELSE "q_sub")
     /\ UNCHANGED <<cur, owner, queue, res, lane, evHist, rbP, undoQ, okExcl>>
     /\ UNCHANGED <<chain, RecovVars>>
     /\ UNCHANGED turn
@@ -2218,6 +2460,7 @@ RecovFence ==
 \*   its mutex again, which recov already holds."
 RecovSub ==
     /\ pc["recov"] = "q_sub"
+    /\ ~PoolRefuses
     /\ "NoReentry" \in Mut => Free("tem")
     /\ queue' = Append(queue, [kind |-> "trunc", own |-> "recov",
                                tgt |-> rbP["recov"], fence |-> FALSE])
@@ -2315,6 +2558,25 @@ RecovPub2 ==
                    closed, okDurable, okMono, okChunk, okPost, okPostCom,
                    okSets, okExcl>>
 
+\* In English: "The pool refused reconciliation's truncation job: the rollback
+\* returns the error with its intent retained for replay at the next start (the
+\* chain was rewound, the ledger not). Reconciliation leaves its turns and
+\* locks and ends; closed becomes "refused", which exempts the convergence
+\* properties."
+\* Literally: "recov is at q_sub and PoolRefuses; closed next is fatal; recov
+\*   releases everything it holds and goes to done."
+RecovRefused ==
+    /\ pc["recov"] = "q_sub"
+    /\ PoolRefuses
+    /\ closed' = "refused"
+    /\ ReleaseT(Holds("recov"))
+    /\ Goto("recov", "done")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, okDurable, okMono, okChunk, okPost, okPostCom,
+                   okSets, okExcl>>
+
 \* In English: "Any step of the reconciliation rollback."
 \* Literally: "the disjunction of its actions."
 Recov ==
@@ -2331,6 +2593,10 @@ Recov ==
     \/ RecovStartM /\ act' = TurnAct("recov", Sh("RecovStartM", "recov"))
     \/ RecovGrantB /\ act' = TurnAct("recov", Sh("RecovGrantB", "recov"))
     \/ RecovAbandon /\ act' = TurnAct("recov", Sh("RecovAbandon", "recov"))
+    \/ RecovPick /\ act' = TurnAct("recov", Sh("RecovPick", "recov"))
+    \/ RecovRefused /\ act' = TurnAct("recov", Sh("RecovRefused", "recov"))
+    \/ RecovGather /\ act' = TurnAct("recov", Sh("RecovGather", "recov"))
+    \/ RecovInsLock /\ act' = TurnAct("recov", Sh("RecovInsLock", "recov"))
     \/ RecovLockM /\ act' = TurnAct("recov", Sh("RecovLockM", "recov"))
     \/ RecovStep /\ act' = TurnAct("recov", [perform |-> "PostCommitStep", by |-> "recov", n |-> mi["recov"] + 1])
     \/ TurnReq("recov") /\ act' = TurnAct("recov", Sh("TurnReq", "recov"))
@@ -2644,7 +2910,7 @@ WorkResult(w) ==
 \*   to done."
 WorkExit(w) ==
     /\ pc[w] = "w_idle"
-    /\ closed /\ queue = <<>>
+    /\ closed # "open" /\ queue = <<>>
     /\ Goto(w, "done")
     /\ UNCHANGED <<dur, owner, queue, res, out, wjob, wi, wcom, wset, open,
                    lane, evHist, applyLog, setHas, okPost, okPostCom, okSets>>
@@ -2752,6 +3018,94 @@ Hdr ==
     \/ HdrEnd /\ act' = Sh("HdrEnd", "hdr")
 
 -----------------------------------------------------------------------------
+(* The Intent boundary user (rollback_intent.go, e3846ec09) *)
+(* Three callers run a rollback-intent body inside their own boundary turn and
+   write turn, both of kind Intent, and name no rollback's boundary:
+     ReleaseRolledBackBlocks      rollback_intent.go 193-194
+     recoverRollbackIntent        rollback_intent.go 474-475
+     repeatInterruptedTipRevert   rollback_intent.go 654-655
+   The model keeps one process, "intent", that runs once (IntentUser). Its
+   body, recoverRollbackIntentLocked, runs a ledger rollback of its own; only
+   its turns and the lock waits of its publication are modelled (it waits for
+   ls and the fence's write side, as the peer's settle does). What it changes
+   in the chain and the ledger is not modelled: DRIFT D75. *)
+
+\* In English: "The variables the intent user's steps leave alone."
+\* Literally: "every variable except pc, owner and the turn variables."
+IntentVars == <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                okPostCom, okSets, okExcl>>
+
+\* In English: "The intent user starts: it asks for the boundary turn, or under
+\* IntentNoBoundary goes straight to the write turn."
+\* Literally: "intent is at i_idle; it goes to i_bq, or to i_wq under the
+\*   mutation."
+IntentStart ==
+    /\ "IntentUser" \in Mut
+    /\ pc["intent"] = "i_idle"
+    /\ Goto("intent", IF "IntentNoBoundary" \in Mut THEN "i_wq" ELSE "i_bq")
+    /\ UNCHANGED <<owner, turn>> /\ UNCHANGED IntentVars
+
+\* In English: "The intent user is granted the boundary turn
+\* (withRollbackBoundary(Intent))."
+\* Literally: "intent is at i_bq; TakeT gives it the boundary turn; it goes to
+\*   i_wq."
+IntentGrantB ==
+    /\ pc["intent"] = "i_bq"
+    /\ TakeT("intent", "rbm", {})
+    /\ Goto("intent", "i_wq")
+    /\ UNCHANGED IntentVars
+
+\* In English: "Inside the boundary it is granted the write turn
+\* (startWrite(Intent): no parent named, so no ErrNoBoundary)."
+\* Literally: "intent is at i_wq; TakeT gives it the write turn; it goes to
+\*   i_run."
+IntentGrantW ==
+    /\ pc["intent"] = "i_wq"
+    /\ TakeT("intent", "tem", {})
+    /\ Goto("intent", "i_run")
+    /\ UNCHANGED IntentVars
+
+\* In English: "The body publishes: it waits for ls and for the fence's write
+\* side while it holds both turns."
+\* Literally: "intent is at i_run; ls is free with no read holder and no pin is
+\*   held; it goes to i_lw."
+IntentRun ==
+    /\ pc["intent"] = "i_run"
+    /\ Free("ls") /\ rlocks = {} /\ Free("pin")
+    /\ Goto("intent", "i_lw")
+    /\ UNCHANGED <<owner, turn>> /\ UNCHANGED IntentVars
+
+\* In English: "The body returns: the write turn is left first (endWrite)."
+\* Literally: "intent is at i_lw; it releases the write turn and goes to i_lb."
+IntentLeaveW ==
+    /\ pc["intent"] = "i_lw"
+    /\ ReleaseT({"tem"} \cap Holds("intent"))
+    /\ Goto("intent", "i_lb")
+    /\ UNCHANGED IntentVars
+
+\* In English: "Then the boundary turn is left."
+\* Literally: "intent is at i_lb; it releases the boundary turn and goes to done."
+IntentLeaveB ==
+    /\ pc["intent"] = "i_lb"
+    /\ ReleaseT({"rbm"} \cap Holds("intent"))
+    /\ Goto("intent", "done")
+    /\ UNCHANGED IntentVars
+
+\* In English: "Any step of the intent user."
+\* Literally: "the disjunction of its actions and its ticket requests."
+IntentUsr ==
+    \/ IntentStart /\ act' = Sh("IntentStart", "intent")
+    \/ IntentGrantB /\ act' = TurnAct("intent", Sh("IntentGrantB", "intent"))
+    \/ IntentGrantW /\ act' = TurnAct("intent", Sh("IntentGrantW", "intent"))
+    \/ IntentRun /\ act' = TurnAct("intent", Sh("IntentRun", "intent"))
+    \/ IntentLeaveW /\ act' = TurnAct("intent", Sh("IntentLeaveW", "intent"))
+    \/ IntentLeaveB /\ act' = TurnAct("intent", Sh("IntentLeaveB", "intent"))
+    \/ TurnReq("intent") /\ act' = TurnAct("intent", Sh("TurnReq", "intent"))
+
+-----------------------------------------------------------------------------
 (* Tip readers, the ordered-lane subscriber and Close *)
 
 \* In English: "The variables reader, subscriber and Close steps leave
@@ -2814,6 +3168,7 @@ SubscriberTake ==
 \* Literally: "apply, peer and recov are done, and so is every submitter."
 WritersDone ==
     /\ pc["apply"] = "done" /\ pc["peer"] = "done" /\ pc["recov"] = "done"
+    /\ pc["intent"] = "done"
     /\ \A s \in Submitters : pc[s] = "done"
 
 \* In English: "The subscriber ends once the lane is empty and nothing can
@@ -2827,14 +3182,21 @@ SubscriberDone ==
     /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
     /\ UNCHANGED turn
 
-\* In English: "Close: once every writer has returned, shut the pool down
-\* (no new task), then wait for every worker to exit."
-\* Literally: "closer is idle and WritersDone holds; closed next is TRUE;
-\*   closer goes to c_wait."
+\* In English: "Close shuts the pool down (no new task) and then waits for every
+\* worker to exit. In the machine plan it does so at any time after the seal:
+\* Close's waits on the apply goroutine, the fork switches and the blockfetch
+\* continuations all carry timeouts (state.go 3548-3640), so none of them
+\* orders the shutdown, and DatabaseWorkerPool.Submit refuses an operation
+\* after Shutdown (state.go 330-340) instead of queueing it; Shutdown's own wait
+\* is for the operations already accepted (state.go 820-852). The earlier
+\* models, and the other plans, shut down only once every writer had returned,
+\* which read other goroutines' program counters (T10)."
+\* Literally: "closer is at its pre-shutdown step and the plan is the machine
+\*   (or WritersDone holds); closed next is "shut"; closer goes to c_wait."
 CloseShut ==
     /\ pc["closer"] = IF SealOn THEN "c_sealed" ELSE "c_idle"
-    /\ WritersDone
-    /\ closed' = TRUE
+    /\ Machine \/ WritersDone
+    /\ closed' = "shut"
     /\ Goto("closer", "c_wait")
     /\ UNCHANGED <<lane, rlocks, rres, rcg>> /\ UNCHANGED OtherVars
     /\ UNCHANGED turn
@@ -2973,7 +3335,7 @@ EarlyLeave(p) ==
 Core ==
     \/ Ext
     \/ Apply \/ Peer
-    \/ Recov \/ Hdr
+    \/ Recov \/ Hdr \/ IntentUsr
     \/ \E s \in Submitters : Sub(s)
     \/ \E w \in Workers : Work(w)
     \/ \E r \in Readers :
@@ -3052,7 +3414,8 @@ TypeOK ==
     /\ open \subseteq Procs
     /\ Len(lane) <= LaneCap
     /\ stage \in {"none", "entered", "committing", "stepping", "stepped"}
-    /\ Len(waitq) <= 4
+    /\ Len(waitq) <= 6
+    /\ closed \in {"open", "shut", "refused"}
 
 \* In English: "At most one write transaction is open: the single writer."
 \* Literally: "open has at most one element."
@@ -3148,7 +3511,11 @@ Wants(p) ==
                     "x_lockW"} -> "tem"
       [] pc[p] = "a_idle" /\ (cur # dur \/ ~IsPrefix(dur, chain)) -> "tem"
       [] pc[p] = "q_sub" /\ "NoReentry" \in Mut              -> "tem"
-      [] pc[p] \in {"a_hq", "p_bq", "q_bq", "a_rq", "c_bq"}   -> "rbm"
+      [] pc[p] \in {"a_hq", "p_bq", "q_bq", "a_rq", "c_bq", "i_bq"} -> "rbm"
+      [] pc[p] \in {"p_iq", "i_wq"}                            -> "tem"
+      [] pc[p] = "q_gather"                                    -> "gather"
+      [] pc[p] = "q_ins"                                       -> "ins"
+      [] pc[p] = "i_run"                                       -> "ls"
       [] pc[p] = "a_hw"                                        -> "tem"
       [] pc[p] \in {"a_wait", "p_wait", "q_wait", "s_wait"}    -> "db"
       [] pc[p] \in {"a_pub1", "a_prepub", "a_heal1", "p_pub1",
@@ -3254,7 +3621,7 @@ InsertExcluded ==
 \* In English: "Once everything has run, the published tip is the durable
 \* tip."
 \* Literally: "Terminated implies tsnap's tip is dur."
-ConvergedTip == Terminated => tsnap.tip = dur
+ConvergedTip == (Terminated /\ closed # "refused") => tsnap.tip = dur
 
 \* In English: "Once everything has run, the subscriber's view of the lane
 \* (blocks with more Applies than Undos) is the durable ledger."
@@ -3262,7 +3629,7 @@ ConvergedTip == Terminated => tsnap.tip = dur
 \*   count in evHist exceeds their Undo count equals the set of dur's
 \*   blocks."
 ConvergedEvents ==
-    Terminated =>
+    (Terminated /\ closed # "refused") =>
         {b \in Range(applyLog) :
             CountBefore(Len(evHist) + 1, "apply", b)
               > CountBefore(Len(evHist) + 1, "undo", b)} = Range(dur)
@@ -3372,10 +3739,14 @@ WriteMatchesProgram ==
                               "a_leave", "a_heal", "a_healU", "a_heal1"}
               => write = "apply")
         /\ (write = "peer" <=> pc["peer"] \in {"p_sealchk", "p_intent",
-                                              "p_undo"})
+                                              "p_il", "p_undo"})
         /\ (write = "recov" <=>
-               pc["recov"] \in {"q_view", "q_fence", "q_sub", "q_wait",
-                                "q_step", "q_undo", "q_pub1", "q_pub2"})
+               pc["recov"] \in {"q_view", "q_fence", "q_begin", "q_sub",
+                                "q_wait", "q_step", "q_undo", "q_pub1",
+                                "q_pub2"}
+                               \cup (IF "GatherUnderWrite" \in Mut
+                                     THEN {"q_gather", "q_ins"} ELSE {}))
+        /\ (write = "intent" <=> pc["intent"] \in {"i_run", "i_lw"})
 
 \* In English: "Machine plan, refinement: the boundary turn is held exactly
 \* where rollbackMutex is held in the owner plan's programs."
@@ -3387,6 +3758,9 @@ BoundaryMatchesProgram ==
         /\ (boundary = "peer" <=> pc["peer"] \notin {"p_idle", "p_bq", "done"})
         /\ (boundary = "recov" <=> pc["recov"] \notin {"q_idle", "q_bq", "done"})
         /\ (boundary = "closer" <=> pc["closer"] = "c_held")
+        /\ ("IntentNoBoundary" \notin Mut =>
+               (boundary = "intent" <=>
+                  pc["intent"] \in {"i_wq", "i_run", "i_lw", "i_lb"}))
         /\ (boundary = "apply" =>
                pc["apply"] \in {"a_hw", "a_heal", "a_healU", "a_heal1",
                                 "a_pub2"}
@@ -3446,7 +3820,7 @@ RolloverOnChain ==
 \*   p_pub2."
 SealExcludesSwitch ==
     ForkOn =>
-        (Sealed => pc["peer"] \notin {"p_intent", "p_undo", "p_read",
+        (Sealed => pc["peer"] \notin {"p_undo", "p_read",
                                       "p_lockW2", "p_sub", "p_wait",
                                       "p_step", "p_pub1", "p_pub2"})
 
@@ -3503,4 +3877,37 @@ HdrAdmits == <>(pc["hdr"] \in {"done", "h_failed"})
 \* In English: "Close returns."
 \* Literally: "eventually closer is at done."
 CloseJoins == <>(pc["closer"] = "done")
+
+\* In English: "Machine plan (action property): a waiting turn request leaves
+\* the queue without a grant only while it is still queued: it was not at the
+\* head of a free level, because the machine grants in the input that frees the
+\* level (Leave), so a ticket the model shows at the head of a free level has
+\* been granted and a later Abandon would return ErrNotQueued
+\* (turns.Machine.Abandon). Production abandons nothing at all (every request
+\* uses context.WithoutCancel); the earlier model's PeerAbandon and
+\* RecovAbandon did, in exactly those states. Go check: check.Post
+\* in Shell.abandon (shell.go 405-420)."
+\* Literally: "always, a step that sends peer or recov from its boundary request
+\*   to done while its boundary ticket leaves the queue does not start with that
+\*   ticket at the head of a free boundary."
+AbandonOnlyWhileQueued ==
+    [][\A p \in {"peer", "recov"} :
+          (pc[p] \in {"p_bq", "q_bq"} /\ pc'[p] = "done"
+             /\ Queued(p, "b") /\ ~Queued(p, "b")')
+          => ~(IsHead(p, "b") /\ Free("rbm"))]_vars
+
+\* In English: "Probe, not a rule (a Bug config): the peer never finds an empty
+\* chain once it holds the boundary. It fails at the first such state, which
+\* shows the model has the grant-then-nothing-to-roll-back interleaving Go has
+\* (the earlier model could not reach it: its grant waited for a chain)."
+\* Literally: "peer is not at p_pick with an empty chain."
+NeverGrantedEmpty == ~(pc["peer"] = "p_pick" /\ chain = <<>>)
+
+\* In English: "Machine plan with the Intent boundary user: the intent body runs
+\* inside the boundary turn, so no rollback holds it at the same time. Go check:
+\* check.Held(boundary) in recoverRollbackIntentLocked's callers, which take
+\* withRollbackBoundary(Intent) first (rollback_intent.go 193, 474, 654)."
+\* Literally: "intent at i_run or i_lw implies it holds the boundary."
+IntentHoldsBoundary ==
+    pc["intent"] \in {"i_run", "i_lw"} => boundary = "intent"
 =============================================================================

@@ -435,3 +435,24 @@ Plain-language definitions, with a Go comparison where one helps.
 : A write request that names a boundary ticket that has ended while another
   boundary is held. A check that only asks "is some boundary held" lets it run
   inside the wrong boundary; the identity check refuses it.
+
+**Abandon** (`AbandonLate`, `AbandonOnlyWhileQueued`)
+: A waiting turn request leaves the queue before it is granted
+  (`turns.Machine.Abandon`; `ErrNotQueued` once granted). Dingo never abandons.
+  The earlier model did, in states where the grant had already been made.
+
+**Intent user** (`IntentUser`, `IntentHoldsBoundary`)
+: A caller of the rollback-intent body (`rollback_intent.go`): it takes the
+  boundary turn, then the write turn, both of kind `Intent`, and names no
+  rollback's boundary.
+
+**Refused submit** (`PoolRefuses`, `closed = "refused"`)
+: A database operation submitted after `DatabaseWorkerPool.Shutdown`: the pool
+  answers an error result. The goroutine that submitted it ends; the run was
+  cut short by Close, so the convergence properties do not apply to it.
+
+**Awaiting R9**
+: A property about a post-commit step (event, set apply, publish ordering)
+  that still runs from the database's `AfterCommit` or `OnFinish` callbacks in
+  the code the model is pinned to. The refactor moves those steps to the tip
+  commit in its R9 step; the property stays, the pin moves.

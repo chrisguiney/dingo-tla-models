@@ -66,7 +66,7 @@ reconcile row is a new difference that `Mut = {"RecovIns"}` models.
 | # | What the code does at `9963ede29` | Where | Model before | Now |
 | --- | --- | --- | --- | --- |
 | R1 | The write turn's sites are as in the model: chunk `lockTxnEvent` 791, peer 5647 under `blockInsertMutex` 5644 and `rollbackMutex` 5500, iterator 5867, reconcile 12569 and 12723, recovery rewinds 1139 and 1329 | `state.go`, `replay_recovery.go` | same | unchanged |
-| R2 | The reconciliation's common-ancestor branch takes `blockInsertMutex` (and advances the generation) between the gather lock and the write turn, and holds it to the end of the function. The `ad15becff` model, and the README text above, say the reconciliation takes no `blockInsertMutex` | `state.go` 12713-12718; the branch that rewinds the ledger tip only (12560-12570) still takes none | `Recov*` takes gather and the write turn, no `ins` | **drift**: `Mut = {"RecovIns"}` makes the machine plan's `RecovLockM` take `ins` as well (config `MachineRecovIns`); the other plans are unchanged |
+| R2 | The reconciliation's common-ancestor branch takes `blockInsertMutex` (and advances the generation) between the gather lock and the write turn, and holds it to the end of the function. The `ad15becff` model, and the README text above, say the reconciliation takes no `blockInsertMutex` | `state.go` 12713-12718; the branch that rewinds the ledger tip only (12560-12570) still takes none | `Recov*` takes gather and the write turn, no `ins` | **drift, now the default in the machine plan** (`RecovInsLock`; the `RecovIns` mutation and `MachineRecovIns` are retired, D73); the other plans are unchanged |
 | R3 | The epoch rollover holds `rollbackMutex` from admission through publication (`withRollbackBoundary` around `submitBlockApplyDBTxn` and `publishEpochRollover`), and the write turn only inside the chunk transaction | `state.go` 8869-8894 | the rollover is a chunk without a tip check and without the boundary | **not modelled**: priority 3, see "Not reached" |
 | R4 | `settleIntentReleasingRewindLocks` (A12) unlocks the write turn and `blockInsertMutex`, settles (which takes both itself), and relocks both, inside the windowed rewind | `rollback_intent.go` 507-522; `replay_recovery.go` 1245 | one rewind; `IntentPending` is only a wait for `ls` and the fence | **not modelled**: the window between the two segment turns is where another holder could be granted the write turn |
 | R5 | `markClosed` takes `rollbackMutex`, stores `closed`, releases; a later rollback sees it in its preflight | `state.go` 4508-4512 | `Close` joins the workers only | **not modelled** (seal, priority 3) |
@@ -539,8 +539,8 @@ pass config checks the core invariants (list under the main table) plus
 BoundaryMatchesProgram UndoInsideTurn` and the action properties
 `InsertExcluded NoGrantWhileHeld FifoGrant`; `Machine`, `MachinePin`,
 `MachineReplay` correspond to `Owner`, `OwnerPin` and `OwnerReplay`;
-`MachineRecovIns` is `Machine` with the reconciliation also taking
-`blockInsertMutex`.
+`MachineRecovIns` (retired, see "Review fixes") was `Machine` with the
+reconciliation also taking `blockInsertMutex`, which is now the only behaviour.
 
 | Config | Expected | Result | States | Depth | Time |
 | --- | --- | --- | --- | --- | --- |
@@ -560,7 +560,7 @@ BoundaryMatchesProgram UndoInsideTurn` and the action properties
 | `MachinePin` | pass | ok | 19,551,646 | 143 | 265s |
 | `MachinePublishUnderTurnBug` | Bug | fails NoLockAcrossBlockingPublish | 5,109 | 30 | 0s |
 | `MachineReconcileUndoBug` | Bug | fails ConvergedEvents | 14,184 | 51 | 1s |
-| `MachineRecovIns` | pass | ok | 5,018,498 | 138 | 62s |
+| `MachineRecovIns` (retired) | pass | ok | 5,018,498 | 138 | 62s |
 | `MachineReplay` | pass | ok | 6,568,950 | 133 | 105s |
 | `MachineSameTipBug` | Bug | fails EventsAlternate | 23,576 | 43 | 1s |
 | `MachineStalePublishBug` | Bug | fails PublishedIsDurable | 2,573 | 35 | 1s |
@@ -1042,7 +1042,7 @@ distinct states:
 | `MachineAppliedOnly` | 38,378 | 38,378 | ok |
 | `MachineLeaveBeforeStepsOrder` | 598 | 598 | ok |
 | `MachineHealRecheck` | 4,658,896 | 4,658,896 | ok |
-| `MachineRecovIns` | 5,018,498 | 5,018,498 | ok |
+| `MachineRecovIns` (retired) | 5,018,498 | 5,018,498 | ok |
 | `MachineReplay` | 7,865,436 | 7,865,436 | ok |
 | `MachineLive` (`FairSpec`; `JobsComplete CloseJoins HdrAdmits`) | 2,364,300, depth 111 | 2,364,300, depth 111 | ok |
 | `MachinePin` | 24,850,800 | not finished | killed at 16.4 million states after 13 minutes (see below) |
@@ -1307,3 +1307,186 @@ With `Broadcast` in `Mut` the shell's wake steps are shell steps: `SwapChanged`
 (by `"shell"`), `Pending`, `TakeChannel` and `GrantObserved` (by the process).
 `wk` stays in the `VIEW`, and every Broadcast config carries `VIEW vw`; no
 corpus trace is exported for a Broadcast config.
+
+
+## Review fixes T1-T13 (branch `model/ledgerstate-review`)
+
+The tip-model review (T1-T13) changed the machine plan; base is now dingo
+`ledgerstate-writer` `e3846ec09` (header of `LedgerWrite.tla` has the line map).
+The tables above are as of `9c9d678` and stay as history; counts below replace
+them for the machine plan. Every difference from Go is in `DRIFT.md` D72-D76.
+
+| Finding | What changed | Evidence |
+| --- | --- | --- |
+| T1 grant guards and Abandon | `GrantReady` reads no chain or ledger state; peer and reconciliation decide after the grant (`PeerPick`, `RecovPick`); `PeerAbandon`, `RecovAbandon` only under `AbandonLate`; the apply heal write no longer waits for gather | `AbandonLateBug` fails `AbandonOnlyWhileQueued`; `GrantedEmptyProbeBug` fails `NeverGrantedEmpty` |
+| T3 peer order, T4 recovery order | peer: kind/turn, gather, drain, intent settle (Intent write turn), ins, write turn, truncation, then fence, begin and submit; reconciliation: boundary, tip compare, gather, ins, write turn, then fence, begin, submit. `p_begin` and `q_begin` follow the fence | `RecovGatherUnderWriteBug` fails `LockOrder` |
+| T10 closer reads pcs | `CloseShut` runs any time after the seal in the machine plan; `closed` is `open`, `shut` or `refused`; a submit after shutdown is refused (`ApplyRefused`, `PeerRefused`, `RecovRefused`); `Converged*` exempt after a refusal | `SubmitIgnoresCloseBug` deadlocks |
+| T9 Intent users | process `intent` (`IntentUser`): boundary then write turn of kind Intent; the peer settles a prior intent as an Intent write turn | `Intent` passes `IntentHoldsBoundary`; `IntentNoBoundaryBug` fails it |
+| T5 kinds | reconciliation boundary and write are both `Reconcile`; the `RecoveryRewind`/`AppliedRollback` pair is mutation `RecovApplied`, used by the `KindMatch` Bug configs | `ParentKindMatch*Bug` fail as before |
+| T7 pins and publish | mapping and "awaiting R9" in `COVERAGE.md` and D76; nothing deleted | no config: a `head` config is a gap |
+| T6 | `scripts/run-model.sh` checks that a `*Bug.cfg` violates the property on its `\* EXPECT:` line (`Deadlock` for a deadlock; a liveness config names its single `PROPERTY`) | swapping the INVARIANT line of a Bug config reports WRONG |
+| T2, T11, T12 | `ParentRule` is in every machine config (the four named counterexamples carry a parent); `model-traces.py project` keeps `stage`; the corpus is regenerated, see `corpus/tip-replay/README.md` | corpus section |
+| T13 | headers of `LedgerWrite.tla` and `LedgerLeaf.tla` re-pinned to `e3846ec09` with line maps | |
+
+### Retired configs
+
+`LedgerWriteMachineRecovIns` (reconciliation taking `blockInsertMutex` is now
+the only behaviour) and the `LedgerWriteMachineParent`, `...ParentLive`,
+`...ParentSeal`, `...ParentReplay`, `...ParentRollover` pass twins (`ParentRule`
+is in `Machine`, `Live`, `Seal`, `Replay`, `Rollover`, so the twins are the same
+configs). The Bug twins `ParentKindMatch*Bug`, `ParentNoBoundary*Bug`,
+`ParentStaleParentBug`, `ParentLeaveWithChildBug` stay: the mutations have no
+other config.
+
+### Reductions
+
+Step 9 of the brief. `Submitters = {}` is sound for a config that checks no
+property about the submitter (`InsertExcluded`, `LockOrder` and `PinSafe` are
+checked by `LedgerWriteMachineSubmitter` and `LedgerWriteMachinePinFast`, which keep
+`s1`); `Workers = {w1}` is sound because the second worker only repeats the
+first's steps on a different job (a symmetry the `VIEW` and `SYMMETRY` already
+exploit in the other configs; the Broadcast configs keep two workers). Counts
+(distinct states) before the change at `9c9d678`, after the spec change with
+the reductions, and the reduction alone (old spec, same constants, measured
+for `Machine` only):
+
+| Config | Before | After | Note |
+| --- | --- | --- | --- |
+| `Machine` | 5,339,534 | 1,921,531 | old spec with the reduction: 467,932; the new steps (grant before pick, gather and ins as steps, the intent pc) multiply the reduced space 4.1 times |
+| `MachineBatch` | 7,525,050 | 2,787,227 | |
+| `MachineBatchFlatOrder` | 7,602,788 | 2,813,297 | |
+| `MachineHealRecheck` | 4,658,896 | 1,699,393 | |
+| `MachineAppliedOnly` | 38,378 | 73,112 | one worker only; the new steps dominate |
+| `MachineLeaveBeforeStepsOrder` | 598 | 1,478 | |
+| `MachineLive` | 2,364,300 | 4,042,582 | one worker, `ParentRule` already in; the liveness run took 681 s |
+| `MachinePin` | 24,850,800 (not finished) | 9,385,239 | now finishes |
+| `MachinePinFast` | n/a | 8,523,568 | keeps the submitter |
+| `MachinePinFused` | n/a | 7,837,457 | |
+| `MachinePinOnly` | n/a | 9,492 | |
+| `MachineReplay` | 7,865,436 | 3,260,250 | |
+| `MachineRollover` | 9,632,224 | 3,474,125 | |
+| `MachineSeal` | 3,874,436 | 3,143,772 | |
+| `MachineSubmitter` (new) | n/a | 11,505,416 | one submitter, one worker |
+| `MachineIntent` (new) | n/a | 10,832,976 | `IntentUser`, no submitter |
+| `MachineBroadcast` | 10,749,014 | 11,260,956 | no submitter; with one it passed 21 million states and was stopped |
+
+Counts of the unchanged plans match the earlier tables: `Current` 1,705,428,
+`CurrentLive` 824,426, `CurrentPeer` 3,481,416. The remaining `Current*`,
+`Owner*`, `Target*`, `Fixed` and `TruncateCb*` configs were not re-run after the
+change: their code paths are gated by `Machine` (the extra `intent` pc is `done`
+from the start and `CloseShut` keeps its `WritersDone` guard), and the three
+that were run are unchanged to the state. See the end of this section for the
+list of configs not run.
+
+### Bug configs after the change
+
+Every `*Bug.cfg` below was run once at 12 workers; "Property" is what the
+config's `\* EXPECT:` line names and what TLC reported. Counts are where TLC
+stopped.
+
+| Config | Property | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `CurrentConcurrentWritersBug` | SingleWriter | 480 | 19 | 0s |
+| `CurrentFetchNotInsBug` | PinSafe | 245 | 9 | 0s |
+| `CurrentFetchNotInsDeadlockOnlyBug` | Deadlock | 1,101 | 13 | 1s |
+| `CurrentInsertNoLockBug` | InsertExcluded | 418 | 12 | 1s |
+| `CurrentPeerTruncateBug` | RollbackExcluded | 2,375 | 21 | 1s |
+| `CurrentPinTakesInsBug` | PinSafe | 268 | 9 | 1s |
+| `CurrentPinTakesInsDeadlockOnlyBug` | Deadlock | 966 | 12 | 0s |
+| `CurrentPublishUnderLockBug` | NoLockAcrossBlockingPublish | 3,472 | 24 | 1s |
+| `CurrentReconcileUndoBug` | ConvergedEvents | 9,536 | 47 | 1s |
+| `CurrentSameTipBug` | EventsAlternate | 12,141 | 33 | 2s |
+| `CurrentStalePublishBug` | PublishedIsDurable | 1,638 | 32 | 1s |
+| `MachineAbandonLateBug` | AbandonOnlyWhileQueued | 106,080 | 37 | 2s |
+| `MachineBargeBug` | FifoGrant | 882 | 10 | 1s |
+| `MachineBatchEventsSwappedBug` | SetsBeforeEvents | 7,856 | 20 | 1s |
+| `MachineBatchPostOrderBug` | PostOrder | 8,226 | 20 | 1s |
+| `MachineBatchProbeBug` | BatchNeverTwoBlocks | 16,046 | 17 | 2s |
+| `MachineBatchStepSkippedBug` | StepsComplete | 8,779 | 20 | 1s |
+| `MachineEventsBeforeCommitBug` | EventsAfterCommit | 248 | 14 | 1s |
+| `MachineGrantDuringCommitBug` | RollbackExcluded | 3,234 | 23 | 1s |
+| `MachineGrantDuringCommitStageBug` | NoGrantDuringCommit | 741 | 12 | 0s |
+| `MachineGrantWhileHeldBug` | NoGrantWhileHeld | 14,257 | 17 | 1s |
+| `MachineGrantedEmptyProbeBug` | NeverGrantedEmpty | 282 | 8 | 1s |
+| `MachineHdrRefusedProbeBug` | HdrNeverRefused | 910 | 9 | 1s |
+| `MachineIntentNoBoundaryBug` | IntentHoldsBoundary | 675 | 9 | 1s |
+| `MachineLeaveBeforeStepsBug` | RollbackExcluded | 4,158 | 26 | 1s |
+| `MachineLeaveBeforeStepsTurnBug` | TurnHeldThroughSteps | 366 | 18 | 1s |
+| `MachineNoBoundaryBug` | BoundaryMatchesProgram | 89 | 8 | 1s |
+| `MachineNoTurnParamBug` | NoSelfWait | 8,275 | 32 | 1s |
+| `MachineParentKindMatchBug` | RecovNotRefused | 5,185 | 28 | 2s |
+| `MachineParentKindMatchDeadlockOnlyBug` | Deadlock | 10,410 | 38 | 3s |
+| `MachineParentKindMatchLiveBug` | RecovEnds | 15,215 | n/a | 4s |
+| `MachineParentLeaveWithChildBug` | WriteInsideBoundary | 3,836 | 13 | 1s |
+| `MachineParentNoBoundaryDeadlockOnlyBug` | Deadlock | 2,224 | 15 | 1s |
+| `MachineParentNoBoundaryLiveBug` | PeerEnds | 58,903 | n/a | 4s |
+| `MachineParentStaleParentBug` | WriteInsideBoundary | 6,040 | 13 | 1s |
+| `MachinePeerTruncateBug` | RollbackExcluded | 13,213 | 26 | 2s |
+| `MachinePinFusedHdrRefusedProbeBug` | HdrNeverRefused | 902 | 8 | 1s |
+| `MachinePinFusedPinIgnoresWritersBug` | RefuseKeepsOut | 934 | 8 | 0s |
+| `MachinePinIgnoresWritersBug` | RefuseKeepsOut | 768 | 8 | 0s |
+| `MachinePinOnlyHdrRefusedProbeBug` | HdrNeverRefused | 346 | 9 | 1s |
+| `MachinePinOnlyIgnoresWritersBug` | RefuseKeepsOut | 354 | 9 | 1s |
+| `MachinePublishUnderTurnBug` | NoLockAcrossBlockingPublish | 19,297 | 29 | 1s |
+| `MachineReconcileUndoBug` | ConvergedEvents | 63,222 | 55 | 1s |
+| `MachineRecovGatherUnderWriteBug` | LockOrder | 49,529 | 27 | 3s |
+| `MachineRolloverNoBoundaryBug` | RolloverExcludesRollback | 18,733 | 29 | 1s |
+| `MachineRolloverNoBoundaryOnChainBug` | RolloverOnChain | 177,057 | 47 | 3s |
+| `MachineRolloverNoBoundaryProgramBug` | BoundaryMatchesProgram | 13,085 | 26 | 2s |
+| `MachineRolloverProbeBug` | RolloverNeverPublishes | 381,724 | 41 | 5s |
+| `MachineRolloverUngatedBug` | RolloverOnChain | 4,354,097 | 49 | 66s |
+| `MachineSameTipBug` | EventsAlternate | 85,117 | 41 | 7s |
+| `MachineSealNoBoundaryBug` | SealExcludesSwitch | 2,368 | 14 | 2s |
+| `MachineSealNoRequestRefusalBug` | NoRequestAfterSeal | 491 | 7 | 3s |
+| `MachineSealProbeBug` | SealNeverRefuses | 12,724 | 15 | 2s |
+| `MachineStaleHealProbeBug` | HealWasNeeded | 3,971,123 | 49 | 92s |
+| `MachineStalePublishBug` | PublishedIsDurable | 13,624 | 37 | 2s |
+| `MachineStepSkippedBug` | StepsComplete | 480 | 21 | 2s |
+| `MachineStepsUnackedBug` | SetsBeforeEvents | 524 | 22 | 1s |
+| `MachineSubmitIgnoresCloseBug` | Deadlock | 15,693 | 18 | 3s |
+| `MachineUndoOutsideTurnBug` | UndoInsideTurn | 8,542 | 22 | 2s |
+| `MachineWakeBeforeGrantBug` | NoLostWake | 1,594 | 9 | 2s |
+| `MachineWakeDroppedBug` | NoLostWake | 503 | 8 | 1s |
+| `MachineWakeDroppedLiveBug` | TurnWaitersReturn | 30,278 | n/a | 66s |
+| `MachineWakeTakeLateBug` | NoLostWake | 1,922 | 9 | 2s |
+| `MachineWriteProgramBug` | WriteMatchesProgram | 790 | 13 | 1s |
+| `OwnerEventsBeforeCommitBug` | EventsAfterCommit | 89 | 17 | 1s |
+| `OwnerFenceOutsideWriterBug` | LockOrder | 67 | 7 | 1s |
+| `OwnerFenceOutsideWriterDeadlockOnlyBug` | Deadlock | 7,056 | 30 | 1s |
+| `OwnerInsInsideWriterBug` | LockOrder | 214 | 10 | 1s |
+| `OwnerInsertUnderWriterBug` | LockOrder | 2 | 2 | 0s |
+| `OwnerInsertUnderWriterDeadlockOnlyBug` | Deadlock | 399 | 15 | 1s |
+| `OwnerMarkersLastBug` | PostOrder | 82 | 16 | 1s |
+| `OwnerNoReentryBug` | NoSelfWait | 637 | 26 | 0s |
+| `OwnerNoReentryDeadlockOnlyBug` | Deadlock | 1,409 | 33 | 1s |
+| `OwnerPeerTruncateBug` | RollbackExcluded | 2,384 | 22 | 1s |
+| `OwnerPostAfterReleaseBug` | ApplyInCommitOrder | 817 | 32 | 1s |
+| `OwnerPostOrderBug` | PostOrder | 89 | 17 | 1s |
+| `OwnerPublishUnderLockBug` | NoLockAcrossBlockingPublish | 3,536 | 24 | 1s |
+| `OwnerReconcileUndoBug` | ConvergedEvents | 9,170 | 47 | 1s |
+| `OwnerReentryUnlocksBug` | ReentryKeepsLock | 3,154 | 34 | 1s |
+| `OwnerSameTipBug` | EventsAlternate | 12,053 | 33 | 1s |
+| `OwnerStalePublishBug` | PublishedIsDurable | 1,818 | 31 | 1s |
+| `OwnerStepSkippedBug` | StepsComplete | 89 | 17 | 1s |
+| `TargetBypassBug` | SingleWriter | 469 | 19 | 1s |
+| `TargetEventsBeforeCommitBug` | PostAfterCommit | 68 | 14 | 0s |
+| `TargetFenceDeadlockBug` | LockOrder | 59 | 7 | 1s |
+| `TargetFenceDeadlockOnlyBug` | Deadlock | 7,423 | 30 | 1s |
+| `TargetInsInsideWriterBug` | LockOrder | 231 | 10 | 1s |
+| `TargetMarkersLastBug` | PostOrder | 82 | 16 | 1s |
+| `TargetNoReentryBug` | NoSelfWait | 609 | 28 | 1s |
+| `TargetPostAfterReleaseBug` | ApplyInCommitOrder | 15,597 | 30 | 1s |
+| `TargetPostOrderBug` | SetsBeforeEvents | 89 | 17 | 1s |
+| `TargetPublishBeforeCommitBug` | ChunkPublishCommitted | 47 | 11 | 1s |
+| `TargetPublishUnderLockBug` | NoLockAcrossBlockingPublish | 3,024 | 25 | 1s |
+| `TargetReconcileUndoBug` | ConvergedEvents | 9,247 | 47 | 1s |
+| `TargetReentryUnlocksBug` | ReentryKeepsLock | 2,892 | 34 | 1s |
+| `TargetSameTipBug` | EventsAlternate | 8,053 | 35 | 2s |
+| `TargetStalePublishBug` | PublishedIsDurable | 1,820 | 32 | 1s |
+| `TargetStepSkippedBug` | StepsComplete | 89 | 17 | 1s |
+| `TruncateCbDbFirstGateProbeBug` | GateNotHeldAcrossPublish | 2,200 | 7 | 0s |
+| `TruncateCbDropFinishMarkBug` | ReadsFlagged | 72,205 | 12 | 1s |
+| `TruncateCbDropLeiosBug` | PinsFollowChain | 62,622 | 11 | 1s |
+| `TruncateCbDropRetainedAfterBug` | RetainedSound | 83,653 | 13 | 2s |
+| `TruncateCbEventSeesPinsProbeBug` | EventSeesRolledBackPins | 19,148 | 6 | 0s |
+| `TruncateCbGateAcrossPublishProbeBug` | GateNotHeldAcrossPublish | 5,021 | 5 | 1s |
