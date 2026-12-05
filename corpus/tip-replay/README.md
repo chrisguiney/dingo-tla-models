@@ -82,6 +82,17 @@ Close configs (`LedgerWriteMachineClose*`, Q24) refuse every top-level
 refuses only a `ForkSwitch`, so these traces diverge until the Q24 change
 lands. The Seal traces they replace were removed from this corpus.
 
+Q24b (the ordered Close): in `LedgerWriteMachineClose.sim*` the `Close` input
+comes after the shell steps `CloseStop`, `CloseRollbacks` and
+`CloseProducers` (and the apply loop's `ApplyStop`), which are not inputs; at
+the input nothing is held or queued, and no `Request` is refused in these
+simulations. The refusal inputs appear only in the counterexamples of the
+first pass's order (`KeepsQueueBug`, `NoDrainBug`, `NoRequestRefusalBug`,
+`RefuseProbeBug`, now with the mutation `TipFirst`). `TipFirstBug`,
+`ApplyFirstBug` and `StopNoHealBug` fail `ConvergedTip`, a property of the
+facade's close order: their turn states are legal, so a replay is not
+expected to diverge on them.
+
 A `Request` the Go machine refuses carries `"refused": "Sealed"`: the peer's
 `ForkSwitch` at `Boundary` after `Seal` (`turns.Machine.Request` returns
 `ErrSealed`). Replay it expecting that error and no state change; the step's
