@@ -494,10 +494,30 @@ Plain-language definitions, with a Go comparison where one helps.
 : The shell's answer `ErrClosed` to a `Start` call after `Close` began, and to
   a ticket or parked writer still waiting when it began. Turn requests are
   refused at once; transitions, publications and pins once no turn is held
-  (a rollback in its boundary still needs them).
+  (a rollback in its boundary still needs them). Under Q24b's one input
+  (`OneInput`) everything is refused at once; that is sound because the
+  producers were joined before (`CloseFindsIdle`).
 
 **Fenced** (`fenced`, `Poison`, Go `Transition.Fence`)
 : Permanent state of the tip shell after a rollback's nonce repair failed:
   the validation transition is ended, and no pin is granted again until
   restart. Replaces a transition left open for good, which `Close` would
   wait for forever.
+  Two forms: `Transition.Fence()` (one input that ends the handle and sets
+  the state) and `Shell.Fence()` followed by `Transition.End()`
+  (`MachineFence`: the state belongs to the machine, the handle ends as
+  usual; the fence must come first).
+
+**Producers first** (`Ordered`, `Stopping`, `ApplyStopping`; Q24b)
+: The close order of `LedgerState.Close`: stop and join everything that
+  requests turns (the rollback sources, then the apply loop, which heals
+  their stale publishes), so their write turns finish and publish, and only
+  then let the tip shell refuse anything. Like closing a server's listeners
+  and draining its handlers before closing the database they write to.
+
+**Deadline** (`Deadline`, `ctxDone`, `DeadlineFire`; Q24b)
+: The one `context` deadline `Close` computes and passes down. Modelled as a
+  flag a timer sets at some point after Close began. A holder blocked on
+  something only the deadline can end (a full ordered lane) must observe it
+  and give up; a wait that cannot observe it can hang Close
+  (`TipCloseOrderedIgnoreCtxBug`).
