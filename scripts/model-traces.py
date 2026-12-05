@@ -46,7 +46,7 @@ machine.go); a tuple lists the fields of the "input" object after "op":
     changes no coordinator state. "by" names the session or pinner.
   specs/ledgerstate-write (LedgerWrite, Mode = "target", Plan = "machine"):
     Request(by, level, kind)   Leave(by, levels)   Abandon(by, level)
-    Committing(by)  StepsStarted(by)  StepsDone(by)  Seal(by)
+    Committing(by)  StepsStarted(by)  StepsDone(by)  Seal(by)  Close(by)
     level is "Boundary" or "Write", levels a list of them (write first),
     kind a turns.Kind name (Chunk, Rollover, PeerRewind, IteratorRollback,
     Reconcile, AppliedRollback, RecoveryRewind, ForkSwitch, Close). Every
@@ -55,7 +55,11 @@ machine.go); a tuple lists the fields of the "input" object after "op":
     boundary ticket it names (turns RequestWithin; the model requires the
     requester to hold that boundary). A Request the coordinator refuses
     carries "refused": "Sealed" (a ForkSwitch at Boundary after Seal: turns
-    ErrSealed); it creates no ticket, changes no turn, and the process ends.
+    ErrSealed) or "refused": "Closed" (any top-level Request after Close:
+    turns ErrClosed, Q24); it creates no ticket, changes no turn, and the
+    process ends. Close is the closer's one input under the Close feature:
+    it takes no turn and refuses every queued top-level ticket (their
+    processes end in the same step, with no input of their own).
     "by" is the model's goroutine
     (apply, peer, recov, closer); a ticket is the pair (by, level). A turn
     is granted as an effect of Request or Leave, so the grant step is
@@ -311,9 +315,13 @@ def project_write(d):
     whether Close has sealed, and whether the grants a Request
     or Leave causes have been made (settled)."""
     kinds = {}  # (process, level) -> kind of its latest Request
-    # Only a config with Seal in its mutations stores the flag; in the others
-    # the closer's pc still reaches c_wait and done, which are not a seal.
-    seal_cfg = "Seal" in d["config"]
+    # Only a config with Seal or Close in its mutations refuses at the
+    # closer's c_held step; in the others the closer's pc still reaches
+    # c_wait and done, which are not a refusal. Under Close the closer
+    # reaches c_held by the Close input (it takes no turn); "sealed" keeps
+    # its name and means the coordinator's refusal is in force
+    # (View.Turns.Sealed today, Closed after the Q24 change).
+    seal_cfg = "Seal" in d["config"] or "Close" in d["config"]
     out = []
     for s in d["steps"]:
         inp = (s["action"] or {}).get("input")

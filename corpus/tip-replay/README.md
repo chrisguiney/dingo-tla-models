@@ -51,7 +51,7 @@ the full trace.
 | `b` | `null` when the boundary turn is free, else `[process, kind]` of its holder | `Boundary` (the holder's `Kind`; `None` when free) |
 | `w` | the same for the write turn | `Write` |
 | `waiting` | `[boundary waiters, write waiters]` | `Waiting` (indexed by `Level`) |
-| `sealed` | Close has stored the seal flag | `Sealed` |
+| `sealed` | the coordinator's refusal is in force: Close has stored the seal flag (Seal configs) or applied its `Close` input (Close configs) | `Sealed` (`Closed` after the Q24 change) |
 | `settled` | no level is free while a ticket waits for it | none: see below |
 
 Processes are strings (`apply`, `peer`, `recov`, `closer`). A holder's kind is
@@ -63,17 +63,24 @@ Inputs (`action.input`):
 
 | op | fields | Go call |
 | --- | --- | --- |
-| `Request` | `by`, `level` (`Boundary`/`Write`), `kind`, `within` on a rollback write, `refused` (`"Sealed"`) on a refused request | `Request(kind)` / `RequestWithin(parent, kind)` |
+| `Request` | `by`, `level` (`Boundary`/`Write`), `kind`, `within` on a rollback write, `refused` (`"Sealed"` or `"Closed"`) on a refused request | `Request(kind)` / `RequestWithin(parent, kind)` |
 | `Leave` | `by`, `levels` (write first) | `Leave` of each ticket |
 | `Abandon` | `by`, `level` | `Abandon` |
 | `Committing`, `StepsStarted`, `StepsDone` | `by` | the stage calls of the holder's write ticket |
 | `Seal` | `by` | `Seal` (the step is also the grant of the boundary to `closer`) |
+| `Close` | `by` | `Close` (Q24: no turn is taken; every queued top-level ticket is refused and its process ends in that step, making no input of its own) |
 
 The Go machine grants a turn inside Request and Leave. The model grants in a
 following step (`{"shell": "Granted", "by", "level"}`, not an input), so after a
 Request or Leave the model state can still have a free level with a waiting
 ticket. Compare the Go View with `state` only on steps where `settled` is
 true; there the two agree on who holds what. `Seal` grants in its own step.
+
+Close configs (`LedgerWriteMachineClose*`, Q24) refuse every top-level
+`Request` after the `Close` input with `"refused": "Closed"` (the proposed
+`turns.ErrClosed`); the Go code at `ecf30968c` has no `Close` input and
+refuses only a `ForkSwitch`, so these traces diverge until the Q24 change
+lands. The Seal traces they replace were removed from this corpus.
 
 A `Request` the Go machine refuses carries `"refused": "Sealed"`: the peer's
 `ForkSwitch` at `Boundary` after `Seal` (`turns.Machine.Request` returns

@@ -963,6 +963,91 @@ reached".
 here: in this model sealed is a function of the closer's step, which never goes
 back, so the property would hold by construction and have no mutation.
 
+### Close in place of Seal (`Close`, Q24)
+
+The feature `Close` models the proposed single `tip.Shell.Close(ctx)` against
+the code at dingo `ecf30968c` (where `Seal` is still the code; see
+`specs/ledgerstate-close` for the lifecycle with transitions, publications,
+pins, the `closed` store and liveness). `MachineSeal` and its Bug configs stay
+as the model of today's code.
+
+Modelled: the closer's `c_idle` -> `c_held` is one input, `CloseInput`
+(act `{"input": {"op": "Close", "by": "closer"}}`): it takes no turn; every
+queued ticket but a write ticket of the boundary's holder is refused and its
+process ends in the same step (its locks released); from here on (`Sealed`)
+every top-level request (`TopReq`: the chunk's write, the iterator rollback's
+and the rollover's boundary, the peer's and reconciliation's boundary) is
+refused at the `Request` (`CloseOut`, act `Request` with `"refused":
+"Closed"`). The input runs only on a settled machine (Go grants inside
+`Leave`). `CloseDrained` (`c_held` -> `c_sealed`) waits until both turns are
+free; then the facade's `closed` is stored (`Stored`), which the fork
+switch's preflight reads. `CloseShut` and `CloseJoin` follow as before.
+
+| Property | Meaning | Mutation (config) |
+| --- | --- | --- |
+| `NoWorkAfterClose` (action) | once the refusal has run, no process but the closer is granted the boundary, and the chunk is not granted the write turn (P10 rule 3.5) | `CloseKeepsQueue` (`MachineCloseKeepsQueueBug`); today's code fails it (`MachineSealNoWorkBug`) |
+| `NoRequestAfterClose` (action) | no top-level request joins the queue after the refusal | `CloseNoRequestRefusal` (`MachineCloseNoRequestRefusalBug`) |
+| `NoHandleAfterClose` | once the shell's shutdown call returned (`ShellDone`), no turn is held or queued | `CloseNoDrain` (`MachineCloseNoDrainBug`); today's code fails it (`MachineSealHandleBug`) |
+| `SealExcludesSwitch` (on `Stored`) | no fork switch is inside its rollback once `closed` is stored | `CloseNoDrain` would break it too; not a separate config |
+| `SealNeverRefuses` (now a pass, `MachineClosePreflight`) | the fork switch's preflight never refuses under Close: its `closed` read is dead | none (a probe turned pass) |
+
+The probe `MachineCloseRefuseProbeBug` (`CloseNeverRefuses`) shows a request
+is refused after Close in `MachineClose`. `NoRequestAfterSeal` is left out of
+the Close configs: `NoRequestAfterClose` covers the fork switch's request.
+
+`ConvergedTip` and `ConvergedEvents` changed (D86): when Close refuses the
+apply goroutine's heal, the published tip and the subscriber's view are the
+in-memory tip, not the durable one. The first `MachineClose` run without
+that exemption failed `ConvergedTip` (283,813 states, depth 56): a chunk
+published block 1 after reconciliation had rolled the durable ledger back to
+empty (F-W1, kept), the heal that would repair it requested the boundary
+after Close and was refused. The apply goroutine ends normally only with
+`cur = dur` on the chain (`ApplyDone`), so `HealNeeded` at the end marks
+exactly the refused heal.
+
+#### Results (Close)
+
+`-workers 12`, heap 6g, TLC 2.19. A Bug config's count is the states found
+before the violation and varies a little between runs with 12 workers.
+
+| Config | Expected | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `MachineClose` | pass | ok | 1,048,081 | 139 | 133s |
+| `MachineClosePreflight` (`TypeOK SealNeverRefuses`) | pass | ok | 1,048,081 | 139 | 136s |
+| `MachineCloseNoRequestRefusalBug` | Bug | fails `NoRequestAfterClose` | 207 | 7 | 1s |
+| `MachineCloseKeepsQueueBug` | Bug | fails `NoWorkAfterClose` | 1,652 | 10 | 1s |
+| `MachineCloseNoDrainBug` | Bug | fails `NoHandleAfterClose` | 613 | 9 | 1s |
+| `MachineCloseRefuseProbeBug` | probe | fails `CloseNeverRefuses` | 129 | 7 | 1s |
+| `MachineSealNoWorkBug` (today) | Bug | fails `NoWorkAfterClose` | 3,141 | 12 | 2s |
+| `MachineSealHandleBug` (today) | Bug | fails `NoHandleAfterClose` | 2,004 | 11 | 1s |
+| `MachineSealNoBoundaryBug`, `SealNoRequestRefusalBug`, `SealProbeBug` (rerun on this spec) | Bug | fail `SealExcludesSwitch`, `NoRequestAfterSeal`, `SealNeverRefuses` | 2,535; 909; 16,709 | 15; 9; 17 | 1-2s |
+
+#### Does folding Seal into Close shrink the state space?
+
+Measured on identical constants, base `model/ledgerstate` `9afb667` (a copy
+of `specs/ledgerstate-write` at that commit) against this branch:
+
+| Config | Base `9afb667` | Branch | Note |
+| --- | --- | --- | --- |
+| `MachineSeal` | 3,143,772 / depth 141 / 33s | 3,143,772 / 141 / 35s | unchanged: the `Close` feature adds no step to a Seal config |
+| `Machine` | 1,921,531 / 136 / 20s | 1,921,531 / 136 / 21s | unchanged: no closer feature |
+| `MachineLive` | 4,042,582 / 119 / 758s | 4,042,582 / 119 / 1,284s | unchanged (liveness, one worker; the time difference is machine load, not states) |
+| `MachineClose` (`MachineSeal`'s constants, `Close` for `Seal`) | not in base | 1,048,081 / 139 / 133s | 3.0 times fewer states than `MachineSeal` |
+
+Yes, by a factor of three on the same constants. Attribution: under Seal the
+closer refuses only the fork switch, so after the seal every chunk, iterator
+rollback, rollover and reconciliation still requests, queues and runs, and
+each interleaves with the closer's later steps (`CloseShut`, `CloseJoin`) and
+the pool's refusal. Under Close the input that replaces the seal also ends
+every queued ticket and every later top-level request at its `Request`, so
+after it only the turns already held run to their end. The drain step Close
+adds (`CloseDrained`) is one step per run and does not offset this; the
+depth moves from 141 to 139 (not attributed step by step). The `TipClose` spec shows the same direction (seal 80,873, close
+22,856).
+
+The base figures are a rerun of `9afb667` with this branch's runner
+(`-workers 12`); the table in "Review fixes" records the same counts.
+
 ### The multi-block chunk (`MultiBlock`)
 
 `cand` and the chunk job's `blk` are now block sequences; a one-block chunk is a

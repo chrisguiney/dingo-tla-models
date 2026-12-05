@@ -155,6 +155,13 @@
 (*              (turns/machine.go Request, ErrSealed; state.go 5444).       *)
 (*              The sealed flag is read off the closer's step (Sealed),    *)
 (*              not a variable.                                            *)
+(*   Close      Q24 against dingo ecf30968c: Seal folded into one         *)
+(*              tip.Shell.Close input that takes no turn, refuses every    *)
+(*              later top-level request and every queued ticket            *)
+(*              (CloseInput, CloseOut), then waits until no turn is held   *)
+(*              (CloseDrained); closed is stored after (Stored). A         *)
+(*              proposal: at ecf30968c Seal is still the code              *)
+(*              (tip_turns.go 109-120, turns/machine.go 176, 262-271).     *)
 (*   MultiBlock a chunk takes up to BatchMax blocks; its post-commit       *)
 (*              steps are in registration order, marker(b1), sets,         *)
 (*              events(b1), marker(b2), events(b2) (delta.go 425; D7).     *)
@@ -228,7 +235,9 @@ ASSUME Mut \subseteq {"PublishBeforeCommit", "PostOrderSwapped",
                       "LeaveWithChild",
                       "AbandonLate", "IntentUser", "IntentNoBoundary",
                       "GatherUnderWrite", "RecovApplied",
-                      "SubmitIgnoresClose"}
+                      "SubmitIgnoresClose",
+                      "Close", "CloseKeepsQueue", "CloseNoDrain",
+                      "CloseNoRequestRefusal"}
 \* The machine plan models the writer phase P6 as a tip machine: the
 \* mutations that route work around or inside the writer mutex do not apply.
 ASSUME (Plan = "machine" /\ Mode = "target") =>
@@ -258,6 +267,16 @@ ASSUME Mut \cap {"AbandonLate", "IntentUser", "IntentNoBoundary",
                  "GatherUnderWrite", "RecovApplied", "SubmitIgnoresClose"}
           # {} => (Plan = "machine" /\ Mode = "target")
 ASSUME "IntentNoBoundary" \in Mut => "IntentUser" \in Mut
+\* The Close feature (Q24's single tip.Shell.Close, refusal of every later and
+\* queued top-level request, wait for the held turns) replaces Seal; its
+\* mutations need it. It is modelled for the processes of the Seal configs:
+\* not with the Intent user, the fused grant or the broadcast wake (DRIFT).
+ASSUME Mut \cap {"Close", "CloseKeepsQueue", "CloseNoDrain",
+                 "CloseNoRequestRefusal"} # {}
+          => (Plan = "machine" /\ Mode = "target" /\ "Close" \in Mut)
+ASSUME "Close" \in Mut
+          => Mut \cap {"Seal", "SealNoBoundary", "SealNoRequestRefusal",
+                       "IntentUser", "FuseTurn", "Broadcast"} = {}
 ASSUME ~("KindMatch" \in Mut /\ "StaleParent" \in Mut)
 
 \* In English: "The goroutines with a fixed name."
@@ -452,8 +471,16 @@ RefuseIgnored == "PinIgnoresWriters" \in Mut
 \* In English: "The Seal feature is on: Close starts by sealing the ledger
 \* under the boundary turn, and the chain-sync rollback is a fork switch
 \* whose preflight reads the sealed flag."
-\* Literally: "Machine and Seal is a feature."
-SealOn == Machine /\ "Seal" \in Mut
+\* Literally: "Machine and Seal or Close is a feature."
+SealOn == Machine /\ ("Seal" \in Mut \/ "Close" \in Mut)
+
+\* In English: "The Close feature is on (Q24, dingo ledgerstate-writer
+\* ecf30968c as the base it changes): Close is one tip.Shell.Close input that
+\* refuses every later top-level turn request and every queued ticket, takes
+\* no turn of its own, and waits until no turn is held; the facade stores
+\* closed after that. Without it, Seal is the code at ecf30968c."
+\* Literally: "Machine and Close is a feature."
+CloseOn == Machine /\ "Close" \in Mut
 
 \* In English: "The chain-sync rollback is a fork switch that checks the
 \* sealed flag in its preflight (fork_candidate.go 104)."
@@ -472,6 +499,19 @@ RoFlight == {"a_rg", "a_begin", "a_lockW", "a_check", "a_prepub", "a_submit",
 \* exactly from the closer's sealing step on."
 \* Literally: "the closer is at c_held, c_sealed, c_wait or done."
 Sealed == pc["closer"] \in {"c_held", "c_sealed", "c_wait", "done"}
+
+\* In English: "The facade's closed flag is stored. Seal: the same step as the
+\* seal (inside markClosed's turn). Close: after tip.Close returned, when no
+\* turn is held (c_sealed is the closer's step after the drain)."
+\* Literally: "under CloseOn the closer is at c_sealed, c_wait or done;
+\*   otherwise Sealed."
+Stored == IF CloseOn THEN pc["closer"] \in {"c_sealed", "c_wait", "done"}
+                     ELSE Sealed
+
+\* In English: "The shell's shutdown call has returned: markClosed (Seal) or
+\* tip.Close (Close). The closer is past c_held."
+\* Literally: "the closer is at c_sealed, c_wait or done."
+ShellDone == pc["closer"] \in {"c_sealed", "c_wait", "done"}
 
 \* In English: "The pool refuses a submit: the machine plan, the pool has been
 \* shut down, and the pool is the real one (not the SubmitIgnoresClose
@@ -807,14 +847,41 @@ GrantReady(p) ==
 \* (state.go 5444, errForkSwitchClosed). Mutation SealNoRequestRefusal drops
 \* the refusal, leaving only the preflight's (PeerSealCheck) for a switch
 \* queued before the seal."
-\* Literally: "ForkOn, no SealNoRequestRefusal, peer is at p_bq with no boundary
-\*   ticket, and Sealed."
+\* Literally: "ForkOn, not CloseOn (Close refuses through CloseRefuses), no
+\*   SealNoRequestRefusal, peer is at p_bq with no boundary ticket, and
+\*   Sealed."
 SealRefusesRequest ==
-    /\ ForkOn
+    /\ ForkOn /\ ~CloseOn
     /\ "SealNoRequestRefusal" \notin Mut
     /\ pc["peer"] = "p_bq"
     /\ ~Queued("peer", "b")
     /\ Sealed
+
+\* In English: "Close feature: p is at a top-level turn request (one that names
+\* no held boundary): the chunk's write request (a_lockW), the iterator
+\* rollback's and the rollover's boundary requests (a_hq, a_rq), the peer's
+\* and reconciliation's boundary requests (p_bq, q_bq)."
+\* Literally: "p and its label are one of those five pairs."
+TopReq(p) ==
+    \/ p = "apply" /\ pc[p] \in {"a_lockW", "a_hq", "a_rq"}
+    \/ p = "peer" /\ pc[p] = "p_bq"
+    \/ p = "recov" /\ pc[p] = "q_bq"
+
+\* In English: "The level of p's top-level request: write for the chunk,
+\* boundary otherwise."
+\* Literally: "w when apply is at a_lockW, else b."
+TopLv(p) == IF p = "apply" /\ pc[p] = "a_lockW" THEN "w" ELSE "b"
+
+\* In English: "Close feature: the shell refuses p's request: Close has run
+\* (Sealed), p is at a top-level request and has no ticket for it. In Go,
+\* turns.Machine.Request returns the closed error for every kind after Close
+\* (ecf30968c refuses only ForkSwitch, turns/machine.go 176). Mutation
+\* CloseNoRequestRefusal drops it."
+\* Literally: "CloseOn, not the mutation, Sealed, TopReq(p) and p has no
+\*   ticket at TopLv(p)."
+CloseRefuses(p) ==
+    /\ CloseOn /\ "CloseNoRequestRefusal" \notin Mut
+    /\ Sealed /\ TopReq(p) /\ ~Queued(p, TopLv(p))
 
 \* In English: "Process p joins the queue for the turns its step needs and
 \* has not yet requested (the Request input; the boundary ticket first). A
@@ -824,6 +891,7 @@ SealRefusesRequest ==
 TurnReq(p) ==
     /\ \E lv \in NeedTurns(p) : ~Queued(p, lv)
     /\ ~(p = "peer" /\ SealRefusesRequest)
+    /\ ~CloseRefuses(p)
     /\ WriteAdmitted(p)
     /\ "FuseTurn" \in Mut => ~GrantReady(p)
     /\ waitq' = waitq
@@ -2027,7 +2095,7 @@ PeerLockW ==
 \*   AfterChk."
 PeerSealCheck ==
     /\ pc["peer"] = "p_sealchk"
-    /\ IF Sealed
+    /\ IF Stored
        THEN /\ ReleaseT(Holds("peer"))
             /\ undoQ' = [undoQ EXCEPT !["peer"] = <<>>]
             /\ Goto("peer", "done")
@@ -3215,7 +3283,7 @@ SealVars == <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, queue, res,
 \* Literally: "closer is idle; it goes to c_bq, or to c_sealed under the
 \*   mutation."
 CloseSealReq ==
-    /\ SealOn
+    /\ SealOn /\ ~CloseOn
     /\ pc["closer"] = "c_idle"
     /\ Goto("closer", IF "SealNoBoundary" \in Mut THEN "c_sealed" ELSE "c_bq")
     /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
@@ -3235,10 +3303,57 @@ CloseSealGrant ==
 \* Literally: "closer is at c_held; it releases the boundary turn and goes to
 \*   c_sealed."
 CloseSealRel ==
+    /\ ~CloseOn
     /\ pc["closer"] = "c_held"
     /\ ReleaseT({"rbm"})
     /\ Goto("closer", "c_sealed")
     /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED SealVars
+
+\* In English: "Close feature: tip.Close's one input (turns.Machine.Close in the
+\* design). Every later top-level request is refused from here on (Sealed),
+\* and every queued ticket is refused now: its waiter's StartTurn returns the
+\* closed error and the goroutine stops (it releases what it holds and ends).
+\* A write ticket of the boundary's holder (RequestWithin) is kept: that
+\* holder's rollback runs whole. Close takes no turn. The input runs on a
+\* settled machine (Go grants inside Leave, so no level is free with a ticket
+\* waiting). CloseKeepsQueue refuses only later requests."
+\* Literally: "closer is at c_idle; no free level has a ticket; gone is every
+\*   process with a ticket other than the boundary holder's write; unless
+\*   CloseKeepsQueue, waitq next keeps only the boundary holder's write
+\*   ticket and each process in gone releases its locks and goes to done;
+\*   closer goes to c_held."
+CloseInput ==
+    /\ CloseOn
+    /\ pc["closer"] = "c_idle"
+    /\ \A lv \in {"b", "w"} :
+          Free(IF lv = "b" THEN "rbm" ELSE "tem") => NoTicketAt(lv)
+    /\ LET kept(t) == t.lv = "w" /\ t.who = boundary
+           gone == IF "CloseKeepsQueue" \in Mut THEN {}
+                  ELSE {waitq[i].who : i \in {j \in 1..Len(waitq) :
+                                                  ~kept(waitq[j])}}
+       IN /\ waitq' = IF "CloseKeepsQueue" \in Mut THEN waitq
+                      ELSE SelectSeq(waitq, kept)
+          /\ owner' = [l \in Locks |-> IF owner[l] \in gone THEN "none"
+                                                          ELSE owner[l]]
+          /\ pc' = [p \in Procs |-> IF p \in gone THEN "done"
+                                    ELSE IF p = "closer" THEN "c_held"
+                                    ELSE pc[p]]
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed, stage, mi, ms>>
+    /\ UNCHANGED SealVars
+
+\* In English: "Close feature: tip.Close waits until no turn is held (the
+\* chunk holding the write turn commits and runs its steps; a rollback holding
+\* the boundary, granted before Close, finishes), then returns; the facade
+\* stores closed. CloseNoDrain returns without waiting."
+\* Literally: "closer is at c_held; both turns are free (or the mutation);
+\*   closer goes to c_sealed."
+CloseDrained ==
+    /\ CloseOn
+    /\ pc["closer"] = "c_held"
+    /\ "CloseNoDrain" \in Mut \/ (Free("rbm") /\ Free("tem"))
+    /\ Goto("closer", "c_sealed")
+    /\ UNCHANGED <<lane, rlocks, rres, rcg, closed>> /\ UNCHANGED OtherVars
+    /\ UNCHANGED turn
 
 \* In English: "Any sealing step of Close."
 \* Literally: "the disjunction of its actions and its ticket request."
@@ -3249,6 +3364,8 @@ CloseSeal ==
                                 THEN [input |-> [op |-> "Seal", by |-> "closer"]]
                                 ELSE Sh("CloseSealGrant", "closer")
     \/ CloseSealRel /\ act' = TurnAct("closer", Sh("CloseSealRel", "closer"))
+    \/ CloseInput /\ act' = [input |-> [op |-> "Close", by |-> "closer"]]
+    \/ CloseDrained /\ act' = Sh("CloseDrained", "closer")
     \/ TurnReq("closer") /\ act' = TurnAct("closer", Sh("TurnReq", "closer"))
 
 \* In English: "Close returns once every worker has exited."
@@ -3330,6 +3447,29 @@ EarlyLeave(p) ==
                    okChunk, okPost, okPostCom, okSets, okExcl, stage, waitq,
                    mi, ms>>
 
+\* In English: "Close feature: p's top-level request is refused (CloseRefuses):
+\* it releases what it holds and ends, as a goroutine whose call returned the
+\* closed error stops quietly. Its act is the Request with refused = Closed,
+\* an input the coordinator refuses."
+\* Literally: "CloseRefuses(p); p releases its locks and goes to done; the
+\*   queue is unchanged."
+CloseOut(p) ==
+    /\ CloseRefuses(p)
+    /\ ReleaseT(Holds(p))
+    /\ Goto(p, "done")
+    /\ UNCHANGED <<chain, nextId, dur, cur, gen, csnap, tsnap, pubSet, rlocks,
+                   queue, res, out, wjob, wi, wcom, wset, open, lane, evHist,
+                   applyLog, setHas, batch, snap, cand, rbP, rbTip, undoQ, sj,
+                   rres, rcg, closed, okDurable, okMono, okChunk, okPost,
+                   okPostCom, okSets, okExcl>>
+
+\* In English: "The act of a refused request: the Request input with its kind
+\* and refused = Closed."
+\* Literally: "a Request record of p at TopLv(p) with ReqKind and refused."
+RefusedAct(p) ==
+    [input |-> [op |-> "Request", by |-> p, level |-> LvName(TopLv(p)),
+                kind |-> ReqKind(p, TopLv(p)), refused |-> "Closed"]]
+
 \* In English: "Some goroutine takes a step."
 \* Literally: "the disjunction of every action of every goroutine."
 Core ==
@@ -3344,6 +3484,7 @@ Core ==
     \/ Subscribe
     \/ Close
     \/ \E p \in RbProcs : EarlyLeave(p) /\ act' = Sh("EarlyLeave", p)
+    \/ \E p \in {"apply", "peer", "recov"} : CloseOut(p) /\ act' = RefusedAct(p)
     \/ AsyncSets /\ act' = Sh("AsyncSets", "async")
 
 \* In English: "The rollover's state follows the apply goroutine's step, so no
@@ -3619,20 +3760,28 @@ InsertExcluded ==
     [][nextId' # nextId => owner["ins"] \in {"none", "ext"}]_vars
 
 \* In English: "Once everything has run, the published tip is the durable
-\* tip."
-\* Literally: "Terminated implies tsnap's tip is dur."
-ConvergedTip == (Terminated /\ closed # "refused") => tsnap.tip = dur
+\* tip. Close feature: when Close refused the apply goroutine's heal (the
+\* iterator rollback that repairs a stale publish, F-W1), the published tip is
+\* the in-memory tip and the durable tip may differ; start-up reads the
+\* durable tip. HealNeeded at the end means exactly that, because the apply
+\* goroutine ends normally only with cur = dur on the chain (ApplyDone)."
+\* Literally: "Terminated (and no pool refusal) implies tsnap's tip is cur
+\*   when CloseOn and HealNeeded, and dur otherwise."
+ConvergedTip ==
+    (Terminated /\ closed # "refused")
+        => tsnap.tip = IF CloseOn /\ HealNeeded THEN cur ELSE dur
 
 \* In English: "Once everything has run, the subscriber's view of the lane
 \* (blocks with more Applies than Undos) is the durable ledger."
 \* Literally: "Terminated implies: the set of applied blocks b whose Apply
 \*   count in evHist exceeds their Undo count equals the set of dur's
-\*   blocks."
+\*   blocks (cur's, after a heal refused by Close, as ConvergedTip)."
 ConvergedEvents ==
     (Terminated /\ closed # "refused") =>
         {b \in Range(applyLog) :
             CountBefore(Len(evHist) + 1, "apply", b)
-              > CountBefore(Len(evHist) + 1, "undo", b)} = Range(dur)
+              > CountBefore(Len(evHist) + 1, "undo", b)}
+          = Range(IF CloseOn /\ HealNeeded THEN cur ELSE dur)
 
 \* In English: "Machine plan: while a process runs its transaction's
 \* post-commit steps it holds the write turn (the shell may release its lock
@@ -3757,7 +3906,7 @@ BoundaryMatchesProgram ==
     Machine =>
         /\ (boundary = "peer" <=> pc["peer"] \notin {"p_idle", "p_bq", "done"})
         /\ (boundary = "recov" <=> pc["recov"] \notin {"q_idle", "q_bq", "done"})
-        /\ (boundary = "closer" <=> pc["closer"] = "c_held")
+        /\ (boundary = "closer" <=> pc["closer"] = "c_held" /\ ~CloseOn)
         /\ ("IntentNoBoundary" \notin Mut =>
                (boundary = "intent" <=>
                   pc["intent"] \in {"i_wq", "i_run", "i_lw", "i_lb"}))
@@ -3820,7 +3969,7 @@ RolloverOnChain ==
 \*   p_pub2."
 SealExcludesSwitch ==
     ForkOn =>
-        (Sealed => pc["peer"] \notin {"p_undo", "p_read",
+        (Stored => pc["peer"] \notin {"p_undo", "p_read",
                                       "p_lockW2", "p_sub", "p_wait",
                                       "p_step", "p_pub1", "p_pub2"})
 
@@ -3836,13 +3985,19 @@ NoRequestAfterSeal ==
 \* never refuses. It fails when a switch reaches its check with the ledger
 \* sealed, which shows SealExcludesSwitch is not vacuous."
 \* Literally: "peer is not at p_sealchk while Sealed."
-SealNeverRefuses == ~(pc["peer"] = "p_sealchk" /\ Sealed)
+SealNeverRefuses == ~(pc["peer"] = "p_sealchk" /\ Stored)
 
 \* In English: "Probe, not a rule (a Bug config): no rollover reaches its
 \* publication. It fails when one does, which shows RolloverExcludesRollback
 \* and RolloverOnChain are not vacuous."
 \* Literally: "no state has a live rollover at a_pub2."
 RolloverNeverPublishes == ~(ro = "live" /\ pc["apply"] = "a_pub2")
+
+\* In English: "Probe, not a rule (a Bug config): Close never refuses a
+\* request. It fails when a top-level request meets the refusal, which shows
+\* NoWorkAfterClose and NoRequestAfterClose are not vacuous under Close."
+\* Literally: "no process p has CloseRefuses(p)."
+CloseNeverRefuses == \A p \in {"apply", "peer", "recov"} : ~CloseRefuses(p)
 
 \* In English: "Probe, not a rule (a Bug config): no chunk runs its steps with
 \* two blocks. It fails when one does."
@@ -3910,4 +4065,36 @@ NeverGrantedEmpty == ~(pc["peer"] = "p_pick" /\ chain = <<>>)
 \* Literally: "intent at i_run or i_lw implies it holds the boundary."
 IntentHoldsBoundary ==
     pc["intent"] \in {"i_run", "i_lw"} => boundary = "intent"
+
+\* In English: "Seal or Close feature (P10 rule 3.5, NoWorkAfterClose): once
+\* the shell's refusal has run (Sealed), no new work is granted: no process
+\* but the closer is granted the boundary turn (a rollback, a rollover or the
+\* iterator rollback starting), and the chunk is not granted the write turn.
+\* The code at ecf30968c (Seal) breaks it with every kind but ForkSwitch;
+\* Close keeps it by refusing later requests and queued tickets.
+\* Literally: "always, when SealOn and Sealed, no step makes a process other
+\*   than closer the boundary holder, and no step gives apply the write turn
+\*   from a_lockW."
+NoWorkAfterClose ==
+    [][SealOn /\ Sealed =>
+         /\ ~(boundary' \notin {"none", "closer"} /\ boundary' # boundary)
+         /\ ~(pc["apply"] = "a_lockW" /\ write' = "apply" /\ write # "apply")]_allv
+
+\* In English: "Close feature: no top-level request joins the queue after the
+\* refusal (it is refused at the Request). Mutation CloseNoRequestRefusal."
+\* Literally: "always, when CloseOn and Sealed, no step adds a ticket of p at
+\*   TopLv(p) while p is at a top-level request."
+NoRequestAfterClose ==
+    [][CloseOn /\ Sealed =>
+         \A p \in {"apply", "peer", "recov"} :
+            ~(TopReq(p) /\ ~Queued(p, TopLv(p)) /\ Queued(p, TopLv(p))')]_allv
+
+\* In English: "Seal or Close feature (development-guidelines 0.11.0): once the
+\* shell's shutdown call has returned, no turn is held or queued, and none is
+\* granted later. Seal: markClosed returns with a chunk's write turn held and
+\* grants after it. Close: CloseNoDrain."
+\* Literally: "SealOn and ShellDone imply both turns are free and the queue is
+\*   empty."
+NoHandleAfterClose ==
+    SealOn /\ ShellDone => (Free("rbm") /\ Free("tem") /\ waitq = <<>>)
 =============================================================================
