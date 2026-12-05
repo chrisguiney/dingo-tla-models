@@ -3,7 +3,7 @@
  "divergeAt": 6,
  "kind": "counterexample",
  "spec": "LedgerLeaf",
- "specHash": "a053553438e463edb4b2fc1bc4e62c8869fb26b8435cf1557ecf3bbbace2b153",
+ "specHash": "ec75baf58a92185c5dc6b0d6e49d530f94233647c0ae5a0fd2487b1955de92c1",
  "steps": [
   {
    "action": {
@@ -127,14 +127,20 @@
   },
   {
    "action": {
-    "by": "w1",
-    "shell": "Start"
+    "input": {
+     "by": "p1",
+     "gen": 1,
+     "op": "Pin"
+    }
    },
    "i": 2,
    "state": {
     "act": {
-     "by": "w1",
-     "shell": "Start"
+     "input": {
+      "by": "p1",
+      "gen": 1,
+      "op": "Pin"
+     }
     },
     "durable": 0,
     "fr": [],
@@ -143,12 +149,12 @@
     "lr": [],
     "lw": "none",
     "pinGen": {
-     "p1": 0,
+     "p1": 1,
      "p2": 0
     },
-    "pins": 0,
+    "pins": 1,
     "ppc": {
-     "p1": "Req",
+     "p1": "Held",
      "p2": "Try"
     },
     "pseq": {
@@ -159,7 +165,7 @@
     "pubDur": 0,
     "queue": [],
     "rounds": {
-     "w1": 1,
+     "w1": 2,
      "w2": 2
     },
     "seq": 0,
@@ -181,27 +187,21 @@
      "tk": 0
     },
     "wpc": {
-     "w1": "Begin",
+     "w1": "Idle",
      "w2": "Idle"
     }
    }
   },
   {
    "action": {
-    "input": {
-     "by": "p1",
-     "gen": 1,
-     "op": "Pin"
-    }
+    "by": "w1",
+    "shell": "Start"
    },
    "i": 3,
    "state": {
     "act": {
-     "input": {
-      "by": "p1",
-      "gen": 1,
-      "op": "Pin"
-     }
+     "by": "w1",
+     "shell": "Start"
     },
     "durable": 0,
     "fr": [],

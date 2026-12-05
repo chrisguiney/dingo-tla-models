@@ -307,9 +307,13 @@ def project_leaf(d):
 
 def project_write(d):
     """The turns view of each step: who holds each level and as which kind,
-    how many wait, whether Close has sealed, and whether the grants a Request
+    how many wait, the write turn's stage (View.Stage: none, entered, committing, stepping, stepped),
+    whether Close has sealed, and whether the grants a Request
     or Leave causes have been made (settled)."""
     kinds = {}  # (process, level) -> kind of its latest Request
+    # Only a config with Seal in its mutations stores the flag; in the others
+    # the closer's pc still reaches c_wait and done, which are not a seal.
+    seal_cfg = "Seal" in d["config"]
     out = []
     for s in d["steps"]:
         inp = (s["action"] or {}).get("input")
@@ -323,7 +327,8 @@ def project_write(d):
             name = "Boundary" if lv == "b" else "Write"
             t[key] = None if who == "none" else [who, kinds.get((who, name))]
         t["waiting"] = [sum(1 for k in waitq if k["lv"] == lv) for lv in ("b", "w")]
-        t["sealed"] = st["pc"]["closer"] in SEALED_PCS
+        t["stage"] = st["stage"]
+        t["sealed"] = seal_cfg and st["pc"]["closer"] in SEALED_PCS
         t["settled"] = not any(t[k] is None and t["waiting"][i] > 0
                                for i, k in enumerate(("b", "w")))
         out.append(t)
