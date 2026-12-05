@@ -8,7 +8,8 @@ item Q24 of the LedgerState refactor: fold `tip.Shell.Seal` into a single
 `Close`").
 
 Spec: `TipClose.tla`. Dingo source: `ledgerstate-writer` worktree at
-**`ecf30968c`** (the Seal shape), plus the kept-open validation transition of
+**`ecf30968c`** (the Seal shape; re-read for Q24b at **`8c87b0061`**, where
+the cited lines are unchanged), plus the kept-open validation transition of
 `d3cc63596` as merged at `771d2e7df` (`ledger/state.go` 4872-4877, 5097-5110,
 5225). No reference implementation has this shell; every rule here is
 UNSOURCED against cardano-node and read from the Go code and the guidelines.
@@ -141,17 +142,115 @@ The seal shape has more states than the close shape on the same constants
 pins keep interleaving with the rest of Close; under Close, every later
 request ends at its refusal.
 
+## Q24b: the ordered Close (the user's rulings)
+
+The rulings on the first pass: Close means Close (after it returns the
+published tip is the durable tip), reached by close order; Close may wait,
+but write holders must respect its deadline; the machines track holders as
+state and need one `Close` input; the fence is machine state. The features
+(switches in `Mut`) `Ordered`, `OneInput`, `Deadline`, `Lane` and
+`MachineFence` model them; without them the spec is the first pass, and
+every first-pass config keeps its verdict and state count.
+
+`LedgerState.Close` as one ordered sequence (`Ordered`):
+
+| # | Closer step (pc) | What it does | Go (design) |
+| --- | --- | --- | --- |
+| 1 | `CloseStop` (`c_idle` -> `c_stop`) | one deadline armed (`DeadlineFire` may fire from here on); the rollback sources (`rb`, `fork`) start nothing new (`Stopping`) | compute the deadline; refuse new rollbacks; unsubscribe the chain-sync handlers |
+| 2 | `CloseRollbacks` (`c_stop` -> `c_apply`) | join `rb` and `fork`: a rollback granted its boundary runs whole and publishes; then the apply loop and the turnless transitions (`val`) start nothing new (`ApplyStopping`) | `UnsubscribeAndWait`, `forkValidations.Wait`, reconcile and intent joined; cancel `processBlocks` |
+| 3 | `CloseProducers` (`c_apply` -> `c_ref`) | join `apply` and `val`: a chunk in its write turn commits, runs its steps and publishes (blocked on a stuck lane, it abandons the events once the deadline ends) | `processBlocksWG.Wait`; the joins are plain waits |
+| 4 | `CloseRefuse` (`c_ref` -> `c_hand`) | `tip.Close`'s one input (`OneInput`): refuse every new request, queued ticket and parked writer | `state.Machine.Close` |
+| 5 | `CloseReturn` (`c_hand` -> `c_store`) | wait until idle (no turn, transition, publication or pin), or until the deadline ends: then an error naming what is outstanding (`closeErr`) | `tip.Shell.Close` waits on the View |
+| 6 | `CloseStore` (`c_store` -> `c_join`) | store `closed` | `ls.closed.Store(true)` |
+| 7 | `CloseJoin` | the rest of Close (pool, clock, jobs) | as today, after step 6 |
+
+The order inside the producers (rollback sources before the apply loop) is
+shown in `LedgerWrite` (`MachineCloseApplyFirstBug`): `TipClose` has no
+tips, so the apply loop's heal of a rollback's stale publish is not here.
+
+New properties:
+
+| Property | Meaning | Ordered (pass) | Mutation that it catches |
+| --- | --- | --- | --- |
+| `NoLostPublish` (action) | a committed chunk's publication is never refused: `TipClose`'s form of `LedgerWrite`'s `ConvergedTip` | holds | the first pass's order (`TipCloseTipFirstLostPublishBug`) |
+| `CloseFindsIdle` (action) | `tip.Close`'s refusal finds no turn held or queued and no writer parked, admitted or publishing, so a second input would fire at once | holds | the first pass's order (`TipCloseTipFirstBusyBug`) |
+| `RollbackWhole` (action) | a rollback granted its boundary is never refused its transition or publication | holds | `OneInput` in the first pass's order (`TipCloseTipFirstOneInputBug`) |
+| `NoPinUnrepaired` | after a failed nonce repair no pin is granted (the published tip is not the repaired one) | holds (both fence forms) | `EndThenFence` (`TipCloseOrderedEndThenFenceBug`) |
+| `NoHandleAfterClose` (changed) | once Close returned without an error, no handle is outstanding; with the deadline ended it returns an error naming them (`closeErr`) | holds | as before |
+| `CloseReturns` (liveness, `FairSpec`) | Close returns, the lane stuck or not | holds (`TipCloseOrderedLive`, with `AllReturn`) | `IgnoreCtx` (`TipCloseOrderedIgnoreCtxBug`); no deadline at all deadlocks (`TipCloseOrderedNoDeadlineBug`) |
+
+Probe: `TipCloseOrderedAbandonProbeBug` (`NeverAbandons`) shows a holder on
+a stuck lane abandons once the deadline ends, so the deadline path is
+reached in the pass configs.
+
+One input against two (`OneInput`, the ruling's question "do the machines
+need to know about handles?"): with the ordered Close, `TipCloseOrdered`
+(one input) and `TipCloseOrderedTwoInput` pass the same invariants and
+properties, `CloseFindsIdle` included: at the refusal nothing is held, so
+the two-input shape's second input would fire at its first chance (28,645
+against 28,695 states, the difference being the extra closer step). In
+the first pass's order one input fails `RollbackWhole`, which is why the
+first pass had two.
+
+The fence (`MachineFence`): the failed repair calls `Shell.Fence()` (the
+machine sets `fenced`) and then `Transition.End()`; `TipCloseOrderedMachineFence`
+passes. The order is load-bearing: `End` first opens a window in which a
+pin is granted against the un-repaired tip (`EndThenFence`).
+
+### Results (Q24b)
+
+`-workers 12`, heap 6g, TLC 2.19, one run at a time; `Chunks = 2`, every
+process on and `Keep = TRUE` unless the config says otherwise.
+
+| Config | Expected | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `TipCloseOrdered` (`TypeOK NoHandleAfterClose NoLateGrant QueuedRefused NoWorkAfterClose NoPinUnrepaired`; `ClosedStable NoLostPublish RollbackWhole CloseFindsIdle`) | pass | ok | 28,645 | 29 | 1s |
+| `TipCloseOrderedLive` (`CloseReturns AllReturn`) | pass | ok | 28,645 | 29 | 2s |
+| `TipCloseOrderedTwoInput` (as `TipCloseOrdered`) | pass | ok | 28,695 | 30 | 1s |
+| `TipCloseOrderedMachineFence` (as `TipCloseOrdered`) | pass | ok | 30,277 | 30 | 1s |
+| `TipCloseOrderedEndThenFenceBug` | Bug | fails `NoPinUnrepaired` | 87 | 16 | 1s |
+| `TipCloseOrderedIgnoreCtxBug` (`CHECK_DEADLOCK FALSE`, reason in the cfg) | Bug | fails `CloseReturns` (apply at `a_lane`, closer at `c_apply`) | 1,328 | 10 (trace) | 1s |
+| `TipCloseOrderedNoDeadlineBug` | Bug | deadlock (apply at `a_lane`, closer at `c_stop`) | 517 | 11 | 1s |
+| `TipCloseOrderedAbandonProbeBug` | probe | fails `NeverAbandons` | 283 | 8 | 1s |
+| `TipCloseTipFirstLostPublishBug` | Bug | fails `NoLostPublish` | 1,489 | 9 | 1s |
+| `TipCloseTipFirstBusyBug` | Bug | fails `CloseFindsIdle` | 228 | 7 | 1s |
+| `TipCloseTipFirstOneInputBug` | Bug | fails `RollbackWhole` | 87 | 10 | 1s |
+
+Before (`fea9c67`) against after on identical constants: every first-pass
+config was rerun on this spec with its verdict unchanged; the pass configs
+keep their counts (`TipCloseSeal` 80,873 / 29, `TipCloseTarget` and
+`TipCloseTargetLive` 22,856 / 29). The new variables (`ctxDone`,
+`laneStuck`, `closeErr`, `unrep`) are constant in those configs or follow
+from existing ones (`unrep` with `fenced` or the kept transition), so they
+add no state. The ordered Close on the same constants plus `Ordered`,
+`OneInput`, `Deadline`, `Lane`: 28,645 states (+25% over `TipCloseTarget`:
+the deadline's timing and the lane's two initial states, against the
+requests the ordered Close no longer refuses).
+
+### Classification of the modelled Go (8c87b0061)
+
+| Function | Status |
+| --- | --- |
+| `LedgerState.Close` (`state.go` 3442-3770) | modelled as the ordered sequence (a design; today's order is `TipCloseSeal*`): `NoLostPublish`, `CloseFindsIdle`, `CloseReturns`; `ConvergedTip` in `LedgerWrite` |
+| `markClosed`, `Shell.Seal`, `turns.Machine.Seal` | modelled (today): the `TipCloseSeal*Bug` configs |
+| `withRollbackBoundary`, `startWrite`, `startWriteIn` (`tip_turns.go` 126-175): uncancellable turn waits | modelled: turn waits never observe the deadline; every wait ends by grant (holders release) or refusal |
+| `submitBlockApplyDBTxn` (`tip_commit.go` 37-91) and the ordered-lane publish (`block_event.go` 466-479) | modelled as the write holder (`a_w`, `a_lane`); the lane publish observes `publishCtx` today, which Close cancels at its top (`state.go` 3491), not at the deadline |
+| `SubmitAsyncDBOperation` wait for the pool (`state.go` 377-395, called from `submitDBTxnOperation` 412-431) | gap: takes no context; not modelled under the deadline (the pool runs until step 7) |
+| `Shell.awaitWriter` (`shell.go` 436-450) | modelled as the parked writer; a gap for the deadline: it does not observe its context (it is never blocked on a producer once producers are joined) |
+| `beginTxValidationTransition` (`tip_transition.go` 18-27) | modelled (`val`); stopped with the apply loop |
+| the failed nonce repair (`state.go` ~5101 at `771d2e7df`) | modelled: `Transition.Fence()` or `Shell.Fence()` then `End` (`NoPinUnrepaired`) |
+| `ls.closed` reader at `state.go` 4849 | documented: under the ordered Close a rollback never sees `closed` set (`ClosedStable`); the read stays and returns an error |
+| the 21 other `closed` readers | gap (read, not modelled) |
+
 ## Not modelled
 
-- The context deadline of `Close(ctx)`: the waits are unbounded, so a wait
-  that cannot end is a deadlock here. In Go the deadline ends it and the
-  error names the outstanding handles.
-- A chunk holding the write turn blocked on a full ordered lane (F-W5): the
-  lane drains in `LedgerWrite`; a subscriber that never drains would hold
-  Close until its deadline. See `DESIGN-Q24-close.md` (open question 3).
+- The deadline is modelled only under `Deadline`: it is a flag a timer sets
+  once Close began, not wall-clock time. Without it the waits are
+  unbounded, so a wait that cannot end is a deadlock.
+- The events a holder abandons at the deadline (`a_lane`) are not tracked
+  here; `LedgerWrite`'s `ConvergedEvents` is the property they break, and
+  Close then returns an error.
 - The publication refused to a chunk that left its write turn after
-  `CloseDrainTurns`: modelled (the chunk ends `refused`); its consequence,
-  the published tip one chunk behind the durable tip after Close, is not a
-  property here.
+  `CloseDrainTurns` in the first pass's order: now `NoLostPublish`.
 - `End()` after Close (a no-op or the closed error): not modelled; a Go
   table test.

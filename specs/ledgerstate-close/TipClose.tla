@@ -25,6 +25,32 @@
 (*     failed, state.go ~5101 at 771d2e7df) is ended by a Poison input     *)
 (*     that turns it into permanent machine state (fenced).                *)
 (*                                                                         *)
+(*   Q24b, the user's rulings on the first pass (the close shape with the  *)
+(*     features below in Mut; Go re-read at dingo ledgerstate-writer       *)
+(*     8c87b0061, where the lines cited here hold unchanged):              *)
+(*     Ordered     LedgerState.Close is one ordered sequence: stop the     *)
+(*                 rollback sources and join them, stop the apply loop and *)
+(*                 the turnless transitions and join them (their in-flight *)
+(*                 write turns finish and publish), then tip.Close, then   *)
+(*                 store closed. Without it: the first pass's order        *)
+(*                 (tip.Close first, the producers run on until refused).  *)
+(*     OneInput    tip.Close is one machine input: refuse every new        *)
+(*                 request (turns and handles), every queued ticket and    *)
+(*                 every parked writer; then wait until idle. Without it:  *)
+(*                 two inputs (refuse turns; once no turn is held, refuse  *)
+(*                 handles).                                               *)
+(*     Deadline    Close's one deadline (ctx) is armed at its first step   *)
+(*                 and may end at any later time; tip.Close's waits end    *)
+(*                 with an error naming what is outstanding.               *)
+(*     Lane        a chunk holding the write turn may block on a full      *)
+(*                 ordered lane (F-W5) whose subscriber never drains       *)
+(*                 (laneStuck); it abandons the publish once the deadline  *)
+(*                 ends (mutation IgnoreCtx: it does not).                 *)
+(*     MachineFence  the failed nonce repair calls Shell.Fence() (machine  *)
+(*                 state) and then Transition.End(); without it, the       *)
+(*                 first pass's Transition.Fence() (one input). Mutation   *)
+(*                 EndThenFence swaps the two calls.                       *)
+(*                                                                         *)
 (* Goroutines (each is a process, one step per shell input or local step): *)
 (*   apply   the apply loop: Chunks chunks, each Request(Write, Chunk)     *)
 (*           (tip_commit.go 37-91), commit inside the turn, End, then      *)
@@ -46,8 +72,8 @@
 (* Leave is refused while it is open, so a wait for the turn is a wait for *)
 (* the commit); the chain, the durable tip and every lock that is not a    *)
 (* turn; the downstream components' own Close (one join step); the        *)
-(* context deadline (Close's wait is modelled unbounded so that a wait     *)
-(* that never ends shows up as a deadlock).                                *)
+(* context deadline unless Deadline is on (without it Close's waits are    *)
+(* unbounded, so a wait that never ends shows up as a deadlock).           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -75,10 +101,23 @@ ASSUME {RbOn, ForkOn, PinOn, ValOn, Keep} \subseteq BOOLEAN
 \*                     caller's own Close turn
 \*   KeepOpen          the failed nonce repair leaves its transition open
 \*                     (the code at d3cc63596) instead of Poison
+\*   IgnoreCtx         a write holder blocked on the lane does not observe
+\*                     the ended deadline (needs Lane)
+\*   EndThenFence      the failed repair ends its transition before it
+\*                     fences (needs MachineFence)
+\* and the Q24b features of the header (Ordered, OneInput, Deadline, Lane,
+\* MachineFence), which are switches, not mutations.
 ASSUME Mut \subseteq {"CloseNoWait", "CloseKeepsQueue", "RefuseSwitchOnly",
                       "ClosedEarly", "CloseInTurn", "CloseInTurnExempt",
-                      "KeepOpen"}
+                      "KeepOpen", "IgnoreCtx", "EndThenFence",
+                      "Ordered", "OneInput", "Deadline", "Lane",
+                      "MachineFence"}
 ASSUME Shape = "seal" => Mut = {}
+ASSUME "IgnoreCtx" \in Mut => "Lane" \in Mut
+ASSUME "EndThenFence" \in Mut => "MachineFence" \in Mut
+\* The first pass's facade-turn mutations predate the ordered sequence.
+ASSUME "Ordered" \in Mut => Mut \cap {"CloseInTurn", "CloseInTurnExempt",
+                                      "ClosedEarly"} = {}
 
 VARIABLES
     pc,        \* process -> its label
@@ -101,11 +140,21 @@ VARIABLES
     lateReq,   \* processes whose pending ticket was requested after refT
     okLate,    \* no non-rollback request made after refT was granted
     okQueued,  \* no ticket queued before refT was granted after it
-    okWork     \* no rollback request made after refT was granted
+    okWork,    \* no rollback request made after refT was granted
+    ctxDone,   \* Deadline: Close's deadline has ended
+    laneStuck, \* Lane: the ordered lane's subscriber never drains
+    closeErr,  \* tip.Close returned an error (work outstanding at deadline)
+    unrep      \* the rollback's nonce repair failed: the published tip
+               \* must not be read as current until restart
 
 vars == <<pc, bHold, wHold, bq, wq, within, park, trans, pubw, pins, fenced,
           refT, refH, shellDone, closed, stopApply, n, lateReq, okLate,
-          okQueued, okWork>>
+          okQueued, okWork, ctxDone, laneStuck, closeErr, unrep>>
+
+\* In English: "Variables only the Q24b steps change: the deadline, the lane,
+\* tip.Close's error and the failed repair."
+\* Literally: "the tuple of those four."
+QVars == <<ctxDone, laneStuck, closeErr, unrep>>
 
 \* In English: "The goroutines of the model."
 \* Literally: "the set of the six process names."
@@ -135,6 +184,30 @@ M(m) == m \in Mut
 \* around tip.Close (either mutation)."
 \* Literally: "CloseInTurn or CloseInTurnExempt is on."
 InTurn == M("CloseInTurn") \/ M("CloseInTurnExempt")
+
+\* In English: "Ordered Close has begun: the rollback sources (rb, fork) are
+\* told to stop and start nothing new (the facade refuses a new rollback;
+\* Go removes the chain-sync subscriptions and waits for their handlers,
+\* state.go 3666-3693 at 8c87b0061, and waits for fork switches, 3627)."
+\* Literally: "Ordered is on and the closer has left c_idle."
+Stopping == M("Ordered") /\ pc["closer"] # "c_idle"
+
+\* In English: "Ordered Close has joined the rollback sources and cancelled the
+\* apply loop and the turnless transitions (Go: processBlocksCancel, state.go
+\* 3572, today after markClosed). The order between the two groups matters
+\* only to the tips, which TipClose does not have: LedgerWrite shows it
+\* (MachineCloseApplyFirstBug)."
+\* Literally: "Ordered and the closer is past c_idle and c_stop."
+ApplyStopping == M("Ordered") /\ pc["closer"] \notin {"c_idle", "c_stop"}
+
+\* In English: "No turn is held or queued and no writer is parked, admitted
+\* or publishing: what tip.Close would otherwise have to wait for. Pins are
+\* not counted: header admission is not a producer."
+\* Literally: "both holders none, both queues and park empty, trans empty,
+\*   pubw none."
+TurnsIdle ==
+    /\ bHold = "none" /\ wHold = "none" /\ bq = <<>> /\ wq = <<>>
+    /\ park = <<>> /\ trans = {} /\ pubw = "none"
 
 \* In English: "The shell refuses process p's top-level turn request now.
 \* Seal shape: only the fork switch, once sealed (turns/machine.go 176).
@@ -181,7 +254,8 @@ Record(p, late) ==
 \* In English: "Variables a turn request or grant does not change."
 \* Literally: "the tuple of the handle and lifecycle variables."
 TurnFrame == <<within, park, trans, pubw, pins, fenced, refT, refH,
-               shellDone, closed, stopApply, n>>
+               shellDone, closed, stopApply, n, ctxDone, laneStuck, closeErr,
+               unrep>>
 
 \* In English: "Process p requests the boundary turn (top-level) and moves to
 \* lq while queued or lh when granted at once; a refused request moves it to
@@ -255,19 +329,21 @@ WriterNext(p) == park # <<>> /\ Head(park) = p /\ pins = {} /\ pubw = "none"
 \* In English: "Variables a writer step leaves alone."
 \* Literally: "the tuple of the turn and lifecycle variables."
 WrFrame == <<bHold, wHold, bq, wq, within, fenced, refT, refH, shellDone,
-             closed, stopApply, n, lateReq, okLate, okQueued, okWork>>
+             closed, stopApply, n, lateReq, okLate, okQueued, okWork, ctxDone,
+             laneStuck, closeErr, unrep>>
 
 ---------------------------------------------------------------------------
 (* The apply loop.                                                         *)
 
 \* In English: "The apply loop at rest: it stops when Close stopped it (seal
 \* shape) or its chunks are done; otherwise the next chunk requests the write
-\* turn (tip_commit.go 45)."
-\* Literally: "apply is at a_idle; if stopApply or n = Chunks it goes to done;
-\*   else ReqW(apply, a_wq, a_w)."
+\* turn (tip_commit.go 45). Ordered Close: once its context is cancelled
+\* (ApplyStopping) the loop starts no chunk and returns."
+\* Literally: "apply is at a_idle; if stopApply, n = Chunks or ApplyStopping
+\*   it goes to done; else ReqW(apply, a_wq, a_w)."
 ApplyNext ==
     /\ pc["apply"] = "a_idle"
-    /\ IF stopApply \/ n = Chunks
+    /\ IF stopApply \/ n = Chunks \/ ApplyStopping
        THEN /\ Goto("apply", "done")
             /\ UNCHANGED <<bHold, wHold, bq, wq, lateReq, okLate, okQueued,
                            okWork>>
@@ -279,10 +355,30 @@ ApplyNext ==
 ApplyGrant == GrantW("apply", "a_wq", "a_w")
 
 \* In English: "The chunk commits inside the write turn (StartCommit ..
-\* EndCommit, tip_commit.go 64) and ends the turn."
-\* Literally: "apply is at a_w; wHold next is none; apply goes to a_pub."
+\* EndCommit, tip_commit.go 64) and ends the turn. With Lane the post-commit
+\* steps, still inside the turn, publish the transaction events on the
+\* ordered lane first (a_lane)."
+\* Literally: "apply is at a_w; with Lane apply goes to a_lane; else wHold
+\*   next is none and apply goes to a_pub."
 ApplyCommit ==
     /\ pc["apply"] = "a_w"
+    /\ IF M("Lane")
+       THEN Goto("apply", "a_lane") /\ UNCHANGED wHold
+       ELSE wHold' = "none" /\ Goto("apply", "a_pub")
+    /\ UNCHANGED <<bHold, bq, wq, lateReq, okLate, okQueued, okWork>>
+    /\ UNCHANGED TurnFrame
+
+\* In English: "Lane: the chunk's ledger.tx events go out on the ordered lane
+\* while it holds the write turn (PublishOrderedContext, block_event.go
+\* 471-479 at 8c87b0061). A lane whose subscriber drains lets it go on; a
+\* stuck lane blocks it until Close's deadline ends, when it abandons the
+\* events (the publish context ends) and goes on to leave the turn and
+\* publish the snapshot. IgnoreCtx: it never abandons."
+\* Literally: "apply is at a_lane; the lane is not stuck, or ctxDone and not
+\*   IgnoreCtx; wHold next is none; apply goes to a_pub."
+ApplyLane ==
+    /\ pc["apply"] = "a_lane"
+    /\ ~laneStuck \/ (ctxDone /\ ~M("IgnoreCtx"))
     /\ wHold' = "none" /\ Goto("apply", "a_pub")
     /\ UNCHANGED <<bHold, bq, wq, lateReq, okLate, okQueued, okWork>>
     /\ UNCHANGED TurnFrame
@@ -319,20 +415,28 @@ ApplyPubEnd ==
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pins, fenced,
                    refT, refH, shellDone, closed, stopApply, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "Any step of the apply loop."
 \* Literally: "one of the apply actions."
-Apply == ApplyNext \/ ApplyGrant \/ ApplyCommit \/ ApplyPub \/ ApplyPubGrant \/ ApplyPubEnd
+Apply == ApplyNext \/ ApplyGrant \/ ApplyCommit \/ ApplyLane \/ ApplyPub
+         \/ ApplyPubGrant \/ ApplyPubEnd
 
 ---------------------------------------------------------------------------
 (* The rollback.                                                           *)
 
 \* In English: "The rollback requests the boundary turn
-\* (withRollbackBoundary, tip_turns.go 131: an uncancellable wait)."
-\* Literally: "rb is at r_idle; ReqB(rb, r_bq, r_b)."
+\* (withRollbackBoundary, tip_turns.go 131: an uncancellable wait). Once
+\* ordered Close is Stopping it does not start."
+\* Literally: "rb is at r_idle; if Stopping it goes to done, else ReqB(rb,
+\*   r_bq, r_b)."
 RbReq ==
     /\ pc["rb"] = "r_idle"
-    /\ ReqB("rb", "r_bq", "r_b")
+    /\ IF Stopping
+       THEN /\ Goto("rb", "done")
+            /\ UNCHANGED <<bHold, wHold, bq, wq, lateReq, okLate, okQueued,
+                           okWork>>
+       ELSE ReqB("rb", "r_bq", "r_b")
     /\ UNCHANGED TurnFrame
 
 \* In English: "The rollback is granted the boundary turn."
@@ -340,16 +444,19 @@ RbReq ==
 RbGrantB == GrantB("rb", "r_bq", "r_b")
 
 \* In English: "Inside the boundary the rollback opens the validation
-\* transition (state.go 4872 at 771d2e7df). It holds a turn, so the shell
-\* never refuses it: refH is set only once no turn is held."
-\* Literally: "rb is at r_b; if WriterFree, trans next has rb and rb goes to
-\*   r_t; else rb joins park at r_tw."
+\* transition (state.go 4872 at 771d2e7df). The machine refuses it once it
+\* refuses handles (refH), turn or no turn; with two inputs refH is set only
+\* once no turn is held, so a holder never meets it, but one input in the
+\* first pass's order refuses it mid-rollback (RollbackWhole)."
+\* Literally: "rb is at r_b; if refH it goes to refused; if WriterFree, trans
+\*   next has rb and rb goes to r_t; else rb joins park at r_tw."
 RbTrans ==
     /\ pc["rb"] = "r_b"
-    /\ IF WriterFree
-       THEN trans' = trans \cup {"rb"} /\ Goto("rb", "r_t") /\ UNCHANGED park
-       ELSE park' = Append(park, "rb") /\ Goto("rb", "r_tw")
-            /\ UNCHANGED trans
+    /\ CASE refH -> Goto("rb", "refused") /\ UNCHANGED <<park, trans>>
+         [] WriterFree -> trans' = trans \cup {"rb"} /\ Goto("rb", "r_t")
+                          /\ UNCHANGED park
+         [] OTHER -> park' = Append(park, "rb") /\ Goto("rb", "r_tw")
+                     /\ UNCHANGED trans
     /\ UNCHANGED <<pubw, pins>> /\ UNCHANGED WrFrame
 
 \* In English: "The parked transition is admitted."
@@ -375,6 +482,7 @@ RbReqW ==
     /\ UNCHANGED <<bHold, bq, park, trans, pubw, pins, fenced, refT, refH,
                    shellDone, closed, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "The rollback's write turn is granted."
 \* Literally: "GrantW(rb, r_wq, r_w)."
@@ -390,6 +498,7 @@ RbCommit ==
     /\ UNCHANGED <<bHold, bq, wq, park, trans, pubw, pins, fenced, refT, refH,
                    shellDone, closed, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "The nonce repair (reconstructTruncateGapBlockNonces). On
 \* success the rollback goes on to publish. With Keep it may fail; then the
@@ -398,30 +507,65 @@ RbCommit ==
 \* open for good (KeepOpen, and the seal shape); the close shape ends it with
 \* Poison, which sets the shell's fenced state instead. Either way the
 \* rollback then leaves its boundary."
-\* Literally: "rb is at r_x; either it goes to r_pub, or (Keep) it goes to
-\*   r_lb with trans unchanged (seal or KeepOpen) or with trans losing rb
-\*   and fenced next true (Poison)."
+\* Q24b MachineFence: the fence is machine state set by its own input
+\* (Shell.Fence()), and the transition then ends normally
+\* (Transition.End()): two steps, fence first (r_fend). EndThenFence swaps
+\* them (r_fset). Every failed repair sets unrep."
+\* Literally: "rb is at r_x; either it goes to r_pub, or (Keep) unrep next is
+\*   true and: seal or KeepOpen, trans unchanged, rb at r_lb; MachineFence,
+\*   fenced next true and rb at r_fend (EndThenFence: trans loses rb and rb
+\*   at r_fset); otherwise trans loses rb, fenced next true, rb at r_lb
+\*   (Poison, the first pass's Transition.Fence())."
 RbRepair ==
     /\ pc["rb"] = "r_x"
-    /\ \/ /\ Goto("rb", "r_pub") /\ UNCHANGED <<trans, fenced>>
+    /\ \/ /\ Goto("rb", "r_pub") /\ UNCHANGED <<trans, fenced, unrep>>
        \/ /\ Keep
-          /\ Goto("rb", "r_lb")
-          /\ IF Shape = "seal" \/ M("KeepOpen")
-             THEN UNCHANGED <<trans, fenced>>
-             ELSE trans' = trans \ {"rb"} /\ fenced' = TRUE
+          /\ unrep' = TRUE
+          /\ CASE Shape = "seal" \/ M("KeepOpen") ->
+                    Goto("rb", "r_lb") /\ UNCHANGED <<trans, fenced>>
+               [] M("EndThenFence") ->
+                    /\ Goto("rb", "r_fset") /\ trans' = trans \ {"rb"}
+                    /\ UNCHANGED fenced
+               [] M("MachineFence") ->
+                    Goto("rb", "r_fend") /\ fenced' = TRUE /\ UNCHANGED trans
+               [] OTHER ->
+                    /\ Goto("rb", "r_lb") /\ trans' = trans \ {"rb"}
+                    /\ fenced' = TRUE
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, pubw, pins, refT, refH,
                    shellDone, closed, stopApply, n, lateReq, okLate, okQueued,
-                   okWork>>
+                   okWork, ctxDone, laneStuck, closeErr>>
+
+\* In English: "MachineFence: after Shell.Fence() the rollback ends its
+\* transition (Transition.End()); validation stays fenced by machine state."
+\* Literally: "rb is at r_fend; trans loses rb; rb goes to r_lb."
+RbFenceEnd ==
+    /\ pc["rb"] = "r_fend"
+    /\ trans' = trans \ {"rb"} /\ Goto("rb", "r_lb")
+    /\ UNCHANGED <<park, pubw, pins>> /\ UNCHANGED WrFrame
+
+\* In English: "EndThenFence: the fence comes after the transition ended;
+\* between the two a header pin can be granted against the un-repaired
+\* published tip."
+\* Literally: "rb is at r_fset; fenced next true; rb goes to r_lb."
+RbFenceSet ==
+    /\ pc["rb"] = "r_fset"
+    /\ fenced' = TRUE /\ Goto("rb", "r_lb")
+    /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
+                   refT, refH, shellDone, closed, stopApply, n, lateReq,
+                   okLate, okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "The rollback publishes the restored tip (state.go 5219):
-\* admitted or parked. Holding a turn, it is never refused."
-\* Literally: "rb is at r_pub; if WriterFree pubw next is rb and rb goes to
-\*   r_p, else rb joins park at r_pw."
+\* refused once the machine refuses handles (as RbTrans), admitted or
+\* parked."
+\* Literally: "rb is at r_pub; if refH it goes to refused; if WriterFree pubw
+\*   next is rb and rb goes to r_p, else rb joins park at r_pw."
 RbPub ==
     /\ pc["rb"] = "r_pub"
-    /\ IF WriterFree
-       THEN pubw' = "rb" /\ Goto("rb", "r_p") /\ UNCHANGED park
-       ELSE park' = Append(park, "rb") /\ Goto("rb", "r_pw") /\ UNCHANGED pubw
+    /\ CASE refH -> Goto("rb", "refused") /\ UNCHANGED <<park, pubw>>
+         [] WriterFree -> pubw' = "rb" /\ Goto("rb", "r_p") /\ UNCHANGED park
+         [] OTHER -> park' = Append(park, "rb") /\ Goto("rb", "r_pw")
+                     /\ UNCHANGED pubw
     /\ UNCHANGED <<trans, pins>> /\ UNCHANGED WrFrame
 
 \* In English: "The rollback's parked publication is admitted."
@@ -454,19 +598,25 @@ RbLeave ==
 \* In English: "Any step of the rollback."
 \* Literally: "one of the rollback actions."
 Rb == RbReq \/ RbGrantB \/ RbTrans \/ RbTransGrant \/ RbReqW \/ RbGrantW
-      \/ RbCommit \/ RbRepair \/ RbPub \/ RbPubGrant \/ RbPubEnd \/ RbLeave
+      \/ RbCommit \/ RbRepair \/ RbFenceEnd \/ RbFenceSet \/ RbPub
+      \/ RbPubGrant \/ RbPubEnd \/ RbLeave
 
 ---------------------------------------------------------------------------
 (* The fork switch, header admission, the turnless validation transition. *)
 
 \* In English: "The fork switch reads closed first (fork_candidate.go 111)
 \* and gives up when it is set; otherwise it requests the boundary turn as
-\* ForkSwitch."
-\* Literally: "fork is at f_pre; if closed it goes to refused, else
-\*   ReqB(fork, f_bq, f_b)."
+\* ForkSwitch. Once ordered Close is Stopping the fork loop starts no
+\* switch."
+\* Literally: "fork is at f_pre; if Stopping it goes to done; if closed to
+\*   refused; else ReqB(fork, f_bq, f_b)."
 ForkReq ==
     /\ pc["fork"] = "f_pre"
-    /\ IF closed
+    /\ IF Stopping
+       THEN /\ Goto("fork", "done")
+            /\ UNCHANGED <<bHold, wHold, bq, wq, lateReq, okLate, okQueued,
+                           okWork>>
+       ELSE IF closed
        THEN /\ Goto("fork", "refused")
             /\ UNCHANGED <<bHold, wHold, bq, wq, lateReq, okLate, okQueued,
                            okWork>>
@@ -508,12 +658,16 @@ HdrEnd ==
 
 \* In English: "A turnless validation transition starts (StartTransition):
 \* refused once the shell refuses handles (close shape; today it cannot be
-\* refused), admitted at once, or parked."
-\* Literally: "val is at v_idle; if refH it goes to refused; if WriterFree
-\*   trans next has val and it goes to v_t; else it joins park at v_tw."
+\* refused), admitted at once, or parked. Its callers run on the apply loop
+\* and the rollbacks (mid_epoch_era.go 199, state.go 8882, 9469), so ordered
+\* Close stops it with the apply loop (ApplyStopping: it does not start)."
+\* Literally: "val is at v_idle; if ApplyStopping it goes to done; if refH to
+\*   refused; if WriterFree trans next has val and it goes to v_t; else it
+\*   joins park at v_tw."
 ValStart ==
     /\ pc["val"] = "v_idle"
-    /\ CASE refH -> Goto("val", "refused") /\ UNCHANGED <<park, trans>>
+    /\ CASE ApplyStopping -> Goto("val", "done") /\ UNCHANGED <<park, trans>>
+         [] refH -> Goto("val", "refused") /\ UNCHANGED <<park, trans>>
          [] WriterFree -> trans' = trans \cup {"val"} /\ Goto("val", "v_t")
                           /\ UNCHANGED park
          [] OTHER -> park' = Append(park, "val") /\ Goto("val", "v_tw")
@@ -561,6 +715,7 @@ SealStore ==
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
                    fenced, refH, shellDone, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "markClosed ends its turn and returns: the shell's only
 \* shutdown call is over, whatever else is held or queued."
@@ -572,6 +727,7 @@ SealEnd ==
     /\ UNCHANGED <<wHold, bq, wq, within, park, trans, pubw, pins, fenced,
                    refT, refH, closed, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "The rest of Close stops the pipeline and the apply loop
 \* (state.go 3522-3607): the loop stops at its next rest."
@@ -583,6 +739,7 @@ SealStop ==
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
                    fenced, refT, refH, shellDone, closed, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 ---------------------------------------------------------------------------
 (* Close, close shape (Q24).                                               *)
@@ -594,7 +751,7 @@ SealStop ==
 \*   c_bq, c_ref); else closer goes to c_ref, closed next true under
 \*   ClosedEarly."
 CloseStart ==
-    /\ Shape = "close" /\ pc["closer"] = "c_idle"
+    /\ Shape = "close" /\ ~M("Ordered") /\ pc["closer"] = "c_idle"
     /\ IF InTurn
        THEN /\ ReqB("closer", "c_bq", "c_ref")
             /\ UNCHANGED closed
@@ -604,6 +761,7 @@ CloseStart ==
                            okWork>>
     /\ UNCHANGED <<within, park, trans, pubw, pins, fenced, refT, refH,
                    shellDone, stopApply, n>>
+    /\ UNCHANGED QVars
 
 \* In English: "Under InTurn the facade's Close turn is granted."
 \* Literally: "close shape and GrantB(closer, c_bq, c_ref)."
@@ -613,32 +771,47 @@ CloseGrant == Shape = "close" /\ GrantB("closer", "c_bq", "c_ref")
 \* request is refused (refT), and every queued ticket is refused now, in
 \* queue order (their waiters return ErrClosed and stop). A write ticket
 \* inside a held boundary is kept: its boundary's holder must finish.
-\* CloseKeepsQueue refuses only later requests."
+\* CloseKeepsQueue refuses only later requests. OneInput (Q24b, the user's
+\* ruling 4): the same input also refuses new transitions, publications and
+\* pins (refH) and every parked writer, and the closer goes straight to its
+\* wait for idle (c_hand); there is no second input. Go: one
+\* state.Machine.Close input in place of CloseTurns and CloseHandles; the
+\* stage stays visible in the View (Closing, and the counts of holders,
+\* waiters, writers, transitions and pins)."
 \* Literally: "close shape, closer is at c_ref; refT next true; unless
 \*   CloseKeepsQueue, each process queued for a turn (not within) goes to
-\*   refusedq and leaves its queue; closer goes to c_turns."
+\*   refusedq and leaves its queue; under OneInput refH next true and each
+\*   parked process goes to refused with park emptied; closer goes to c_hand
+\*   under OneInput, else c_turns."
 CloseRefuse ==
     /\ Shape = "close" /\ pc["closer"] = "c_ref"
     /\ refT' = TRUE
-    /\ IF M("CloseKeepsQueue")
-       THEN UNCHANGED <<bq, wq>>
-            /\ pc' = [pc EXCEPT !["closer"] = "c_turns"]
-       ELSE LET out == (Elems(bq) \cup (Elems(wq) \ within)) \ {"closer"}
-                Keep2(e) == e \in within \/ e = "closer"
-            IN /\ bq' = SelectSeq(bq, Keep2)
-               /\ wq' = SelectSeq(wq, Keep2)
-               /\ pc' = [p \in Procs |-> IF p \in out THEN "refusedq"
-                                         ELSE IF p = "closer" THEN "c_turns"
-                                         ELSE pc[p]]
-    /\ UNCHANGED <<bHold, wHold, within, park, trans, pubw, pins, fenced,
-                   refH, shellDone, closed, stopApply, n, lateReq, okLate,
+    /\ LET nxt == IF M("OneInput") THEN "c_hand" ELSE "c_turns"
+           parked == IF M("OneInput") THEN Elems(park) ELSE {}
+           out == IF M("CloseKeepsQueue") THEN {}
+                  ELSE (Elems(bq) \cup (Elems(wq) \ within)) \ {"closer"}
+           Keep2(e) == e \in within \/ e = "closer"
+       IN /\ IF M("CloseKeepsQueue")
+             THEN UNCHANGED <<bq, wq>>
+             ELSE /\ bq' = SelectSeq(bq, Keep2)
+                  /\ wq' = SelectSeq(wq, Keep2)
+          /\ pc' = [p \in Procs |-> IF p \in out THEN "refusedq"
+                                    ELSE IF p \in parked THEN "refused"
+                                    ELSE IF p = "closer" THEN nxt
+                                    ELSE pc[p]]
+          /\ refH' = (refH \/ M("OneInput"))
+          /\ park' = IF M("OneInput") THEN <<>> ELSE park
+    /\ UNCHANGED <<bHold, wHold, within, trans, pubw, pins, fenced,
+                   shellDone, closed, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "tip.Close waits until no turn is held (a held turn's work,
 \* a commit and the rollback inside a boundary, runs to its end), then
 \* refuses new transitions, publications and pins (refH) and every parked
 \* writer. Under CloseInTurn it also waits for the facade's own turn (it
-\* never ends); CloseInTurnExempt skips it; CloseNoWait does not wait."
+\* never ends); CloseInTurnExempt skips it; CloseNoWait does not wait. With
+\* Deadline the wait also ends when the deadline has (ctxDone)."
 \* Literally: "close shape, closer at c_turns; unless CloseNoWait, the write
 \*   turn is free and the boundary is free (or held by the closer under
 \*   CloseInTurnExempt); refH next true; every parked process goes to
@@ -646,6 +819,7 @@ CloseRefuse ==
 CloseDrainTurns ==
     /\ Shape = "close" /\ pc["closer"] = "c_turns"
     /\ \/ M("CloseNoWait")
+       \/ ctxDone
        \/ /\ wHold = "none" /\ wq = <<>>
           /\ \/ bHold = "none"
              \/ bHold = "closer" /\ M("CloseInTurnExempt")
@@ -656,19 +830,30 @@ CloseDrainTurns ==
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, trans, pubw, pins, fenced,
                    refT, shellDone, closed, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "tip.Close waits for the open transitions, the admitted
-\* publication and the pins to end, then returns. A fenced machine has no
-\* open handle for the failed repair. CloseNoWait returns at once."
-\* Literally: "close shape, closer at c_hand; CloseNoWait or (trans and pins
-\*   empty and pubw none); shellDone next true; closer goes to c_store."
+\* publication and the pins to end (under OneInput also for the held turns,
+\* the wait CloseDrainTurns does with two inputs), then returns. A fenced
+\* machine has no open handle for the failed repair. CloseNoWait returns at
+\* once. With Deadline it also returns when the deadline has ended, with an
+\* error (closeErr) if anything is still outstanding; the error names it."
+\* Literally: "close shape, closer at c_hand; CloseNoWait, ctxDone, or
+\*   (trans and pins empty, pubw none, and under OneInput both turns free);
+\*   shellDone next true; closeErr next is ctxDone with something still
+\*   held; closer goes to c_store."
 CloseReturn ==
     /\ Shape = "close" /\ pc["closer"] = "c_hand"
-    /\ M("CloseNoWait") \/ (trans = {} /\ pins = {} /\ pubw = "none")
+    /\ \/ M("CloseNoWait")
+       \/ ctxDone
+       \/ trans = {} /\ pins = {} /\ pubw = "none"
+          /\ (M("OneInput") => wHold = "none" /\ bHold = "none")
     /\ shellDone' = TRUE /\ Goto("closer", "c_store")
+    /\ closeErr' = (ctxDone /\ ~(trans = {} /\ pins = {} /\ pubw = "none"
+                                 /\ wHold = "none" /\ bHold = "none"))
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
                    fenced, refT, refH, closed, stopApply, n, lateReq, okLate,
-                   okQueued, okWork>>
+                   okQueued, okWork, ctxDone, laneStuck, unrep>>
 
 \* In English: "The facade stores closed after tip.Close returned; under
 \* InTurn it then ends its own Close turn."
@@ -682,6 +867,61 @@ CloseStore ==
     /\ UNCHANGED <<wHold, bq, wq, within, park, trans, pubw, pins, fenced,
                    refT, refH, shellDone, stopApply, n, lateReq, okLate,
                    okQueued, okWork>>
+    /\ UNCHANGED QVars
+
+\* In English: "Ordered Close, step 1: LedgerState.Close computes its one
+\* deadline (armed from here on: DeadlineFire) and tells the rollback
+\* sources to stop (Stopping). Work already started runs on."
+\* Literally: "close shape, Ordered, closer at c_idle; closer goes to c_stop."
+CloseStop ==
+    /\ Shape = "close" /\ M("Ordered") /\ pc["closer"] = "c_idle"
+    /\ Goto("closer", "c_stop")
+    /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
+                   fenced, refT, refH, shellDone, closed, stopApply, n,
+                   lateReq, okLate, okQueued, okWork>>
+    /\ UNCHANGED QVars
+
+\* In English: "Ordered Close, step 2: join the rollback sources (rb, fork:
+\* their boundary turns, write turns inside them, transitions and
+\* publications finish); then cancel the apply loop and the turnless
+\* transitions (ApplyStopping)."
+\* Literally: "closer at c_stop, rb and fork ended; closer goes to c_apply."
+CloseRollbacks ==
+    /\ Shape = "close" /\ M("Ordered") /\ pc["closer"] = "c_stop"
+    /\ \A p \in {"rb", "fork"} : pc[p] \in Ends
+    /\ Goto("closer", "c_apply")
+    /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
+                   fenced, refT, refH, shellDone, closed, stopApply, n,
+                   lateReq, okLate, okQueued, okWork>>
+    /\ UNCHANGED QVars
+
+\* In English: "Ordered Close, step 3: join the apply loop and the turnless
+\* transitions; a chunk in its write turn finishes, commits and publishes
+\* (or, blocked on the lane, abandons the events once the deadline ends).
+\* Then tip.Close runs (c_ref). The join is a plain wait (a wait group):
+\* it ends only when the producers return, which is why they must observe
+\* the deadline."
+\* Literally: "closer at c_apply, apply and val ended; closer goes to c_ref."
+CloseProducers ==
+    /\ Shape = "close" /\ M("Ordered") /\ pc["closer"] = "c_apply"
+    /\ \A p \in {"apply", "val"} : pc[p] \in Ends
+    /\ Goto("closer", "c_ref")
+    /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
+                   fenced, refT, refH, shellDone, closed, stopApply, n,
+                   lateReq, okLate, okQueued, okWork>>
+    /\ UNCHANGED QVars
+
+\* In English: "The deadline ends (a timer, armed once Close has begun,
+\* fires at a time of its own: not modelled as wall-clock time)."
+\* Literally: "Deadline, the closer has left c_idle and ctxDone is false;
+\*   ctxDone next true."
+DeadlineFire ==
+    /\ M("Deadline") /\ pc["closer"] # "c_idle" /\ ~ctxDone
+    /\ ctxDone' = TRUE
+    /\ UNCHANGED <<pc, bHold, wHold, bq, wq, within, park, trans, pubw, pins,
+                   fenced, refT, refH, shellDone, closed, stopApply, n,
+                   lateReq, okLate, okQueued, okWork, laneStuck, closeErr,
+                   unrep>>
 
 \* In English: "The ordered Close of the other components (apply loop, fork
 \* loop, jobs, clock) joins every producer: one step once all have ended."
@@ -694,12 +934,14 @@ CloseJoin ==
     /\ UNCHANGED <<bHold, wHold, bq, wq, within, park, trans, pubw, pins,
                    fenced, refT, refH, shellDone, closed, stopApply, n,
                    lateReq, okLate, okQueued, okWork>>
+    /\ UNCHANGED QVars
 
 \* In English: "Any step of Close."
 \* Literally: "one of the closer's actions."
 Closer == SealReq \/ CloserGrant \/ SealStore \/ SealEnd \/ SealStop
           \/ CloseStart \/ CloseGrant \/ CloseRefuse \/ CloseDrainTurns
           \/ CloseReturn \/ CloseStore \/ CloseJoin
+          \/ CloseStop \/ CloseRollbacks \/ CloseProducers
 
 ---------------------------------------------------------------------------
 
@@ -719,9 +961,11 @@ Step(p) ==
       [] p = "closer" -> Closer
 
 \* In English: "The first state: nothing held or queued, every enabled
-\* process at its first label, the others ended."
+\* process at its first label, the others ended. Under Lane the lane's
+\* subscriber either drains or never does (two initial states)."
 \* Literally: "each variable equals its initial value; pc maps each process
-\*   to its start label when its constant enables it, else done."
+\*   to its start label when its constant enables it, else done; laneStuck
+\*   is any boolean under Lane, else FALSE."
 Init ==
     /\ pc = [p \in Procs |->
                CASE p = "apply" -> IF Chunks > 0 THEN "a_idle" ELSE "done"
@@ -735,13 +979,16 @@ Init ==
     /\ pins = {} /\ fenced = FALSE /\ refT = FALSE /\ refH = FALSE
     /\ shellDone = FALSE /\ closed = FALSE /\ stopApply = FALSE /\ n = 0
     /\ lateReq = {} /\ okLate = TRUE /\ okQueued = TRUE /\ okWork = TRUE
+    /\ ctxDone = FALSE /\ closeErr = FALSE /\ unrep = FALSE
+    /\ laneStuck \in (IF M("Lane") THEN BOOLEAN ELSE {FALSE})
 
-\* In English: "A step of some process, or, once every process has ended,
-\* nothing (the run is over; this is not a deadlock)."
-\* Literally: "some process p takes Step(p), or Terminated and no variable
-\*   changes."
+\* In English: "A step of some process, the deadline ending, or, once every
+\* process has ended, nothing (the run is over; this is not a deadlock)."
+\* Literally: "some process p takes Step(p), or DeadlineFire, or Terminated
+\*   and no variable changes."
 Next ==
     \/ \E p \in Procs : Step(p)
+    \/ DeadlineFire
     \/ Terminated /\ UNCHANGED vars
 
 \* In English: "The safety specification."
@@ -750,9 +997,11 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* In English: "With every goroutine weakly fair: one that can keep stepping
-\* eventually does."
-\* Literally: "Spec and, for each p, WF_vars(Step(p))."
-FairSpec == Spec /\ \A p \in Procs : WF_vars(Step(p))
+\* eventually does; and an armed deadline eventually ends."
+\* Literally: "Spec and, for each p, WF_vars(Step(p)), and
+\*   WF_vars(DeadlineFire)."
+FairSpec == Spec /\ (\A p \in Procs : WF_vars(Step(p)))
+            /\ WF_vars(DeadlineFire)
 
 ---------------------------------------------------------------------------
 (* Properties.                                                             *)
@@ -768,7 +1017,7 @@ TypeOK ==
     /\ trans \subseteq Procs /\ pins \subseteq Procs
     /\ within \subseteq Procs /\ lateReq \subseteq Procs
     /\ {fenced, refT, refH, shellDone, closed, stopApply, okLate, okQueued,
-        okWork} \subseteq BOOLEAN
+        okWork, ctxDone, laneStuck, closeErr, unrep} \subseteq BOOLEAN
     /\ n \in 0..Chunks
 
 \* In English: "The handles the shell has handed out and not seen ended: held
@@ -780,11 +1029,13 @@ Outstanding ==
     (({bHold, wHold, pubw} \cup Elems(bq) \cup Elems(wq) \cup Elems(park)
       \cup trans \cup pins)) \ {"none"}
 
-\* In English: "Once the shell's shutdown call has returned, no handle is
-\* outstanding, and none is handed out later (development-guidelines 0.11.0:
-\* no handle outlives its shell's Close)."
-\* Literally: "shellDone implies Outstanding is empty."
-NoHandleAfterClose == shellDone => Outstanding = {}
+\* In English: "Once the shell's shutdown call has returned without an error,
+\* no handle is outstanding, and none is handed out later
+\* (development-guidelines 0.11.0: no handle outlives its shell's Close).
+\* A Close whose deadline ended returns an error naming what is still
+\* outstanding (closeErr; never set without Deadline)."
+\* Literally: "shellDone and not closeErr implies Outstanding is empty."
+NoHandleAfterClose == shellDone /\ ~closeErr => Outstanding = {}
 
 \* In English: "No top-level turn request made after the refusal, other than
 \* a rollback's, is granted (case a: a chunk admitted after Seal)."
@@ -808,6 +1059,43 @@ NoWorkAfterClose == okWork
 \* Literally: "always, closed next differs from closed only when bHold is
 \*   none or the closer."
 ClosedStable == [][closed' # closed => bHold \in {"none", "closer"}]_vars
+
+\* In English: "A chunk that committed is published: its publication is never
+\* refused. This is TipClose's form of LedgerWrite's ConvergedTip (TipClose
+\* has no tips): a refused publication leaves the durable tip ahead of the
+\* published one after Close. The first pass's order fails it (a chunk that
+\* left its write turn after the drain); the ordered Close publishes before
+\* tip.Close refuses anything."
+\* Literally: "always, apply never steps from a_pub to refused."
+NoLostPublish == [][~(pc["apply"] = "a_pub" /\ pc'["apply"] = "refused")]_vars
+
+\* In English: "A rollback that was granted its boundary runs whole: none of
+\* its later requests (transition, publication) is refused. One input in
+\* the first pass's order refuses them; that is why the first pass needed a
+\* second input."
+\* Literally: "always, rb steps to refused only from r_idle."
+RollbackWhole ==
+    [][pc'["rb"] = "refused" /\ pc["rb"] # "refused" => pc["rb"] = "r_idle"]_vars
+
+\* In English: "tip.Close's refusal finds nothing in flight: no turn held or
+\* queued, no writer parked, admitted or publishing. Then the second input of
+\* the two-input shape would fire at once, so one input and two are the
+\* same; the ordered Close guarantees it (pins aside)."
+\* Literally: "always, the step that sets refT starts in TurnsIdle."
+CloseFindsIdle == [][(~refT /\ refT' /\ Shape = "close") => TurnsIdle]_vars
+
+\* In English: "After a failed nonce repair no header pin is granted: the
+\* published tip is not the repaired one, and validation must stay fenced
+\* until restart. A pin held from before cannot exist: the repair runs while
+\* the rollback holds its transition, and no pin is granted then."
+\* Literally: "unrep implies pins is empty."
+NoPinUnrepaired == unrep => pins = {}
+
+\* In English: "Probe: a chunk blocked on a stuck lane never abandons (fails
+\* when the deadline path is reached)."
+\* Literally: "always, apply does not step from a_lane while laneStuck."
+NeverAbandons == [][~(pc["apply"] = "a_lane" /\ laneStuck
+                      /\ pc'["apply"] # "a_lane")]_vars
 
 \* In English: "Probe: validation is never fenced (fails when the Poison path
 \* is reached)."
