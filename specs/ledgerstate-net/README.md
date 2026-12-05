@@ -2775,7 +2775,9 @@ call returns, failed or not. `Owner` gives an event whose ID is unknown to the
 unbound request, live or released, with the least sequence; a request not yet
 recorded is not a candidate (its call has not been made, so the peer cannot
 have answered it). A released one that wins is stale and its event ends it.
-`SendOrder = "turn"` is that design. Why a per-connection turn and not a
+`SendOrder = "turn"` is that design (the next section, Q9, moves the turn into
+the machine: `Target`, `TargetFork` and `TargetClose` then use `"machine"`).
+Why a per-connection turn and not a
 change of where the effects are emitted: a step's effects are performed by
 the caller that stepped it, after its unlock, so two callers that stepped in
 one order perform in either, and only a turn on the connection can make the
@@ -2924,6 +2926,189 @@ its own) and to 4,221,103 with the refusal (`InsertGate = "none"` is the
 `Target`, `TargetDepth`, `TargetMute` and `Promote`. No count was lost to a
 `VIEW`, constraint or symmetry change.
 
+### Q9: the send turn as requests.Machine state (D91, DC67)
+
+D77 kept the turn in the shell (`env.iss`, a count of calls made, which the
+waiting call watches outside the coordinator lock). The user's decision
+(option A, "turns as machine state") moves it into the coordinator, so the
+turn is one more thing a machine step decides and a replay can check.
+
+**Design (`SendOrder = "machine"`).** For each connection `requests.Machine`
+keeps `issued` (`rq.sq`: sends recorded, as before), `next` (`rq.tn`: the
+number whose call may be made, from 1), `returned` (`rq.rt`: numbers above
+`next` that have returned, or were never made, ahead of an earlier one) and
+the line (`rq.ln`: deleted by `Forget`). A new input `Called(conn, n)`:
+- is stepped by the sending caller, under the lock, immediately after
+  `RequestRange` returns (failed or not), and for a send that was never made;
+- is separate from `Sent` (`Bound`, `RequestFailed`) and comes before it, so
+  the next send may call while `Sent` waits for the caller's other effects;
+- moves `next` past every consecutive returned number.
+
+The view the waiting send reads is `MayCall(conn, n)`: the line is gone, or
+`next = n`. The wait is the shell's existing await over the view: in one hold
+the send reads `MayCall` and the shell's one change signal (`TurnObserve`); if
+it may not call it waits, with no lock, for the signal or for its context
+(`TurnCancel`); when the signal is closed it reads again. Any step that
+changes the view (`Called` moving `next`, `Forget` deleting a line) swaps the
+signal under the lock, and the old signal is closed after the unlock (the
+effect `Fire`, performed as any effect is, so a waiter on the old signal is
+woken one step later). `Forget(conn)` deletes the line, so `MayCall` is true
+and a waiter proceeds into a call that fails. A shell `Close` cancels the
+loops' contexts (the batch loop's and the fork loop's at its step k4, the
+timer driver's at k5); a waiter whose context ends does not call: it ends as
+a failed send and passes its turn as never made. A caller's context may also
+end once in a run at any time its send waits (UNSOURCED: which context the
+call takes is the Go code's to settle).
+
+The model's state: `rq.tn`, `rq.rt`, `rq.ln` (machine), `env.tw` (per caller:
+idle, the view read and not the signal, awaiting the signal under its send's
+ticket, or cleared to call), `env.rg` (the tickets registered on the current
+signal) and the effect `Fire(tickets)`. The input `Called` is `act`
+`{"input": "Called", "by", "conn", "seq", "never", "next"}`; `TurnObserve` and
+`TurnCancel` are `{"shell": ...}` steps; `Fire` is a `perform` whose `woke`
+lists the callers it woke.
+
+New properties (the first four hold in every `*Machine` config):
+
+| Property | In English |
+| --- | --- |
+| `SendsInRecordedOrder` | as before: no `RequestRange` on an open connection is called below a number already called |
+| `TurnNotLost` | a send waiting on the signal whose turn has come has a `Fire` pending that wakes it: the signal is swapped by the step that changes the view and closed after the unlock |
+| `TurnNotEarly` | the turn is never passed beyond a send still in its call (a send cleared to call, or one whose `Called` is pending): a send never made, cancelled while an earlier one is in its call, waits in the returned set |
+| `TurnWakes` (liveness) | a send waiting on the signal whose turn has come is eventually woken |
+| `SendTurnComes` (liveness) | as before |
+
+Results and mutations (TLC 2.19 through `heavy-run`, 12 workers):
+
+Pass configs (every invariant listed in the config, and the temporal properties named):
+
+| Config | What | Verdict | Distinct | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `Target` | `"machine"`; every invariant of the module, with `TurnNotLost`, `TurnNotEarly` | passes | 19,248,075 | 102 | 190 s |
+| `TargetFork` | `"machine"`; the capacity waiter and the fork goroutine | passes | 25,285,849 | 88 | 273 s |
+| `TargetClose` | `"machine"`; Close cancels the loops (`NoEffectAfterClose`) | passes | 8,952,658 | 83 | 92 s |
+| `TargetStallMachine` | a blocked `RequestRange`, a candidate behind it | passes | 929,866 | 81 | 10 s |
+| `ReleasedEndedEarlyMachine` | `DrainsEnd`, `EventToItsRequest`, `SendsInRecordedOrder` | passes | 8,312,650 | 87 | 74 s |
+| `LiveInsertMachine` | `RefusedBegins`, `ContBegins`, `SendTurnComes`, `TurnWakes` | passes | 119,563 | 58 | 124 s |
+| `LiveTargetCloseMachine` | `CloseReturns`, `SendReturns`, `SendTurnComes`, `TurnWakes` | passes | 227,663 | 46 | 291 s |
+| `LiveTargetMachine` | `CandBegins`, `LapseSeen`, `SendReturns`, `RefusedBegins`, `ContBegins`, `SendTurnComes`, `TurnWakes` | passes | 1,575,146 | 64 | 40 min |
+| `LiveTargetStallMachine` | `SendReturns`, `SendTurnComes`, `TurnWakes` (cut: no Close) | passes | 693,260 | 66 | 474 s |
+
+Bug configs (each fails the property it names; a Bug config's count is the states TLC had reached when it stopped and varies between runs):
+
+| Config | What | Verdict | Distinct | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `SendSplitReadBug` | view and signal read in two holds (`"machine-split"`): `TurnNotLost` | fails `TurnNotLost` | 11,858 | 24 | 1 s |
+| `SendSplitReadLiveBug` | the same, the one property in the config: `TurnWakes` | fails (temporal) | 605,098 | 37 | 189 s |
+| `SendQuietBug` | a step that passes the turn does not signal (`"machine-quiet"`): `TurnNotLost` | fails `TurnNotLost` | 8,302 | 21 | 1 s |
+| `SendNeverMadeBug` | a send never made does not pass its turn (`"machine-never"`) | deadlock | 115,535 | 32 | 2 s |
+| `SendNeverMadeLiveBug` | the same, the one property in the config: `SendTurnComes` | fails (temporal) | 370,245 | 32 | 127 s |
+| `SendNeverEarlyBug` | a send never made passes its turn before its failure (`"machine-neverearly"`): `EventToItsRequest` | fails `EventToItsRequest` | 77,760 | 30 | 2 s |
+| `SendSkipBug` | `Called` moves `next` to `n + 1` (`"machine-skip"`): `TurnNotEarly` | fails `TurnNotEarly` | 15,707 | 24 | 1 s |
+| `SendMachineFreeBug` | a send never waits (`"machine-free"`): `SendsInRecordedOrder` | fails `SendsInRecordedOrder` | 5,615 | 18 | 1 s |
+
+Probes (reachability: the Bug probes fail, so the pass configs reach the state; the two `Send...` probes are pass configs that document a hazard the model cannot reach):
+
+| Config | What | Verdict | Distinct | Depth | Time |
+| --- | --- | --- | --- | --- | --- |
+| `SendHeldToSent` | `Called` after `Sent` (`"machine-sent"`), the D77 deadlock: not reached; must pass | passes | 399,823 | 64 | 5 s |
+| `SendForgetQuiet` | `Forget` does not signal (`"machine-forget"`): not reached; must pass | passes | 126,560 | 65 | 2 s |
+| `CloseCancelProbe` | a send cancelled by `Close` (`CloseCancelProbe`): not reached; must pass | passes | 3,627,178 | 75 | 24 s |
+| `TurnParkProbeBug` | a send waits on the signal (`TurnParkProbe`) | fails `TurnParkProbe` | 3,412 | 18 | 1 s |
+| `TurnWokenProbeBug` | a waiting send is woken (`TurnWokenProbe`) | fails `TurnWokenProbe` | 21,863 | 22 | 1 s |
+| `TurnCancelProbeBug` | a waiting send is cancelled (`TurnCancelProbe`) | fails `TurnCancelProbe` | 8,570 | 19 | 1 s |
+| `CalledNeverProbeBug` | `Called` for a send never made (`CalledNeverProbe`) | fails `CalledNeverProbe` | 16,543 | 20 | 1 s |
+| `ReturnedAheadProbeBug` | a returned number ahead of an earlier one (`ReturnedAheadProbe`) | fails `ReturnedAheadProbe` | 7,762 | 21 | 1 s |
+
+
+Mutation evidence. Every new invariant and property has a config that breaks
+it, and the Bug config fails on that property and no other (a config that
+lists several properties would not say which; the `...Live...` Bug configs
+list the one property and turn the deadlock check off, with the reason in the
+config, because TLC would report the stuck send as a deadlock first):
+
+| Property | Mutation that it catches |
+| --- | --- |
+| `TurnNotLost` | `SendSplitReadBug` (the view and the signal read in two holds: the step that passes the turn falls between the reads and the send registers on a signal nobody closes); `SendQuietBug` (the step that passes the turn does not swap and close the signal) |
+| `TurnWakes` | `SendSplitReadLiveBug` (the same lost wake, as a send that never wakes) |
+| `TurnNotEarly` | `SendSkipBug` (`Called` moves `next` to `n + 1`, so a send never made and cancelled while an earlier one is blocked in its call passes the turn beyond that call) |
+| `SendsInRecordedOrder` (machine) | `SendMachineFreeBug` (a send never waits for its turn) |
+| `SendTurnComes` (machine) | `SendNeverMadeLiveBug` (a send never made does not pass its turn; `SendNeverMadeBug` is the same as a deadlock: intake, which steps `Forget`, is the stuck caller) |
+| `EventToItsRequest` (never-made sends) | `SendNeverEarlyBug` (the never-made send passes its turn before its failure is applied: its request is still unbound with a sequence below the next send's, and the peer's answer to the next send is given to it) |
+
+Reachability of the pass configs (the probes above): a send waiting on the
+signal, one woken by `Fire`, one cancelled, a `Called` for a send never made,
+and a send returned ahead of an earlier one are all reached, so the properties
+are not vacuous.
+
+What the model does not reach, each a config that passes and is kept as a
+probe, so that a model change that makes it reachable fails it:
+- A turn held until `Sent` is applied (`SendHeldToSent`, `"machine-sent"`):
+  D77 asserted from the shell's rounds that two callers, each holding the turn
+  the other needs, wait for each other. No step of the model emits two sends
+  that wait on each other's turns, so the model has no deadlock there (399,823
+  states at `MaxRange = 1`, the config; 11,865,825 states, depth 87, exhaustive,
+  at `MaxRange = 2`). The assertion is not reproduced, and
+  `Called` stays a separate input because it passes the turn as soon as the call
+  returns, not because of that deadlock.
+- A send woken by `Forget` alone (`SendForgetQuiet`, `"machine-forget"`): only
+  intake steps `Forget`, and at that step it has no send of its own waiting, so
+  the waiting send is behind a call whose `Called` signals while the line is
+  still there. Forget's signal is kept in the design (a third caller could wait
+  behind a closed connection), unmutated here.
+- A send cancelled by `Close` (`CloseCancelProbe`): Close cancels the loops
+  after intake and the subscriber have stopped at rest, and only the batch loop
+  sends then. The cancellation the model reaches is a caller's own context
+  ending while its send waits (`env.cx`, once in a run).
+
+Equivalence with the shell's turn. The observable of the send order is the
+sequence of tickets whose `RequestRange` was called, per connection
+(`LedgerStateBlockFetchCalls`, one history variable `ord`; the projection forgets the
+turn's counters, the signal and the steps that move them). `scripts/compare-call-orders.py`
+runs a config with `"turn"` and its twin with `"machine"`, dumps every distinct
+state's call orders and compares the sets of runs with no cancellation (a
+cancellation ends a send and so changes the later begins, behaviour only the
+machine has, counted apart). `CallsStall` and `CallsStallMachine` (a blocked
+call, a candidate behind it, two ranges): 89 call orders each, equal, and 136
+more reached only through a cancellation in the machine. `CallsClose` and
+`CallsCloseMachine` (Close): 7 each, equal. Both are small configs without
+symmetry; the argument for the large ones is that `SendsInRecordedOrder` holds
+in both, so every call order is the recorded (`Sending`) order, and the two
+differ only in when the turn passes.
+
+For the Go developer (the model is ahead of the code here). `requests.Machine`
+gets, per connection ID (not in `link`, which is pruned when empty), a send
+line `{issued, next, returned, present}`. `issued` is the existing send
+sequence (`Sending(k)` returns `issued+1` and stores it on the live request or
+its `link.unbound` entry), `next` starts at 1, `returned` holds numbers above
+`next`, `present` is true until `Forget(conn)` deletes the line. New input
+`Called(conn, n)` on `state.Machine`: add `n` to `returned`, advance `next`
+past every consecutive returned number, ignore a connection whose line is
+gone; it emits no effect, but when it moved `next` the shell swaps its change
+signal. `MayCall(conn, n)` is a pure read of the view: `!present || next == n`.
+The shell steps `Called` in `portCalls.send` (`shell_ports.go`), under the
+lock, immediately after `RequestRange` returns, failed or not, so before it
+steps `Sent` (`Bound`, `RequestFailed`) for the same ticket; and for a send it
+never makes (the waiter's context ended or the shell closed): first the
+failure `Sent` for its ticket, then `Called` (the other order lets the next
+send call while the never-sent request is still unbound with the lower
+sequence, and the peer's answer to the next send goes to it). The shell waits
+with its existing await over the view: in one hold read `MayCall(conn, n)` and
+the current change signal (`observed`), and with no lock `select` on that
+signal and `ctx.Done()`; never read the view and the signal in two holds. A
+step that changes the view (`Called` that moved `next`, `Forget` deleting a
+line) swaps the signal under the lock and the shell closes the old one after
+the unlock, never under it; a woken waiter reads the view again. `Close`
+cancels the waiters' context, each ending as a failed send that passes its turn
+as never made. Runtime checks that mirror the model, debug builds: a call is
+never made below a number already called on an open connection
+(`SendsInRecordedOrder`); `next` is never above the number of a send whose call
+has not stepped `Called`, unless its line is gone (`TurnNotEarly`); before the
+unlock of a step that changed the view, the signal it swapped out is the one
+closed after it and every waiter registered on it is woken by that close
+(`TurnNotLost`). `TurnWakes` and `SendTurnComes` are tests with a deadline: a
+waiter whose turn has come returns.
+
 ### Trace export
 
 `scripts/model-traces.py simulate CFG --num N --depth D --seed S --out DIR`
@@ -2935,34 +3120,42 @@ the module and the modules it extends from the same directory), `kind`,
 "action", "state"}` with `action` the step's `act` and `state` every
 variable. Stutter steps are dropped.
 
-`corpus/blockfetch/` (129 files, about 14 MB) holds, all at seed 1 and depth
-80:
+`corpus/blockfetch/` (142 files, about 19 MB) holds, all at depth 80:
 
-- 20 simulations of `LedgerStateBlockFetchTarget.cfg`;
+- 20 simulations of `LedgerStateBlockFetchTarget.cfg` at seed 1;
 - 41 of `LedgerStateBlockFetchTargetFork.cfg` (the capacity waiter and the
-  fork goroutine); `--num 41` is the smallest that reaches the waiter's
-  `Await` and `Cancel` (both in sim040; the next `Await` is sim181);
-- 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork);
-- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (58; the two
-  `InsertLost` ones violate a liveness property, so `violated` is `Temporal
-  properties were violated` and `divergeAt` is the last step of the lasso).
+  fork goroutine) at seed 8: it reaches the waiter's `Await` and `Cancel` in
+  sim001 and sim004. At seed 1 the two first meet in sim762 (the machine
+  turn's extra steps shifted which behaviours seed 1 draws: its first 41 reach
+  neither), a corpus of 763 files; seed 8 keeps the 41;
+- 10 of `LedgerStateBlockFetchTargetClose.cfg` (Close and the fork) at seed 1;
+- one counterexample per `LedgerStateBlockFetch*Bug.cfg` (71; the five
+  temporal ones (`InsertLostBug`, `InsertLostContBug`, `SendKeepsTurnBug`,
+  `SendSplitReadLiveBug`, `SendNeverMadeLiveBug`) violate a liveness property, so
+  `violated` is `Temporal properties were violated` and `divergeAt` is the last
+  step of the lasso; four end in a deadlock: the three `Live...Bug` ones and
+  `SendNeverMadeBug`).
 
-A seed reproduced the same simulations with 8 and 12 workers (checked at
-the Q8 regeneration for `TargetClose` only); counterexamples keep their
-violated property but can take another interleaving or length. No trace has
-the input `Drained` (or its `GiveUp`), the effect `Resync`, or the waiter's
-`Woken`. Each simulated send is preceded by the input `Sending` (the record
-of the send order: `id`, `conn`, `seq`) and its `perform` carries the same
-`seq`; the counterexamples of `SendOrder = "none"` (`BeginOrderBug`,
-`SendAtSentBug`, `CandOwnBug`, `ReleasedEndedEarlyBug`) have none. The
-send-order change moved which behaviours seed 1 draws: the first 28
-`TargetFork` simulations no longer reach `Await` and `Cancel`, so the count
-rose to 41 (earlier changes had raised it from 16 to 28). No
-simulation sets `VerifyErr`: its passing configs model the dedupe-note fix,
-not the base behaviour. The shell's retry decision is the input `Continue`
-with no connection by a caller other than the batch loop (`tm` in 6 files,
-`in` in 4). The generator command for every file is the one above with the
-numbers of this list, from the spec hash each file records.
+`Target`, `TargetFork` and `TargetClose` use `SendOrder = "machine"` (D91), so
+every simulated send is preceded by the input `Sending` (the record of the send
+order: `id`, `conn`, `seq`), by the shell step `TurnObserve` (the view and the
+signal read in one hold), and followed by the input `Called` (`conn`, `seq`,
+`never`, `next`) before its result; a waiting send woken by `Fire` is the
+`perform` `Fire` with `woke` naming the callers. The counterexamples of
+`SendOrder = "none"` (`BeginOrderBug`, `SendAtSentBug`, `CandOwnBug`,
+`ReleasedEndedEarlyBug`) have none of these. A seed reproduced the same
+simulations with 8 and 12 workers (checked at the Q8 regeneration for
+`TargetClose` only, and here for the first 41 `TargetFork` simulations of seed 1
+across two runs); counterexamples keep their violated property but can take
+another interleaving or length. No trace has the input `Drained` (or its
+`GiveUp`), the effect `Resync`, or the capacity waiter's `Woken`; the shell step
+`TurnCancel` (a waiting send's context ended) is in eight counterexamples and
+no simulation, and `TurnView` and `TurnSignal` exist only in `SendSplitReadBug`
+and its liveness twin's mutation. No simulation sets `VerifyErr`: its passing
+configs model the dedupe-note fix, not the base behaviour. The shell's retry
+decision is the input `Continue` with no connection by a caller other than the
+batch loop. The generator command for every file is the one above with the
+numbers and seeds of this list, from the spec hash each file records.
 
 ### Not modelled
 

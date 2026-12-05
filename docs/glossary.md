@@ -446,6 +446,28 @@ Plain-language definitions, with a Go comparison where one helps.
   whose request ID is unknown goes to the unbound request with the least
   sequence. See `specs/ledgerstate-net` (`ReleasedEndedEarly`, `SendFreeBug`).
 
+**Send turn as machine state** (`SendOrder = "machine"`, `Called`, `MayCall`, `TurnNotLost`)
+: The send order's turn moved from the shell into `requests.Machine`. For each
+  connection the machine keeps `issued` (sends recorded), `next` (the number
+  whose call may be made), `returned` (numbers above `next` that came back
+  ahead of an earlier one) and the line (deleted when the connection is
+  forgotten). The sender steps `Called(conn, n)` right after `RequestRange`
+  returns, or for a send it never made; `next` moves past every consecutive
+  returned number. `MayCall(conn, n)` (the line is gone, or `next = n`) is the
+  view a waiting send reads, in the same lock hold as the shell's one change
+  signal; it then waits on that signal (or its context). A step that changes the
+  view swaps the signal under the lock and the old one is closed after the
+  unlock, which wakes the waiters. See `specs/ledgerstate-net` (`Target`,
+  `SendSplitReadBug`, `SendNeverMadeBug`).
+
+**Never-made send**
+: A `SendRange` whose caller's context ended (or whose shell closed) while it
+  waited for its turn, so `RequestRange` was never called. It ends as a failed
+  send and must still pass its turn, after its failure is applied: passed
+  earlier, the peer's answer to the next send goes to the request that was never
+  sent (`SendNeverEarlyBug`); not passed, every send behind it waits for ever
+  (`SendNeverMadeBug`).
+
 **Unbound request**
 : A request whose `RequestRange` has not returned its ID to the coordinator
   (`Sent` not applied yet). The machine cannot match an event to it by ID, so

@@ -72,6 +72,20 @@
 (*                       order before each RequestRange (Sending) and      *)
 (*                       calls them in that order (D77); DrainsEnd,        *)
 (*                       EventToItsRequest                                 *)
+(*   SendOrder "machine" the design after the user's decision (option A,   *)
+(*                       D91): the turn is requests.Machine state, not the *)
+(*                       shell's. Per connection the machine keeps issued  *)
+(*                       (rq.sq), next (rq.tn), returned (rq.rt) and the   *)
+(*                       line (rq.ln, deleted by Forget); Called(conn, n)  *)
+(*                       is the input the sender steps after RequestRange  *)
+(*                       returns, or for a send it never made, apart from *)
+(*                       and before Sent; the waiting send reads MayCall   *)
+(*                       and the shell's one change signal in one hold     *)
+(*                       and waits on the signal; a step that changes the  *)
+(*                       view swaps the signal under the lock and the old *)
+(*                       one is closed after the unlock (effect Fire);     *)
+(*                       SendsInRecordedOrder, TurnNotLost, TurnNotEarly,  *)
+(*                       TurnWakes. "turn" stays for comparison            *)
 (*   InsertGate          a start is refused while an insert is unanswered  *)
 (*                       (internal/state/machine.go refusal 158, shell.go  *)
 (*                       awaitIdle 675); RefusedBegins, ContBegins         *)
@@ -159,7 +173,27 @@ CONSTANTS
                     \* space would pass 20 million with them);
                     \* "none" (no record: Dingo at e83bf489c, and with
                     \* Attribute "sent" the sequence assigned at Sent, which
-                    \* is too late for an unbound request: mutation)
+                    \* is too late for an unbound request: mutation);
+                    \* "machine" (the turn is requests.Machine state, D91:
+                    \* per connection issued, next and returned; the shell
+                    \* steps Called(conn, n) after each RequestRange returns,
+                    \* or for a send never made; a waiting send reads the
+                    \* view and the shell's one change signal in one hold and
+                    \* waits on the signal; a step that changes the view
+                    \* swaps the signal under the lock and the old one is
+                    \* closed after the unlock, waking its waiters; a Close
+                    \* cancels the waiters);
+                    \* mutations of "machine": "machine-sent" (Called is
+                    \* stepped after Sent, so the turn is held to Sent),
+                    \* "machine-split" (the view and the signal are read in two
+                    \* holds), "machine-never" (a send never made does not
+                    \* pass its turn), "machine-free" (a send never waits),
+                    \* "machine-quiet" (a step that changes the view does not
+                    \* signal), "machine-forget" (Forget does not signal),
+                    \* "machine-skip" (Called moves the next number to n + 1
+                    \* at once, past an earlier send still in its call),
+                    \* "machine-neverearly" (a send never made passes its turn
+                    \* before its failure is applied)
     InsertGate,     \* a batch start is refused while the chain has blocks it
                     \* has not answered for, and the caller waits for the
                     \* answer ("refuse": Dingo's ErrInserting at c0aae9ab9);
@@ -201,6 +235,14 @@ CONSTANTS
 
 None == "none"
 
+\* In English: "SendOrder takes the turn from requests.Machine (D91): the
+\* design, and its mutations."
+\* Literally: "SendOrder is one of the nine machine values."
+MachModes == {"machine", "machine-sent", "machine-split", "machine-never",
+              "machine-free", "machine-quiet", "machine-forget", "machine-skip",
+              "machine-neverearly"}
+Mach == SendOrder \in MachModes
+
 \* In English: "The callers: intake, the block-fetch subscriber, the batch
 \* loop, the timer driver, and when modelled the fork loop, the capacity
 \* waiter (it reads the published capacity only) and Close."
@@ -210,6 +252,11 @@ Home(p) == IF p \in {"fw", "tm", "fk"} THEN "loop" ELSE "idle"
 
 NoArg == [c |-> None, ck |-> FALSE, e |-> 0]
 NoRd == [e |-> 0, i |-> TRUE]
+\* In English: "A caller's wait for its send's turn: idle (to read), "v" (the
+\* view read, the signal not: SendOrder "machine-split"), "aw" (awaiting the
+\* signal it read, registered under its send's ticket tk), "go" (the turn is
+\* its own)."
+NoTw == [ph |-> "idle", tk |-> 0, ok |-> FALSE]
 NoQ == [c |-> None, ph |-> None, tk |-> 0, bd |-> FALSE, got |-> FALSE, dl |-> "off"]
 
 VARIABLES
@@ -254,7 +301,9 @@ Init ==
     /\ fx = [p \in Procs |-> <<>>]
     /\ todo = [p \in Procs |-> <<>>]
     /\ rq = [cl |-> [x \in Conns |-> "N"], out |-> {}, rel |-> {}, dr |-> {},
-             du |-> {}, nx |-> 0, sq |-> [x \in Conns |-> 0]]
+             du |-> {}, nx |-> 0, sq |-> [x \in Conns |-> 0],
+             tn |-> [x \in Conns |-> 1], rt |-> [x \in Conns |-> {}],
+             ln |-> [x \in Conns |-> TRUE]]
     /\ bt = [on |-> FALSE, c |-> None, tk |-> 0, sh |-> None, shk |-> 0,
              cont |-> FALSE, hq |-> 0, rg |-> 0, sealed |-> FALSE,
              closed |-> FALSE, ends |-> 0, al |-> FALSE, g |-> 0, held |-> {},
@@ -272,7 +321,8 @@ Init ==
                  stuck |-> s, nrc |-> 0, rsy |-> 0, wake |-> FALSE,
                  frk |-> FALSE, lclosed |-> FALSE, fwc |-> FALSE,
                  tmc |-> FALSE, fkc |-> FALSE, seen |-> [x \in Conns |-> 0],
-                 vfl |-> 0, iss |-> [x \in Conns |-> 0]] :
+                 vfl |-> 0, iss |-> [x \in Conns |-> 0],
+                 tw |-> [p \in Procs |-> NoTw], rg |-> {}, cx |-> 0] :
                 s \in IF Stall # "none" THEN Conns ELSE {None}}
     /\ hist = NoHist
     /\ act = [init |-> TRUE]
@@ -282,19 +332,21 @@ Init ==
 
 NoGd == [n |-> 0, s |-> None]
 E0 == [k |-> "", tk |-> 0, c |-> None, h |-> 0, s |-> "", g |-> 0, sq |-> 0,
-       bl |-> {}, rd |-> NoRd, gv |-> 0, gd |-> NoGd]
+       bl |-> {}, rd |-> NoRd, gv |-> 0, gd |-> NoGd, ws |-> {}]
 ESend(tk, c, h, s) == [E0 EXCEPT !.k = "SendRange", !.tk = tk, !.c = c, !.h = h, !.s = s]
 EIns(sq, g, bl) == [E0 EXCEPT !.k = "InsertBlocks", !.sq = sq, !.g = g, !.bl = bl]
 ERcy(c) == [E0 EXCEPT !.k = "RecycleConn", !.c = c]
 EResync(c) == [E0 EXCEPT !.k = "Resync", !.c = c]
 EWake == [E0 EXCEPT !.k = "WakeLoop"]
+EFire(ws) == [E0 EXCEPT !.k = "Fire", !.ws = ws]
 EPub(rd) == [E0 EXCEPT !.k = "PublishCapacity", !.rd = rd]
 ERep(c, g) == [E0 EXCEPT !.k = "OfferReplay", !.c = c, !.g = g]
 EFork == [E0 EXCEPT !.k = "ForkReady"]
 EVer(tk, c, h, g) == [E0 EXCEPT !.k = "Verify", !.tk = tk, !.c = c, !.h = h, !.g = g]
 ESetG(v, gd) == [E0 EXCEPT !.k = "SetGauges", !.gv = v, !.gd = gd]
 
-R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0, h |-> 0, g |-> 0, er |-> FALSE]
+R0 == [k |-> "", tk |-> 0, s |-> "", sq |-> 0, h |-> 0, g |-> 0, er |-> FALSE,
+        c |-> None, nv |-> FALSE]
 
 \* In English: "Every pending effect anywhere."
 PendFx == UNION {{fx[p][i] : i \in 1..Len(fx[p])} : p \in Procs}
@@ -344,6 +396,30 @@ Recorded(t, id, x, n) ==
     [t EXCEPT !.out = {IF r.id = id THEN [r EXCEPT !.sn = n] ELSE r : r \in @},
               !.du = {IF u.id = id /\ u.by = 0 THEN [u EXCEPT !.sn = n] ELSE u : u \in @},
               !.sq[x] = n]
+
+\* In English: "MayCall(t, x, n): the send numbered n on connection x may call
+\* RequestRange: its line is gone (Forget deleted it, the call will fail), or
+\* every send before it has returned or been passed. The view the waiting
+\* send reads (SendOrder "machine", D91)."
+\* Literally: "x's line is not present, or the connection's next number is n."
+MayCall(t, x, n) == ~t.ln[x] \/ t.tn[x] = n
+
+\* In English: "Called(t, x, n): the send numbered n on x has returned (or was
+\* never made): the connection's next number moves past every consecutive
+\* number that has returned. A number that returns ahead of an earlier one
+\* (a send never made, cancelled while an earlier one is in its call) waits
+\* in the returned set. A gone line ignores it."
+\* Literally: "add n to the returned set; the next number becomes the least
+\* m not below the old next such that m is not returned and every number from
+\* the old next to m - 1 is; the returned set keeps the numbers above m."
+Called(t, x, n) ==
+    IF ~t.ln[x] THEN t
+    ELSE IF SendOrder = "machine-skip"
+    THEN [t EXCEPT !.tn[x] = IF n >= @ THEN n + 1 ELSE @]
+    ELSE LET r == t.rt[x] \cup {n}
+             m == CHOOSE m \in t.tn[x]..(t.tn[x] + Cardinality(r)) :
+                      m \notin r /\ \A k \in t.tn[x]..(m - 1) : k \in r
+         IN [t EXCEPT !.tn[x] = m, !.rt[x] = {k \in r : k > m}]
 
 \* In English: "Release R ahead of their terminal events (Drop): a bound
 \* one's ID is remembered as released; with TrackDr each stays undrained
@@ -754,30 +830,66 @@ Push(p, r) == todo' = [todo EXCEPT ![p] = IF Perform = "depth" THEN <<r>> \o @ E
 \* observed the range's end header. Its result is p's next input."
 Answer(id, h, s) == <<[id |-> id, k |-> "b", h |-> h, s |-> s],
                       [id |-> id, k |-> "e", h |-> h, s |-> s]>>
+\* In English: "The result of the call e, queued for p. With SendOrder
+\* "machine" the caller first steps Called(conn, seq), at the front of what it
+\* has queued (the shell takes the lock as soon as the call returns), then the
+\* result (Sent); with "machine-sent" Called follows the result, so the turn
+\* is held until Sent is stepped. Otherwise only the result."
+\* Literally: "todo[p] gets a Called item for the call's connection and sequence
+\* ahead of everything, then the result as Push puts it; for "machine-sent" the
+\* Called item after the result; for the other orders, only the result."
+PushSend(p, e, r) ==
+    LET called == [R0 EXCEPT !.k = "Called", !.c = e.c, !.sq = e.sq]
+        res == IF Perform = "depth" THEN <<r>> \o todo[p] ELSE Append(todo[p], r)
+    IN CASE ~Mach -> Push(p, r)
+         [] SendOrder = "machine-sent" ->
+              todo' = [todo EXCEPT ![p] = IF Perform = "depth" THEN <<r, called>> \o @
+                                          ELSE Append(Append(@, r), called)]
+         [] OTHER -> todo' = [todo EXCEPT ![p] = <<called>> \o res]
 PerfSend(p, e) ==
     LET x == e.c
         res(k) == [R0 EXCEPT !.k = k, !.tk = e.tk, !.s = e.s]
         \* the call is out of the recorded order: its sequence is not the
-        \* next one on the connection (only where a sequence was recorded)
-        late == SendOrder \in {"turn", "free", "keep"} /\ e.sq # env.iss[x] + 1
+        \* next one on the connection (only where a sequence was recorded);
+        \* with the turn in the machine, a number below one already called,
+        \* on a connection still open (a call on a closed one fails and
+        \* reaches no peer)
+        late == IF Mach THEN up[x] /\ e.sq <= env.iss[x]
+                ELSE SendOrder \in {"turn", "free", "keep"} /\ e.sq # env.iss[x] + 1
     IN /\ hist' = [hist EXCEPT !.sendOrd = @ \/ late]
-       /\ CASE ~up[x] -> Push(p, res("RequestFailed")) /\ UNCHANGED <<srv, ch>>
+       /\ CASE ~up[x] -> PushSend(p, e, res("RequestFailed")) /\ UNCHANGED <<srv, ch>>
             [] env.stuck = x /\ Stall = "block" -> FALSE
-            [] env.stuck = x -> Push(p, res("Bound")) /\ UNCHANGED <<srv, ch>>
+            [] env.stuck = x -> PushSend(p, e, res("Bound")) /\ UNCHANGED <<srv, ch>>
             [] OTHER -> /\ srv' = [srv EXCEPT ![x] = @ \o
                                          IF HasRange(x, e.h) THEN Answer(e.tk, e.h, e.s)
                                          ELSE <<Answer(e.tk, e.h, e.s)[2]>>]
-                        /\ Push(p, res("Bound")) /\ UNCHANGED <<ch>>
+                        /\ PushSend(p, e, res("Bound")) /\ UNCHANGED <<ch>>
 
 \* In English: "A recorded send may call RequestRange: with SendOrder "turn"
 \* only when every send recorded before it on its connection has returned
 \* (the connection's turn is its sequence); with "free" at any time; with
-\* "none" there is nothing recorded."
+\* "none" there is nothing recorded. With SendOrder "machine" the caller's
+\* last read of the view said so (tw, "go"); "machine-free" never waits."
 \* Literally: "e.sq is not 0 and, for "turn", is one past the calls made."
-SendReady(e) ==
+SendReady(p, e) ==
     CASE SendOrder \in {"turn", "keep"} -> e.sq # 0 /\ e.sq = env.iss[e.c] + 1
-      [] SendOrder = "free" -> e.sq # 0
+      [] SendOrder \in {"free", "machine-free"} -> e.sq # 0
+      [] Mach -> e.sq # 0 /\ env.tw[p].ph = "go"
       [] OTHER -> TRUE   \* "none", "atomic"
+
+\* In English: "p must step a Called before anything else: it is the first of
+\* its queued results. A caller does nothing but this between RequestRange
+\* returning and the step."
+\* Literally: "the head of todo[p] is a Called item."
+CalledNext(p) == todo[p] # <<>> /\ Head(todo[p]).k = "Called"
+\* In English: "The send at the head of p's pending effects is recorded and has
+\* not been called yet (SendOrder "machine"): it is waiting for its turn, or
+\* about to read the view."
+\* Literally: "machine order, p has no Called to step, and the head of fx[p] is a
+\* SendRange with a sequence."
+WaitsTurn(p) ==
+    /\ Mach /\ ~CalledNext(p) /\ fx[p] # <<>>
+    /\ Head(fx[p]).k = "SendRange" /\ Head(fx[p]).sq # 0
 
 \* In English: "Sending(k): the shell, about to call RequestRange for the
 \* SendRange at the head of its pending effects, tells the coordinator, in
@@ -789,7 +901,8 @@ SendReady(e) ==
 \* Literally: "head of fx[p] is a SendRange with sq = 0; rq.sq[c] rises by one
 \* and the request of the ticket carries it; the effect keeps it."
 SendRecord(p) ==
-    /\ SendOrder \in {"turn", "free", "keep"} /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
+    /\ (SendOrder \in {"turn", "free", "keep"} \/ Mach) /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
+    /\ ~CalledNext(p)
     /\ Perform = "depth" => todo[p] = <<>>
     /\ LET e == Head(fx[p])
            n == rq.sq[e.c] + 1
@@ -798,6 +911,104 @@ SendRecord(p) ==
           /\ fx' = [fx EXCEPT ![p] = <<[e EXCEPT !.sq = n]>> \o Tail(@)]
           /\ act' = [input |-> "Sending", by |-> p, id |-> e.tk, conn |-> e.c, seq |-> n]
     /\ UNCHANGED <<pc, arg, todo, bt, cd, ch, cap, gg, rp, srv, up, env, hist>>
+
+\* In English: "The loops' contexts are cancelled: the batch loop's and the
+\* fork loop's by Close's step k4, the timer driver's by its own cancel. Intake
+\* and the subscriber are stopped at rest before it, so have no send waiting."
+CtxDone(p) ==
+    \/ p = "fw" /\ env.fwc
+    \/ p = "fk" /\ env.fkc
+    \/ p = "tm" /\ env.tmc
+
+\* In English: "TurnObserve (SendOrder "machine"): the caller about to call
+\* RequestRange for its recorded send reads, in one hold of the shell's lock,
+\* the view (may this send call now: MayCall) and the shell's current change
+\* signal. If it may, it calls; if not, it waits on the signal it read, with
+\* no lock."
+\* Literally: "head of fx[p] is a recorded SendRange, tw[p] idle: tw[p] becomes
+\* go if MayCall, else awaiting the current signal."
+TurnObserve(p) ==
+    /\ WaitsTurn(p) /\ SendOrder # "machine-split" /\ env.tw[p].ph = "idle" /\ Can(p)
+    /\ Perform = "depth" => todo[p] = <<>>
+    /\ LET e == Head(fx[p])
+           may == SendOrder = "machine-free" \/ MayCall(rq, e.c, e.sq)
+       IN /\ env' = [env EXCEPT !.tw[p] = IF may THEN [NoTw EXCEPT !.ph = "go"]
+                                           ELSE [ph |-> "aw", tk |-> e.tk, ok |-> FALSE],
+                                !.rg = IF may THEN @ ELSE @ \cup {e.tk}]
+          /\ act' = [shell |-> "TurnObserve", by |-> p, conn |-> e.c, seq |-> e.sq, may |-> may]
+    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, hist>>
+
+\* In English: "TurnView and TurnSignal (SendOrder "machine-split", mutation):
+\* the view is read in one hold and the signal in another, so a step that
+\* changes the view and swaps the signal can fall between the two, leaving the
+\* caller waiting on a signal nobody will close."
+TurnView(p) ==
+    /\ WaitsTurn(p) /\ SendOrder = "machine-split" /\ env.tw[p].ph = "idle" /\ Can(p)
+    /\ Perform = "depth" => todo[p] = <<>>
+    /\ LET e == Head(fx[p]) IN
+       /\ env' = [env EXCEPT !.tw[p] = [ph |-> "v", tk |-> e.tk, ok |-> MayCall(rq, e.c, e.sq)]]
+       /\ act' = [shell |-> "TurnView", by |-> p, conn |-> e.c, seq |-> e.sq]
+    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, hist>>
+TurnSignal(p) ==
+    /\ WaitsTurn(p) /\ SendOrder = "machine-split" /\ env.tw[p].ph = "v" /\ Can(p)
+    /\ env' = [env EXCEPT !.tw[p] = IF env.tw[p].ok THEN [NoTw EXCEPT !.ph = "go"]
+                                     ELSE [ph |-> "aw", tk |-> env.tw[p].tk, ok |-> FALSE],
+                          !.rg = IF env.tw[p].ok THEN @ ELSE @ \cup {env.tw[p].tk}]
+    /\ act' = [shell |-> "TurnSignal", by |-> p]
+    /\ UNCHANGED <<pc, arg, fx, todo, rq, bt, cd, ch, cap, gg, rp, srv, up, hist>>
+
+\* In English: "TurnCancel: the caller's context ends while its send waits on
+\* the signal (the wait selects on the signal and the context): Close
+\* cancelled the loop's (CtxDone), or, once in a run, the context of any
+\* caller's call ended (UNSOURCED: Dingo's calls take the context of the
+\* callback that makes them). The send is never made, its turn
+\* is passed (Called with never set) after its failure has been applied, and it
+\* ends as a failed send. With "machine-never" the turn is not passed, with
+\* "machine-neverearly" it is passed before the failure (mutations)."
+\* Literally: "head of fx[p] is a recorded SendRange awaiting the signal, the
+\* context done or the one spontaneous end unused: the effect is dropped,
+\* Called(never) and RequestFailed are queued."
+TurnCancel(p) ==
+    /\ WaitsTurn(p) /\ (CtxDone(p) \/ env.cx = 0) /\ env.tw[p].ph = "aw" /\ Can(p)
+    /\ Perform = "depth" => todo[p] = <<>>
+    /\ LET e == Head(fx[p])
+           called == [R0 EXCEPT !.k = "Called", !.c = e.c, !.sq = e.sq, !.nv = TRUE]
+           failed == [R0 EXCEPT !.k = "RequestFailed", !.tk = e.tk, !.s = e.s]
+           \* the failure first: the request of a send never made is still
+           \* unbound, with a sequence below those of the sends behind it, and
+           \* would be given the event of the next send the peer answers
+           ins == CASE SendOrder = "machine-never" -> <<failed>>
+                    [] SendOrder = "machine-neverearly" -> <<called, failed>>
+                    [] OTHER -> <<failed, called>>
+       IN /\ todo' = [todo EXCEPT ![p] = IF Perform = "depth" THEN ins \o @ ELSE @ \o ins]
+          /\ act' = [shell |-> "TurnCancel", by |-> p, id |-> e.tk, conn |-> e.c, seq |-> e.sq]
+    /\ fx' = [fx EXCEPT ![p] = Tail(@)]
+    /\ env' = [env EXCEPT !.tw[p] = NoTw, !.rg = @ \ {Head(fx[p]).tk},
+                          !.cx = IF CtxDone(p) THEN @ ELSE 1]
+    /\ UNCHANGED <<pc, arg, rq, bt, cd, ch, cap, gg, rp, srv, up, hist>>
+
+\* In English: "Called(conn, n), one coordinator step by p, the sender, right
+\* after its RequestRange returned (or for a send it never made): the
+\* requests machine moves the connection's next number past every consecutive
+\* returned one. If that changes the view (the next number moved), the shell
+\* swaps its change signal under the lock (the callers registered on it are
+\* set aside) and the old one is closed by an effect performed after the unlock
+\* (Fire), which wakes them. With "machine-quiet" it is not."
+\* Literally: "head of todo[p] is a Called; rq takes Called(c, sq); if the next
+\* number or a line changed, the registered set is emptied and, if it was not
+\* empty, Fire(that set) is p's first effect."
+CalledStep(p) ==
+    /\ p \in Procs /\ CalledNext(p) /\ Can(p)
+    /\ LET r == Head(todo[p])
+           t1 == Called(rq, r.c, r.sq)
+           sw == (t1.tn # rq.tn \/ t1.ln # rq.ln) /\ SendOrder # "machine-quiet"
+       IN /\ rq' = t1
+          /\ todo' = [todo EXCEPT ![p] = Tail(@)]
+          /\ env' = IF sw THEN [env EXCEPT !.rg = {}] ELSE env
+          /\ fx' = IF sw /\ env.rg # {} THEN [fx EXCEPT ![p] = <<EFire(env.rg)>> \o @] ELSE fx
+          /\ act' = [input |-> "Called", by |-> p, conn |-> r.c, seq |-> r.sq,
+                     never |-> r.nv, next |-> t1.tn[r.c]]
+    /\ UNCHANGED <<pc, arg, bt, cd, ch, cap, gg, rp, srv, up, hist>>
 
 \* In English: "The chain insert: with InsertPin the stamp is checked under
 \* the generation pin, atomically with the write, and a stale one dropped.
@@ -852,19 +1063,22 @@ PerfGauge(e) ==
     /\ hist' = [hist EXCEPT !.gOld = @ \/ (ok /\ e.gv < gg.v)]
 
 Perform1(p) ==
-    /\ p \in Procs /\ fx[p] # <<>> /\ Can(p)
+    /\ p \in Procs /\ fx[p] # <<>> /\ Can(p) /\ ~CalledNext(p)
     /\ Perform = "depth" => todo[p] = <<>>
     /\ LET e == Head(fx[p]) IN
-       /\ e.k = "SendRange" => SendReady(e)
+       /\ e.k = "SendRange" => SendReady(p, e)
        /\ fx' = [fx EXCEPT ![p] = Tail(@)]
        /\ act' = IF e.k = "SetGauges"
                  THEN [perform |-> e.k, by |-> p, version |-> e.gv, inFlight |-> e.gd.n,
                        selected |-> e.gd.s]
                  ELSE [perform |-> e.k, by |-> p, id |-> e.tk, conn |-> e.c, h |-> e.h,
-                       stamp |-> e.g, seq |-> e.sq, ends |-> e.rd.e, idle |-> e.rd.i]
+                       stamp |-> e.g, seq |-> e.sq, ends |-> e.rd.e, idle |-> e.rd.i,
+                       woke |-> {q \in Procs : env.tw[q].ph = "aw" /\ env.tw[q].tk \in e.ws}]
        /\ CASE e.k = "SendRange" ->
                  /\ PerfSend(p, e) /\ UNCHANGED <<cap, gg, rp>>
-                 /\ env' = IF SendOrder \in {"none", "atomic"} \/ (SendOrder = "keep" /\ ~up[e.c]) THEN env
+                 /\ env' = IF Mach THEN [env EXCEPT !.iss[e.c] = IF e.sq > @ THEN e.sq ELSE @,
+                                                    !.tw[p] = NoTw]
+                           ELSE IF SendOrder \in {"none", "atomic"} \/ (SendOrder = "keep" /\ ~up[e.c]) THEN env
                            ELSE [env EXCEPT !.iss[e.c] = @ + 1]
             [] e.k = "InsertBlocks" ->
                  PerfIns(p, e) /\ UNCHANGED <<cap, gg, rp, env>>
@@ -892,6 +1106,11 @@ Perform1(p) ==
                    /\ UNCHANGED <<srv, ch, cap, gg, rp, hist>>
             [] e.k = "SetGauges" ->
                  PerfGauge(e) /\ UNCHANGED <<todo, srv, ch, cap, rp, env>>
+            [] e.k = "Fire" ->
+                 /\ env' = [env EXCEPT !.tw = [q \in Procs |->
+                                IF env.tw[q].ph = "aw" /\ env.tw[q].tk \in e.ws
+                                THEN NoTw ELSE env.tw[q]]]
+                 /\ UNCHANGED <<todo, srv, ch, cap, gg, rp, hist>>
     /\ rq' = IF SendOrder = "atomic" /\ Head(fx[p]).k = "SendRange"
              THEN Recorded(rq, Head(fx[p]).tk, Head(fx[p]).c, rq.sq[Head(fx[p]).c] + 1)
              ELSE rq
@@ -989,7 +1208,7 @@ StepVerified(p, r) ==
          [] OTHER -> Out(p, rq, m0, cd, <<>>, hist, a)
 
 Resume(p) ==
-    /\ p \in Procs /\ todo[p] # <<>> /\ Can(p)
+    /\ p \in Procs /\ todo[p] # <<>> /\ Can(p) /\ ~CalledNext(p)
     /\ Perform # "depth" => fx[p] = <<>>
     /\ LET r == Head(todo[p]) IN
        /\ todo' = [todo EXCEPT ![p] = Tail(@)]
@@ -1120,25 +1339,33 @@ InDrain ==
 \* on x torn down with a retry, an alternative on x dropped."
 InForget(x) ==
     /\ pc["in"] = "idle" /\ Rest("in") /\ Can("in") /\ CsFree /\ x \in env.fg
-    /\ env' = [env EXCEPT !.fg = @ \ {x}]
     /\ LET t0 == IF QMine(x) THEN DiscT(rq, cd.rq) ELSE rq
+           \* with the turn in the machine the line of the connection goes with
+           \* the requests (D91); a send waiting for its turn may then call, and
+           \* the call fails. The step changes the view of the waiting sends, so
+           \* it swaps the shell's change signal and the old one is closed by an
+           \* effect after the unlock, unless the mutation says otherwise
+           sw == Mach /\ rq.ln[x] /\ SendOrder \notin {"machine-quiet", "machine-forget"}
+           fire == IF sw /\ env.rg # {} THEN <<EFire(env.rg)>> ELSE <<>>
            t1 == [Drop(t0, OnConn(t0, x)) EXCEPT !.cl[x] = "N",
                                                  !.dr = {d \in @ : d.c # x},
-                                                 !.du = {u \in @ : u.c # x}]
+                                                 !.du = {u \in @ : u.c # x},
+                                                 !.ln[x] = IF Mach THEN FALSE ELSE @]
            m0 == [bt EXCEPT !.orph = {z \in @ : z.c # x}]
            q == IF QMine(x) THEN [cd EXCEPT !.rq = NoQ] ELSE cd
            a == [input |-> "Forget", by |-> "in", conn |-> x]
-       IN CASE bt.on /\ bt.c = x ->
+       IN /\ env' = [env EXCEPT !.fg = @ \ {x}, !.rg = IF sw THEN {} ELSE @]
+          /\ CASE bt.on /\ bt.c = x ->
                  LET d == Tear(t1, m0, TRUE) IN
-                 Out("in", d.t, d.m, q, IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
+                 Out("in", d.t, d.m, q, fire \o IF d.m.cont THEN <<EWake>> ELSE <<>>, hist, a)
             [] bt.on /\ bt.sh = x ->
                  Out("in", t1, [m0 EXCEPT !.sh = None, !.shk = 0,
                                           !.lk = IF AltCloseKeeps THEN bt.shk ELSE @,
                                           !.held = IF AltCloseKeeps
                                                    THEN {IF b.tk = bt.shk THEN [b EXCEPT !.tk = bt.tk] ELSE b : b \in @}
                                                    ELSE @],
-                     q, <<>>, hist, a)
-            [] OTHER -> Out("in", t1, m0, q, <<>>, hist, a)
+                     q, fire, hist, a)
+            [] OTHER -> Out("in", t1, m0, q, fire, hist, a)
     /\ UNCHANGED <<pc, arg, todo, ch, cap, gg, rp, srv, up>>
 
 \* In English: "Intake takes the replay slot's offer and replays from its
@@ -1512,6 +1739,8 @@ WtStep == WtObs \/ WtAwait \/ WtWake \/ WtCancel
 
 Step(p) ==
     \/ Perform1(p) \/ SendRecord(p) \/ Resume(p) \/ ShRetry(p)
+    \/ CalledStep(p) \/ TurnObserve(p) \/ TurnView(p) \/ TurnSignal(p)
+    \/ TurnCancel(p)
     \/ p = "in" /\ InStep
     \/ p = "sub" /\ \E x \in Conns : SubEvent(x)
     \/ p = "fw" /\ (FwWake \/ FwBegin \/ FwExit)
@@ -1538,7 +1767,7 @@ LiveSpec == Spec /\ Fairness
 TypeOK ==
     /\ \A x \in Conns : rq.cl[x] \in {"N", "B", "C"}
     /\ bt.hq \in 0..1 /\ cd.fe \in 0..MaxCand
-    /\ \A p \in Procs : Len(fx[p]) <= 7 /\ Len(todo[p]) <= 3
+    /\ \A p \in Procs : Len(fx[p]) <= 7 /\ Len(todo[p]) <= 4
 
 OneClaimPerConn ==
     \A x \in Conns :
@@ -1799,6 +2028,68 @@ ContBegins == [](bt.cont => <>~bt.cont)
 LapseSeen == [](Lapsed(rq, bt) => <>~Lapsed(rq, bt))
 SendReturns == \A p \in Procs : [](fx[p] # <<>> /\ Head(fx[p]).k = "SendRange"
                                    => <>(fx[p] = <<>> \/ Head(fx[p]).k # "SendRange"))
+
+\* In English: "TurnNotLost: no lost wake for a send waiting for its turn
+\* (SendOrder "machine"): a caller waiting on the signal, whose turn has come,
+\* is in a set of waiters whose signal is closed by a pending effect. The signal
+\* is swapped under the lock by the step that changes the view, with the
+\* callers registered on it set aside to be woken after the unlock, and a waiter
+\* reads the view and registers in one hold, so a waiter registered on the
+\* current signal has a view the next change has not yet outdated."
+\* Literally: "for every caller with a recorded send waiting on the signal where
+\* MayCall holds: some caller has a Fire pending whose set holds its send's
+\* ticket."
+FirePending(tk) == \E q \in Procs : \E i \in 1..Len(fx[q]) :
+                      fx[q][i].k = "Fire" /\ tk \in fx[q][i].ws
+TurnNotLost ==
+    \A p \in Procs :
+        Mach /\ WaitsTurn(p) /\ env.tw[p].ph = "aw"
+             /\ MayCall(rq, Head(fx[p]).c, Head(fx[p]).sq)
+        => FirePending(env.tw[p].tk)
+
+\* In English: "TurnNotEarly: the turn of a connection is never passed beyond
+\* a send that is still in its call: a send cleared to call RequestRange, or
+\* one whose Called has not been stepped yet, is not below the connection's
+\* next number. (A gone line is exempt: the call fails.) A send never made,
+\* cancelled while an earlier one is in its call, waits in the returned set
+\* instead of moving the next number past that call."
+\* Literally: "for every Called of a made send in a todo, and every caller
+\* cleared to call, the line is gone or the next number is not above the
+\* send's number."
+TurnNotEarly ==
+    /\ \A p \in Procs : \A i \in 1..Len(todo[p]) :
+          (Mach /\ todo[p][i].k = "Called" /\ ~todo[p][i].nv /\ rq.ln[todo[p][i].c])
+          => rq.tn[todo[p][i].c] <= todo[p][i].sq
+    /\ \A p \in Procs :
+          (Mach /\ fx[p] # <<>> /\ Head(fx[p]).k = "SendRange" /\ env.tw[p].ph = "go"
+                /\ rq.ln[Head(fx[p]).c])
+          => rq.tn[Head(fx[p]).c] <= Head(fx[p]).sq
+
+\* In English: "The turn of the send at the head of p's effects has come."
+\* Literally: "that send is a recorded SendRange and MayCall holds for it."
+TurnCame(p) == fx[p] # <<>> /\ Head(fx[p]).k = "SendRange" /\ Head(fx[p]).sq # 0
+               /\ MayCall(rq, Head(fx[p]).c, Head(fx[p]).sq)
+
+\* In English: "TurnWakes: a send waiting on its signal whose turn has come is
+\* eventually woken: it does not wait for ever."
+\* Literally: "always, if a caller awaits the signal and its send's turn has come,
+\* eventually it does not await the signal."
+TurnWakes == \A p \in Procs :
+    [](Mach /\ env.tw[p].ph = "aw" /\ TurnCame(p) => <>(env.tw[p].ph # "aw"))
+
+\* In English: "Probes (Bug configs that must fail): the passing machine configs
+\* reach a send waiting on the signal, a woken one, a cancelled one, a Called
+\* for a send never made, a send returned ahead of an earlier one, and a send
+\* cancelled by Close's cancel of a loop's context."
+\* Literally: "no caller waits on a signal; the last step woke no caller; was not
+\* a TurnCancel; not a Called with never set; every returned set is empty; not a
+\* TurnCancel of a caller whose context Close cancelled."
+TurnParkProbe == \A p \in Procs : env.tw[p].ph # "aw"
+TurnWokenProbe == ~("woke" \in DOMAIN act /\ act.woke # {})
+TurnCancelProbe == ~("shell" \in DOMAIN act /\ act.shell = "TurnCancel")
+CalledNeverProbe == ~("never" \in DOMAIN act /\ act.never)
+ReturnedAheadProbe == \A x \in Conns : rq.rt[x] = {}
+CloseCancelProbe == ~("shell" \in DOMAIN act /\ act.shell = "TurnCancel" /\ CtxDone(act.by))
 
 Sym == Permutations(Conns)
 =============================================================================
